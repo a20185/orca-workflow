@@ -41,6 +41,8 @@ import {
 import type { EnvLifecyclePort, JjVersionPort, OrcaMessagingPort } from './ports.ts';
 import { isUncertainOutcome } from './ports.ts';
 import { loadDeclaredSpec } from './tasks.ts';
+import { assertReviewAdmission, type ConcurrencyLimits } from './budgets.ts';
+import { recordExceptionNotification } from './status.ts';
 import {
   errorMessage,
   latestActiveSubmission,
@@ -244,6 +246,12 @@ export interface ReviewServiceDeps {
   readonly jj: JjVersionPort;
   readonly env: EnvLifecyclePort;
   readonly stepTimeoutMs?: number | undefined;
+  /**
+   * T6.2 评审并发准入（§11.2 一活动评审）：注入后 createReviewSession 在任何
+   * 资源动作（暂停开发环境、建评审工作区/环境、评审者派工）之前检查活动评审
+   * 数，达到上限抛 E_BUDGET_EXCEEDED（等待信号）。服务直连缺省不设门。
+   */
+  readonly concurrency?: ConcurrencyLimits | undefined;
 }
 
 export interface ReviewSessionResult {
@@ -339,6 +347,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         envInstanceId: dev.envInstanceId,
         message,
       });
+      recordExceptionNotification(db, {
+        taskId,
+        session,
+        dedupeKey: `${BLOCKED_REASONS.envSuspendFailed}:${dev.claimId}`,
+        subject: '开发环境暂停失败（评审未建立）',
+        detail: message,
+      });
       if (isUncertainOutcome(err)) {
         throw new GovError('E_CLAIM_UNCERTAIN', `暂停开发环境结果不确定: ${message}`);
       }
@@ -370,6 +385,12 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       throw new GovError('E_REQUEST_INVALID', `任务尚未完成 Orca 登记: ${taskId}`);
     }
 
+    // T6.2 评审并发准入：在任何资源动作（暂停开发环境、建评审资源、评审者
+    // 派工）之前检查活动评审数；达到上限即等待，不改任何状态。
+    if (deps.concurrency !== undefined) {
+      assertReviewAdmission(db, taskId, deps.concurrency);
+    }
+
     // 暂停开发环境：评审期间执行者不得再写受审工作副本。
     await suspendDevEnv(taskId, session);
 
@@ -380,6 +401,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       recordTaskEvent(db, taskId, 'review_budget_exhausted', session, {
         reviews: count,
         maxReviewRounds: spec.budget.maxReviewRounds,
+      });
+      recordExceptionNotification(db, {
+        taskId,
+        session,
+        dedupeKey: `${BLOCKED_REASONS.reviewBudgetExhausted}:${taskId}`,
+        subject: '评审轮数预算耗尽',
+        detail: `已建 ${count} 轮评审(上限 ${spec.budget.maxReviewRounds})`,
       });
       throw new GovError(
         'E_BUDGET_EXCEEDED',
@@ -498,6 +526,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         recordCleanupIntent(db, taskId, session, {
           reason: 'no_reviewer',
           review: { reviewId, workspaceId, envInstanceId, dispatchId: null },
+        });
+        recordExceptionNotification(db, {
+          taskId,
+          session,
+          dedupeKey: `${BLOCKED_REASONS.noReviewer}:${taskId}`,
+          subject: '无可用评审者',
+          detail: `连续 ${REVIEWER_CANDIDATE_LIMIT} 个候选均命中身份禁任`,
         });
         throw new GovError(
           'E_NO_REVIEWER',
@@ -845,6 +880,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         expected: submission.commitId,
         actual: snap.commitId,
       });
+      recordExceptionNotification(db, {
+        taskId,
+        session,
+        dedupeKey: `${BLOCKED_REASONS.workspaceDiverged}:${taskId}`,
+        subject: '退回恢复受阻：开发工作副本偏离受审提交',
+        detail: `${snap.commitId} ≠ ${submission.commitId}`,
+      });
       throw new GovError(
         'E_WORKSPACE_DIVERGED',
         `开发工作副本已偏离受审提交(${snap.commitId} ≠ ${submission.commitId})，退回恢复转人工: ${taskId}`,
@@ -859,6 +901,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         recordTaskEvent(db, taskId, REVIEW_EVENT_TYPES.returnRecoveryBlocked, session, {
           reason: BLOCKED_REASONS.envResumeFailed,
           message,
+        });
+        recordExceptionNotification(db, {
+          taskId,
+          session,
+          dedupeKey: `${BLOCKED_REASONS.envResumeFailed}:${dev.claimId}`,
+          subject: '退回恢复受阻：开发环境恢复失败',
+          detail: message,
         });
         throw isUncertainOutcome(err)
           ? new GovError('E_CLAIM_UNCERTAIN', `恢复开发环境结果不确定: ${message}`)
@@ -1121,6 +1170,8 @@ export interface ReviewHandlersDeps {
   readonly jj: JjVersionPort;
   readonly env: EnvLifecyclePort;
   readonly stepTimeoutMs?: number | undefined;
+  /** T6.2 评审并发准入；生产装配注入（见 ReviewServiceDeps.concurrency）。 */
+  readonly concurrency?: ConcurrencyLimits | undefined;
 }
 
 function buildService(deps: ReviewHandlersDeps, ctx: ActionContext): ReviewService {
@@ -1131,6 +1182,7 @@ function buildService(deps: ReviewHandlersDeps, ctx: ActionContext): ReviewServi
     jj: deps.jj,
     env: deps.env,
     ...(deps.stepTimeoutMs !== undefined ? { stepTimeoutMs: deps.stepTimeoutMs } : {}),
+    ...(deps.concurrency !== undefined ? { concurrency: deps.concurrency } : {}),
   });
 }
 

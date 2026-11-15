@@ -41,6 +41,8 @@ import {
 } from './services/recovery.ts';
 import { createSplitHandler, type ChildrenHandlersDeps } from './services/children.ts';
 import { createGuardAuthorizeHandler } from './guard/guard-authorize.ts';
+import { assertTaskClaimAdmission, type ConcurrencyLimits } from './services/budgets.ts';
+import { createStatusService } from './services/status.ts';
 
 export interface ActionContext {
   readonly db: DatabaseSync;
@@ -159,7 +161,7 @@ function doctorHandler(): ActionHandler {
 }
 
 // ---------------------------------------------------------------------------
-// status
+// status（T6.2 起由状态服务供题：摘要 + 阻塞原因 + 下一步 + 状态变化通知）
 // ---------------------------------------------------------------------------
 
 const statusPayloadSchema = z.strictObject({
@@ -168,79 +170,9 @@ const statusPayloadSchema = z.strictObject({
   session_id: z.string().min(1).optional(),
 });
 
-interface TaskView {
-  readonly taskId: string;
-  readonly status: string;
-  readonly blockedReason: string | null;
-  readonly parentTaskId: string | null;
-  readonly currentClaimId: string | null;
-  readonly target: unknown;
-  readonly reviewedCommitId: string | null;
-  readonly mergedCommitId: string | null;
-  readonly declaredSession: string;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-}
-
 const statusHandler: ActionHandler = async (ctx) => {
   const input = parsePayload(statusPayloadSchema, ctx.payload, 'status');
-  const taskRow = ctx.db
-    .prepare(
-      `SELECT task_id, status, blocked_reason, parent_task_id, current_claim_id, target_json,
-              reviewed_commit_id, merged_commit_id, declared_session, created_at, updated_at
-         FROM tasks WHERE task_id = ?`,
-    )
-    .get(input.taskId);
-  if (taskRow === undefined) {
-    throw new GovError('E_NOT_FOUND', `任务不存在: ${input.taskId}`);
-  }
-
-  let target: unknown = null;
-  try {
-    target = JSON.parse(String(taskRow.target_json));
-  } catch {
-    target = String(taskRow.target_json);
-  }
-  const task: TaskView = {
-    taskId: String(taskRow.task_id),
-    status: String(taskRow.status),
-    blockedReason: taskRow.blocked_reason === null ? null : String(taskRow.blocked_reason),
-    parentTaskId: taskRow.parent_task_id === null ? null : String(taskRow.parent_task_id),
-    currentClaimId: taskRow.current_claim_id === null ? null : String(taskRow.current_claim_id),
-    target,
-    reviewedCommitId: taskRow.reviewed_commit_id === null ? null : String(taskRow.reviewed_commit_id),
-    mergedCommitId: taskRow.merged_commit_id === null ? null : String(taskRow.merged_commit_id),
-    declaredSession: String(taskRow.declared_session),
-    createdAt: String(taskRow.created_at),
-    updatedAt: String(taskRow.updated_at),
-  };
-
-  let currentClaim: Record<string, unknown> | null = null;
-  if (task.currentClaimId !== null) {
-    const claimRow = ctx.db
-      .prepare(
-        `SELECT claim_id, task_id, status, dispatch_id, claimer_session, terminal_handle,
-                workspace_id, created_at, updated_at
-           FROM claims WHERE claim_id = ?`,
-      )
-      .get(task.currentClaimId);
-    if (claimRow !== undefined) {
-      currentClaim = {
-        claimId: String(claimRow.claim_id),
-        taskId: String(claimRow.task_id),
-        status: String(claimRow.status),
-        dispatchId: claimRow.dispatch_id === null ? null : String(claimRow.dispatch_id),
-        claimerSession: claimRow.claimer_session === null ? null : String(claimRow.claimer_session),
-        terminalHandle:
-          claimRow.terminal_handle === null ? null : String(claimRow.terminal_handle),
-        workspaceId: claimRow.workspace_id === null ? null : String(claimRow.workspace_id),
-        createdAt: String(claimRow.created_at),
-        updatedAt: String(claimRow.updated_at),
-      };
-    }
-  }
-
-  return { task, currentClaim };
+  return createStatusService({ db: ctx.db, config: ctx.config }).summarize(input.taskId);
 };
 
 // ---------------------------------------------------------------------------
@@ -291,6 +223,8 @@ export interface CoreHandlerDeps {
     readonly jj: JjVersionPort;
     readonly env: EnvLifecyclePort;
     readonly stepTimeoutMs?: number | undefined;
+    /** T6.2 评审并发准入；生产装配注入。 */
+    readonly concurrency?: ConcurrencyLimits | undefined;
   } | undefined;
   /**
    * T4.1 恢复层端口依赖（operation-show / operation-resume 的真实现）：Orca
@@ -305,6 +239,29 @@ export interface CoreHandlerDeps {
    * resumeParent/completeChildTask 为编排层内部入口，不占 §9.1 动作名。
    */
   readonly childrenDeps?: ChildrenHandlersDeps | undefined;
+  /**
+   * T6.2 跨任务并发准入（§11.2 两任务一评审）：claim/review 已由服务层
+   * （claimDeps/reviewDeps.concurrency）强制；split 会在服务内部为子任务建
+   * 认领（children.ts 不在 T6.2 改动面），因此在 handler 层包同一任务准入。
+   */
+  readonly concurrency?: ConcurrencyLimits | undefined;
+}
+
+/**
+ * split 的任务准入包装：子任务认领占一个任务槽位，派发前按 §11.2 检查。
+ * payload.taskId 缺席时跳过准入（由 split 服务自身的载荷校验拒绝）。
+ */
+function withSplitTaskAdmission(limits: ConcurrencyLimits | undefined, handler: ActionHandler): ActionHandler {
+  if (limits === undefined) {
+    return handler;
+  }
+  return async (ctx: ActionContext) => {
+    const taskId = (ctx.payload as { taskId?: unknown } | null)?.taskId;
+    if (typeof taskId === 'string' && taskId.length > 0) {
+      assertTaskClaimAdmission(ctx.db, taskId, limits);
+    }
+    return handler(ctx);
+  };
 }
 
 /** 注册 T1.3 的三个真实现；其余动作保持未注册（E_ACTION_UNIMPLEMENTED）。 */
@@ -322,13 +279,14 @@ export function registerCoreHandlers(registry: HandlerRegistry, deps: CoreHandle
   if (deps.reviewDeps !== undefined) {
     const rd = deps.reviewDeps;
     const timeoutOpts = rd.stepTimeoutMs !== undefined ? { stepTimeoutMs: rd.stepTimeoutMs } : {};
+    const concurrencyOpts = rd.concurrency !== undefined ? { concurrency: rd.concurrency } : {};
     registry.registerHandler('submit', createSubmitHandler({ config: deps.config, jj: rd.jj, ...timeoutOpts }));
     registry.registerHandler('fail', createFailHandler({ config: deps.config, jj: rd.jj, ...timeoutOpts }));
     registry.registerHandler('cancel', createCancelHandler({ config: deps.config, jj: rd.jj, ...timeoutOpts }));
     registry.registerHandler('rebase', createRebaseHandler({ config: deps.config, jj: rd.jj, ...timeoutOpts }));
     registry.registerHandler(
       'review-request',
-      createReviewRequestHandler({ config: deps.config, orca: rd.orca, jj: rd.jj, env: rd.env, ...timeoutOpts }),
+      createReviewRequestHandler({ config: deps.config, orca: rd.orca, jj: rd.jj, env: rd.env, ...timeoutOpts, ...concurrencyOpts }),
     );
     registry.registerHandler(
       'review-accept',
@@ -345,6 +303,6 @@ export function registerCoreHandlers(registry: HandlerRegistry, deps: CoreHandle
     registry.registerHandler('operation-resume', createOperationResumeHandler(deps.recoveryDeps));
   }
   if (deps.childrenDeps !== undefined) {
-    registry.registerHandler('split', createSplitHandler(deps.childrenDeps));
+    registry.registerHandler('split', withSplitTaskAdmission(deps.concurrency, createSplitHandler(deps.childrenDeps)));
   }
 }

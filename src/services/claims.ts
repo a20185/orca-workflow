@@ -43,6 +43,8 @@ import {
   type StepLedger,
 } from './workspaces.ts';
 import { loadDeclaredSpec } from './tasks.ts';
+import { assertTaskClaimAdmission, type ConcurrencyLimits } from './budgets.ts';
+import { recordExceptionNotification } from './status.ts';
 import type { ActionContext, ActionHandler } from '../api.ts';
 
 /** 同任务 worker 启动尝试上限（T2.1 实测口径）。 */
@@ -210,6 +212,13 @@ export interface ClaimServiceDeps {
    * 超时抢先杀死后只留下 PREPARING 认领行。
    */
   readonly stepTimeoutMs?: number | undefined;
+  /**
+   * T6.2 任务并发准入（§11.2 两活动任务）：生产装配注入后，claim 在派发前
+   * 检查活动任务数，达到上限抛 E_BUDGET_EXCEEDED（等待信号，不改状态）。
+   * 服务直连（测试子流程 / 编排内部复用）缺省不设门；编排层新增派发路径时
+   * 必须经携带本项的生产 deps 构造服务。
+   */
+  readonly concurrency?: ConcurrencyLimits | undefined;
 }
 
 export interface ClaimService {
@@ -281,6 +290,16 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       }
     });
     recordTaskEvent(db, taskId, CLAIM_EVENT_TYPES.uncertain, session, { claimId, stage, blockedReason: blockedReason ?? null });
+    if (blockedReason !== undefined) {
+      // 异常通知（§11.2）：带可执行下一步；按 (原因, 认领) 幂等去重。
+      recordExceptionNotification(db, {
+        taskId,
+        session,
+        dedupeKey: `${blockedReason}:${claimId}`,
+        subject: `认领转人工(${blockedReason})`,
+        detail: `阶段 ${stage} 结果不确定，认领 ${claimId} 已置 UNCERTAIN`,
+      });
+    }
   }
 
   function recordWorkerStartAttempt(
@@ -333,6 +352,12 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         'E_CLAIM_EXISTS',
         `任务已有未终结认领: ${String(live.claim_id)}(${String(live.status)})`,
       );
+    }
+
+    // T6.2 并发准入：在创建任何资源（认领行/workspace/env/派工）之前检查活动
+    // 任务数；达到上限即等待（E_BUDGET_EXCEEDED），不自动换模型，不改状态。
+    if (deps.concurrency !== undefined) {
+      assertTaskClaimAdmission(db, input.taskId, deps.concurrency);
     }
 
     // 任务书从声明事件恢复（tasks 表无 spec 载荷列，见文件头适配记录）。
@@ -436,6 +461,13 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           new Date().toISOString(),
           input.taskId,
         );
+        recordExceptionNotification(db, {
+          taskId: input.taskId,
+          session: coordinatorSession,
+          dedupeKey: `${TRUST_GATE_BLOCKED_REASON}:${claimId}`,
+          subject: 'worker 启动信任门首死',
+          detail: stageNote,
+        });
         await releaseClaim(claimId, input.taskId, coordinatorSession, 'trust_gate', prepared);
         throw new GovError(
           'E_CLAIM_PREP_FAILED',
@@ -450,6 +482,13 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           new Date().toISOString(),
           input.taskId,
         );
+        recordExceptionNotification(db, {
+          taskId: input.taskId,
+          session: coordinatorSession,
+          dedupeKey: `${RETRY_EXHAUSTED_BLOCKED_REASON}:${input.taskId}`,
+          subject: 'worker 启动重试耗尽',
+          detail: `${attemptsAfter} 次尝试均失败(上限 ${WORKER_START_RETRY_LIMIT})`,
+        });
         await releaseClaim(claimId, input.taskId, coordinatorSession, 'retry_exhausted', prepared);
         throw new GovError(
           'E_CLAIM_RETRY_EXHAUSTED',
@@ -683,6 +722,8 @@ export interface ClaimHandlersDeps {
   readonly env: EnvPort;
   readonly trustProvision?: TrustProvision | undefined;
   readonly stepTimeoutMs?: number | undefined;
+  /** T6.2 任务并发准入；生产装配注入（见 ClaimServiceDeps.concurrency）。 */
+  readonly concurrency?: ConcurrencyLimits | undefined;
 }
 
 function buildService(deps: ClaimHandlersDeps, ctx: ActionContext): ClaimService {
@@ -694,6 +735,7 @@ function buildService(deps: ClaimHandlersDeps, ctx: ActionContext): ClaimService
     env: deps.env,
     ...(deps.trustProvision !== undefined ? { trustProvision: deps.trustProvision } : {}),
     ...(deps.stepTimeoutMs !== undefined ? { stepTimeoutMs: deps.stepTimeoutMs } : {}),
+    ...(deps.concurrency !== undefined ? { concurrency: deps.concurrency } : {}),
   });
 }
 

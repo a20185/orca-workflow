@@ -3,10 +3,10 @@
  * 请求信封 { requestId, action, payload } strict 校验；Bearer 令牌鉴权；
  * requestId 幂等 + 请求哈希防漂移；请求体 1 MiB 上限；处理超时 30s。
  *
- * 本模块与 api.ts / auth.ts / operations.ts 在整条调用链上禁止
- * import node:child_process——请求中的任何文本（action、payload 字段）都只
- * 作为数据查库或分发，绝不拼成 shell 命令或路径执行；这也是「数据库事务中
- * 不调用外部进程」约束在宿主面的落法。
+ * 请求处理链（信封/鉴权/幂等/payload→数据）保持不 import node:child_process：
+ * 请求中的任何文本只查库或分发，绝不拼成 shell 命令或路径执行。T6.2 起启动
+ * 装配构造真实 Orca/jj/Docker 适配器——外部动作只发生在适配器内部各自的
+ * execFile(executable, args[]) 边界（无 shell、参数逐字），不由请求文本驱动。
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { DatabaseSync } from 'node:sqlite';
@@ -32,8 +32,14 @@ import {
   registerCoreHandlers,
   type ActionContext,
   type ActionHandler,
+  type CoreHandlerDeps,
   type HandlerRegistry,
 } from './api.ts';
+import { createOrcaAdapter } from './adapters/orca.ts';
+import { createJjAdapter } from './adapters/jj.ts';
+import { createEnvironmentAdapter } from './adapters/environment.ts';
+import { createDefaultTrustProvision } from './services/workspaces.ts';
+import { PRODUCTION_CONCURRENCY_LIMITS } from './services/budgets.ts';
 
 export const DEFAULT_PORT = 7788;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -51,6 +57,42 @@ export interface StartServerOptions {
   readonly configPath: string;
   /** 0 表示由操作系统分配随机端口（测试用）。 */
   readonly port?: number | undefined;
+}
+
+/**
+ * T6.2 生产装配：由同一组已创建的 Orca/jj/环境适配器与默认信任预置构造
+ * claimDeps、reviewDeps 与 childrenDeps，一并交给 registerCoreHandlers——
+ * declare、claim、accept、submit、fail、cancel、rebase、三个 review 动作、
+ * manual-approve、split 全部注册可达，不留「只有类型层」的空注册表。不新增
+ * 第二套服务或适配器层，recoveryDeps 语义不变（恢复动作由编排层单独装配注入）。
+ *
+ * jj 适配器锁定单仓根（T2.2 契约：runJj 的默认 cwd 与 op log 回执都锚定
+ * repoRoot），因此生产配置当前只接受单仓；多仓需要按 repoId 路由的装配层，
+ * 属后续任务，不在本装配内私造。
+ */
+function assembleProductionCoreDeps(config: GovConfig, configPath: string): CoreHandlerDeps {
+  if (config.repos.length !== 1) {
+    throw new GovError(
+      'E_CONFIG_INVALID',
+      `生产装配只支持单仓配置（jj 适配器锁定单仓根），实际 ${config.repos.length} 个仓库`,
+    );
+  }
+  const repo = config.repos[0];
+  if (repo === undefined) {
+    throw new GovError('E_CONFIG_INVALID', '配置仓库清单为空（schema 已拒空清单，防御分支）');
+  }
+  const orca = createOrcaAdapter();
+  const jj = createJjAdapter({ repoRoot: repo.hostPath, config });
+  const env = createEnvironmentAdapter();
+  const trustProvision = createDefaultTrustProvision();
+  return {
+    config,
+    configPath,
+    claimDeps: { config, orca, jj, env, trustProvision, concurrency: PRODUCTION_CONCURRENCY_LIMITS },
+    reviewDeps: { orca, jj, env, concurrency: PRODUCTION_CONCURRENCY_LIMITS },
+    childrenDeps: { config, orca, jj, env, trustProvision },
+    concurrency: PRODUCTION_CONCURRENCY_LIMITS,
+  };
 }
 
 export interface GovServer {
@@ -90,7 +132,7 @@ export async function startServer(options: StartServerOptions): Promise<GovServe
   }
 
   const registry = createHandlerRegistry();
-  registerCoreHandlers(registry, { config, configPath: options.configPath });
+  registerCoreHandlers(registry, assembleProductionCoreDeps(config, options.configPath));
 
   const server = createServer((req, res) => {
     void handleRequest(req, res, {

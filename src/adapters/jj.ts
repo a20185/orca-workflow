@@ -721,6 +721,56 @@ export function createJjAdapter(options: JjAdapterOptions) {
       const opIds = await opLogReceiptAt(n);
       return { ok: true, opIds };
     },
+
+    /**
+     * T4.2/T6.2 父版本祖先判定（JjChildAdvancePort）：`a::b` 区间非空 ⟺ a 是
+     * b 的祖先或相等（jj 0.41 实测口径，与 moveBookmarkFF 的快进预检同源）。
+     * 不做快照、无副作用；被 forget 的工作区提交仍可寻址。
+     */
+    async isAncestorOrEqual(input: {
+      readonly ancestor: string;
+      readonly descendant: string;
+    }): Promise<{ ok: true; result: boolean }> {
+      requireCommitId(input.ancestor, 'ancestor');
+      requireCommitId(input.descendant, 'descendant');
+      const lines = await logLines(`${input.ancestor}::${input.descendant}`, 'commit_id ++ "\\n"');
+      return { ok: true, result: lines.length > 0 };
+    },
+
+    /**
+     * T4.2/T6.2 父工作副本快进（JjChildAdvancePort）：工作副本仍在
+     * expectedCurrent 时以 `jj edit -r` 前进到 rev；已不在锁定版本则
+     * E_JJ_TARGET_MOVED 拒绝覆盖（不快照、不创建新提交——父环境此时处于
+     * 暂停态，WIP 已在拆分锁定时入账）。
+     */
+    async advanceWorkingCopy(input: {
+      readonly dir: string;
+      readonly rev: string;
+      readonly expectedCurrent: string;
+    }): Promise<{ ok: true; commitId: string; opIds: string[] }> {
+      requireNonEmpty(input.dir, 'dir');
+      requireCommitId(input.rev, 'rev');
+      requireCommitId(input.expectedCurrent, 'expectedCurrent');
+      const current = await singleCommitId('@', 'advanceWorkingCopy', input.dir);
+      if (current !== input.expectedCurrent) {
+        throw new JjAdapterError(
+          'E_JJ_TARGET_MOVED',
+          `工作副本已不在锁定版本(${current} ≠ ${input.expectedCurrent})，拒绝快进`,
+          { verb: 'edit', current, expected: input.expectedCurrent },
+        );
+      }
+      await runJj(['edit', '-r', input.rev], { cwd: input.dir });
+      const after = await singleCommitId('@', 'advanceWorkingCopy', input.dir);
+      if (after !== input.rev) {
+        throw new JjAdapterError('E_JJ_SCHEMA', `jj edit 后工作副本未到目标(${after} ≠ ${input.rev})`, {
+          verb: 'edit',
+          current: after,
+          expected: input.rev,
+        });
+      }
+      const opIds = await opLogReceiptAt(3, input.dir);
+      return { ok: true, commitId: after, opIds };
+    },
   };
 }
 
