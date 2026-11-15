@@ -278,6 +278,9 @@ const workerStartResultSchema = z
     stage: z.string().optional(),
     failedStage: z.string().optional(),
     lastError: z.string().optional(),
+    // 1.4.255 成功回执把 agent 终端从 effects[] 改为顶层 terminal 字段（探针实测，
+    // effects 已消失）；保留 effects 以兼容旧形态。
+    terminal: z.string().optional(),
     effects: z.array(resourceEffectSchema).optional(),
     residualResources: z.array(resourceEffectSchema).optional(),
     recovery: z.string().optional(),
@@ -303,8 +306,10 @@ const workerStartRuntimeFailureSchema = z
 // worker-show 回执双形态（桌面 11-10 更新漂移）：
 //   旧：{dispatch:{id,taskId,status}, worker:{dispatchId,state}} 嵌套
 //   新：{dispatchId, taskId, runId?, state, stage?, liveness?, attention?, waitingOnHuman?, lastError?} 扁平
-// 归一为消费侧规范位 worker.state（消费方只读 worker.state/dispatch.id）；新形态无
-// dispatch.status → 可选。多余字段（stage/liveness/attention 等）维持 passthrough。
+// 归一为消费侧规范位 worker.state（消费方只读 worker.state/dispatch.id）；
+// 探针实测扁平形态 state 即派工结算状态（如 settled 后的 failed），同时归一回
+// dispatch.status 保持旧契约（集成断言 dispatch.status）。多余字段
+// （stage/liveness/attention 等）维持 passthrough。
 const workerShowCanonical = z
   .object({
     dispatch: z
@@ -312,6 +317,9 @@ const workerShowCanonical = z
         id: nonEmpty,
         taskId: nonEmpty,
         status: z.string().optional(),
+        // 旧嵌套形态 dispatch 无 runId；新扁平形态有（探针实测），归一携带以满足
+        // 消费侧（lifecycle 断言派工归属 Run）。
+        runId: z.string().optional(),
       })
       .passthrough(),
     worker: z
@@ -329,12 +337,18 @@ const workerShowResultSchema = z.union([
       dispatchId: nonEmpty,
       taskId: nonEmpty,
       state: z.string(),
+      runId: z.string().optional(),
       stage: z.string().optional(),
       lastError: z.string().optional(),
     })
     .passthrough()
     .transform((d): z.infer<typeof workerShowCanonical> => ({
-      dispatch: { id: d.dispatchId, taskId: d.taskId },
+      dispatch: {
+        id: d.dispatchId,
+        taskId: d.taskId,
+        status: d.state,
+        ...(d.runId !== undefined ? { runId: d.runId } : {}),
+      },
       worker: {
         dispatchId: d.dispatchId,
         state: d.state,
@@ -349,6 +363,8 @@ const workerShowResultSchema = z.union([
 //   旧行：{dispatchId, taskId, workerState, dispatchStatus, agentTerminalHandle?}
 //   新行：{dispatchId, taskId, state, liveness, host, attention[]}（dispatchStatus 消失）
 // 归一为消费侧规范位 workerState（新行的 state 重命名而来），dispatchStatus 仅旧形态提供 → 可选。
+// 新行的 agent 终端句柄在 terminal 字段（探针实测，terminalState 标注 retained/free），
+// 归一回 agentTerminalHandle 保持旧契约。
 const workerRowCanonical = z
   .object({
     dispatchId: nonEmpty,
@@ -361,9 +377,18 @@ const workerRowCanonical = z
 
 const workerRowSchema = z.union([
   z
-    .object({ dispatchId: nonEmpty, taskId: nonEmpty, state: nonEmpty })
+    .object({
+      dispatchId: nonEmpty,
+      taskId: nonEmpty,
+      state: nonEmpty,
+      terminal: z.string().optional(),
+    })
     .passthrough()
-    .transform((d): z.infer<typeof workerRowCanonical> => ({ ...d, workerState: d.state })),
+    .transform((d): z.infer<typeof workerRowCanonical> => ({
+      ...d,
+      workerState: d.state,
+      ...(d.terminal !== undefined ? { agentTerminalHandle: d.terminal } : {}),
+    })),
   z
     .object({
       dispatchId: nonEmpty,
@@ -382,6 +407,11 @@ const workerListResultSchema = z
   })
   .passthrough();
 
+// 1.4.255 终端读到末尾时 nextCursor 显式返回 null（集成实测）；归一为缺省
+// （undefined）保持旧「可选 string」契约——消费侧（集成测试 req 守卫、src/ 内
+// 无 null 消费方）只认 undefined。
+const endCursor = z.string().nullish().transform((v) => v ?? undefined);
+
 const workerReadResultSchema = z
   .object({
     dispatchId: nonEmpty,
@@ -390,11 +420,11 @@ const workerReadResultSchema = z
       .object({
         handle: z.string().optional(),
         tail: z.array(z.string()).optional(),
-        nextCursor: z.string().optional(),
+        nextCursor: endCursor,
       })
       .passthrough()
       .optional(),
-    cursor: z.string().optional(),
+    cursor: endCursor,
   })
   .passthrough();
 
@@ -413,7 +443,8 @@ const messageShape = z
     run_id: nonEmpty,
     type: z.string(),
     from_handle: z.string(),
-    to_handle: z.string(),
+    // 1.4.255 收件箱消息行不再携带 to（集成实测）→ 可选；send/reply 旧形态仍提供。
+    to_handle: z.string().optional(),
     subject: z.string().optional(),
     payload: z.string().nullable().optional(),
   })
@@ -421,19 +452,72 @@ const messageShape = z
 
 const messageResultSchema = z.object({ message: messageShape }).passthrough();
 
+// 1.4.255 check 收件箱消息行（集成实测，E_ORCA_SCHEMA 原文）：{id, type, from,
+// subject?, body?, followUp?, payload<object>}——from_handle 改名 from、payload 由
+// 字符串变对象、run_id/to_handle 消失。归一：from→from_handle；对象 payload JSON
+// 序列化回字符串契约；run_id 由 check 请求的 --run 上下文注入（收件箱本就按 Run
+// 过滤，属台账事实而非伪造）。
+const inboxMessageShape = (runId: string) =>
+  z
+    .object({
+      id: nonEmpty,
+      type: z.string(),
+      from: z.string(),
+      subject: z.string().optional(),
+      body: z.string().optional(),
+      followUp: z.string().optional(),
+      payload: z.unknown().optional(),
+    })
+    .passthrough()
+    .transform(
+      (d): z.infer<typeof messageShape> => ({
+        id: d.id,
+        run_id: runId,
+        type: d.type,
+        from_handle: d.from,
+        ...(d.subject !== undefined ? { subject: d.subject } : {}),
+        payload: d.payload === undefined ? null : typeof d.payload === 'string' ? d.payload : JSON.stringify(d.payload),
+      }),
+    );
+
+// 1.4.255 send/reply 成功回执漂移（集成实测）：送达不再返回 {message} 信封。实测
+// 两种新形态——活派工定向消息返回 {messageId}；向已保留终端的完结派工发送返回
+// follow-up 派工回执 {delivery, followUpOf, dispatchId, taskId, state, terminal?,
+// workspace?, queued?}。三形态 union 兼容旧版；消费方（children/reviews）只以是否
+// 抛错判定送达，对 raw 字段零依赖。
+const sendReceiptIdOnlySchema = z.object({ messageId: nonEmpty }).passthrough();
+
+const sendFollowUpResultSchema = z
+  .object({
+    delivery: z.string(),
+    followUpOf: nonEmpty,
+    dispatchId: nonEmpty,
+    taskId: nonEmpty,
+    runId: z.string().optional(),
+    state: z.string(),
+    terminal: z.string().optional(),
+    workspace: z.string().optional(),
+    queued: z.boolean().optional(),
+  })
+  .passthrough();
+
+const sendResultSchema = z.union([messageResultSchema, sendReceiptIdOnlySchema, sendFollowUpResultSchema]);
+
 // check 回执双形态（桌面 11-10 更新漂移）：旧形态每批带 deliveryId/count 且需
 // 下次 --ack 确认；新形态默认「返回即标记已处理」，空/超时批不带 deliveryId/count
 //（--ack 仅作为对旧版 Orca 未标记批的兼容口）。两者均宽容为可选，messages 仍必填。
-const checkResultSchema = z
-  .object({
-    runId: z.string().optional(),
-    deliveryId: z.string().nullable().optional(),
-    messages: z.array(messageShape),
-    count: z.number().int().optional(),
-    acknowledged: z.string().nullable().optional(),
-    timedOut: z.boolean().optional(),
-  })
-  .passthrough();
+// 消息行本身又有新旧两形态（见 inboxMessageShape），按 --run 上下文归一。
+const checkResultSchema = (runId: string) =>
+  z
+    .object({
+      runId: z.string().optional(),
+      deliveryId: z.string().nullable().optional(),
+      messages: z.array(z.union([inboxMessageShape(runId), messageShape])),
+      count: z.number().int().optional(),
+      acknowledged: z.string().nullable().optional(),
+      timedOut: z.boolean().optional(),
+    })
+    .passthrough();
 
 const searchResultSchema = z
   .object({
@@ -449,7 +533,7 @@ const terminalReadResultSchema = z
       .object({
         handle: nonEmpty,
         tail: z.array(z.string()),
-        nextCursor: z.string().optional(),
+        nextCursor: endCursor,
       })
       .passthrough(),
   })
@@ -490,7 +574,7 @@ export type WorkerListReceipt = z.infer<typeof workerListResultSchema>;
 export type WorkerReadReceipt = z.infer<typeof workerReadResultSchema>;
 export type WorkerSettleReceipt = z.infer<typeof workerSettleResultSchema>;
 export type MessageReceipt = z.infer<typeof messageResultSchema>;
-export type CheckReceipt = z.infer<typeof checkResultSchema>;
+export type CheckReceipt = z.infer<ReturnType<typeof checkResultSchema>>;
 export type SearchReceipt = z.infer<typeof searchResultSchema>;
 export type TerminalReadReceipt = z.infer<typeof terminalReadResultSchema>;
 export type WorktreeListReceipt = z.infer<typeof worktreeListResultSchema>;
@@ -689,9 +773,10 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
       state: worker.state,
       ...(worker.stage !== undefined ? { failedStage: worker.stage } : {}),
       ...(worker.lastError !== undefined ? { lastError: worker.lastError } : {}),
-      ...(failure.residualResources !== undefined
-        ? { residualResources: failure.residualResources.map(parseResidualResourceString) }
-        : {}),
+      // 旧契约该字段必有（可为空数组）；1.4.255 载荷在 worktree_create 等零残留
+      // 失败下整体缺省该字段（探针实测），重建时回填空数组保持契约（集成断言
+      // Array.isArray）。
+      residualResources: (failure.residualResources ?? []).map(parseResidualResourceString),
     };
     return validateResult(workerStartResultSchema, raw, 'worker-start', failureStdout);
   }
@@ -811,9 +896,16 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
         throw notOkOrcaError(args, envelope, exitCode, stdout);
       }
       const raw: WorkerStartReceipt = validateResult(workerStartResultSchema, envelope.result, 'worker-start', stdout);
+      // 旧契约 ready 回执的 terminalHandle 取自 effects[]（≤1.4.238）；1.4.255 起
+      // effects 消失、终端句柄在顶层 terminal（探针实测），缺省回退保持契约。
       const terminalEffect = raw.effects?.find((e) => e.kind === 'terminal' && e.role === 'agent' && typeof e.id === 'string');
-      if (terminalEffect?.id !== undefined) {
-        raw.terminalHandle = terminalEffect.id;
+      const terminalId = terminalEffect?.id ?? raw.terminal;
+      if (terminalId !== undefined) {
+        raw.terminalHandle = terminalId;
+      }
+      // 旧契约 ready 回执 residualResources 恒为空数组；新成功回执缺省该字段，回填 []。
+      if (raw.residualResources === undefined) {
+        raw.residualResources = [];
       }
       return { ok: true, raw };
     },
@@ -835,14 +927,15 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
       return callJson(args, workerListResultSchema, 'worker-list');
     },
 
-    async workerRead(input: { readonly dispatch: string; readonly limit?: number }): Promise<{ ok: true; raw: WorkerReadReceipt }> {
+    async workerRead(input: { readonly dispatch: string; readonly limit?: number; readonly cursor?: string }): Promise<{ ok: true; raw: WorkerReadReceipt }> {
       requireString(input.dispatch, 'dispatch');
       const limit = clampLimit(input.limit, WORKER_READ_MAX_LINES, WORKER_READ_DEFAULT_LINES, 'limit');
-      return callJson(
-        ['orchestration', 'worker-read', '--dispatch', input.dispatch, '--limit', String(limit), '--json'],
-        workerReadResultSchema,
-        'worker-read',
-      );
+      const args = ['orchestration', 'worker-read', '--dispatch', input.dispatch, '--limit', String(limit), '--json'];
+      // 1.4.255 读到末尾 nextCursor 为 null（集成实测），回传时按缺省处理不组 --cursor。
+      if (input.cursor != null) {
+        args.push('--cursor', input.cursor);
+      }
+      return callJson(args, workerReadResultSchema, 'worker-read');
     },
 
     async workerStop(dispatch: string): Promise<{ ok: true; raw: WorkerSettleReceipt }> {
@@ -894,13 +987,19 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
         args.push('--files-modified', input.filesModified.join(','));
       }
       args.push('--json');
-      return callJson(args, messageResultSchema, 'send');
+      // 1.4.255 成功送达回执已改为 follow-up 派工形态（sendFollowUpResultSchema），
+      // 不再含 message 信封；schema 双形态兼容两版 Orca，公共契约类型暂保持
+      // MessageReceipt（消费方 children/reviews 零字段依赖、仅以抛错判定送达）。
+      // 上游契约缺口由集成测试 red 项与 P0.1 报告呈报，不在适配器内伪造 message。
+      const sent = await callJson(args, sendResultSchema, 'send');
+      return sent as { ok: true; raw: MessageReceipt };
     },
 
     async reply(input: { readonly messageId: string; readonly body: string }): Promise<{ ok: true; raw: MessageReceipt }> {
       requireString(input.messageId, 'messageId');
       requireString(input.body, 'body');
-      return callJson(['orchestration', 'reply', '--id', input.messageId, '--body', input.body, '--json'], messageResultSchema, 'reply');
+      const replied = await callJson(['orchestration', 'reply', '--id', input.messageId, '--body', input.body, '--json'], sendResultSchema, 'reply');
+      return replied as { ok: true; raw: MessageReceipt };
     },
 
     /** 消费式 check：默认返回最旧未确认 FIFO 批；ackDeliveryId 先确认上一批再查/等。 */
@@ -932,9 +1031,9 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
       if (input.wait === true) {
         // CLI 的 --timeout-ms 先到点（信封返回 timedOut），exec 上限留 30 秒余量。
         const execTimeout = input.timeoutMs !== undefined ? input.timeoutMs + 30_000 : 600_000;
-        return callJson(args, checkResultSchema, 'check', { timeoutMs: execTimeout });
+        return callJson(args, checkResultSchema(input.runId), 'check', { timeoutMs: execTimeout });
       }
-      return callJson(args, checkResultSchema, 'check');
+      return callJson(args, checkResultSchema(input.runId), 'check');
     },
 
     async searchSessions(input: { readonly query: string; readonly limit?: number }): Promise<{ ok: true; raw: SearchReceipt }> {
