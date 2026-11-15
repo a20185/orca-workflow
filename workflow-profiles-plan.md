@@ -118,7 +118,7 @@ flowchart TD
 
 | 任务 | 唯一写入范围 |
 |---|---|
-| P0.1 | `src/adapters/orca.ts`、`src/adapters/environment.ts`、`src/services/claims.ts`、`src/services/recovery.ts`、`test/unit/adapters/`、`test/integration/recovery/`、`test/integration/orca/`、`test/integration/environment/`、`test/integration/children/`、`test/isolation/environment/`、`package.json` 中的集成测试调度脚本 |
+| P0.1 | `src/adapters/orca.ts`、`src/adapters/environment.ts`、`src/services/claims.ts`、`src/services/recovery.ts`、`test/unit/adapters/`、`test/integration/recovery/`、`test/integration/orca/`、`test/integration/environment/`、`test/integration/children/`、`test/integration/lifecycle/`、`test/isolation/environment/`、`package.json` 中的集成测试调度脚本 |
 | P0.2 | `test/conformance/`、`package.json` 中的一致性测试脚本 |
 | P0.3 | `src/services/budgets.ts`、`src/services/status.ts`、`src/services/claims.ts`、`src/services/reviews.ts`、`src/api.ts`、`src/server.ts`、`src/adapters/jj.ts`、`test/unit/budgets/`、`test/unit/server/`、`test/integration/children/` |
 | P0.4 | `docs/pilot/`、`runbook.md`、`/Users/souler/yfp/.claude/skills/orca-coord/SKILL.md` |
@@ -144,7 +144,7 @@ flowchart TD
 
 ### P0.1 核实并修复当前集成测试失败
 
-- **Files**：修改 `src/adapters/orca.ts`、`src/adapters/environment.ts`、`src/services/claims.ts`、`src/services/recovery.ts`、`test/unit/adapters/`、`test/integration/recovery/`、`test/integration/orca/`、`test/integration/environment/`、`test/integration/children/`、`test/isolation/environment/` 和 `package.json` 中的集成测试调度脚本；不得修改业务任务书或模型路由。
+- **Files**：修改 `src/adapters/orca.ts`、`src/adapters/environment.ts`、`src/services/claims.ts`、`src/services/recovery.ts`、`test/unit/adapters/`、`test/integration/recovery/`、`test/integration/orca/`、`test/integration/environment/`、`test/integration/children/`、`test/integration/lifecycle/`、`test/isolation/environment/` 和 `package.json` 中的集成测试调度脚本；不得修改业务任务书或模型路由。
 - **Inputs**：`recovery.test.ts:630–670` 的 S3 场景、真实 `worker-start` 回执、当前 Orca runtime 版本、`execution/worker-start-readback-fix-report.md`、最新 `run_fc20a8144bf5` 的 ready/worker_done 探针记录，以及首次实现留下的 `execution/phase-0.1-report.md` 和定向日志。
 - **Outputs**：失败阶段的实际错误原文、根本原因分类、最小修复、S3 回归证据，以及 Orca 1.4.255 新回执与 environment 超时的直接验证证据。
 - **Accept rule**：区分回执形状变化、工作区配置、信任门和真实行为变化；只修复有证据支持的缺陷。可依据真实 Orca 回执更新已过时的集成测试断言，但必须保留对消息身份、内容、边界和错误语义的等价验证，不得用删除、跳过或弱化断言掩盖失败，也不得在适配器中伪造上游未提供的游标、身份或状态。environment 与 isolation 的缺失镜像超时须先定位失败阶段；只能修改有证据支持的适配器或测试。集成测试必须恢复既有串行执行约束，避免不同套件共享协调者收件箱时互相消费消息；不得通过挑选其他任务的消息或删除身份断言通过。children 邮箱与 recovery 清理失败须保留原治理语义并取得直接证据。若仍需修改其他文件，先停下并调整计划，不跨文件修补。
