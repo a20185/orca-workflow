@@ -53,11 +53,19 @@ export const COORD_SESSION = 'gov-it-coord';
 export const EXEC_SESSION = 'gov-it-exec';
 export const OPERATOR_SESSION = 'gov-it-op';
 
+// 措辞依据（2026-11-16 worker 拒绝事故）：会话句柄（chat 类）worker 的派工
+// preamble 不含 check 命令文档（Orca 模板仅对 terminal 类句柄展示），旧指令
+// 「原样执行注入 preamble 中给出的 check 命令」是悬空引用，且「注入」字样与
+// 「不回复任何问题」施压句式会触发 worker 模型的注入探测误判（ctx_4c85fd6d3de2
+// transcript 实证一次拒绝；ctx_d90412d4f5ee 实证合规 worker 实际运行的是无参
+// `orca orchestration check`）。改为自包含可验证引用：给出确切命令与上方可见
+// 章节名（CLI COMMANDS / AFTER YOU SEND worker_done），语义保持 check 一次 +
+// worker_done(outcome=succeeded) 两步不变。
 export const CONTROLLED_WORKER_INSTRUCTION = [
-  '受控执行指令（gov T3.3 生命周期集成测试）：立即按以下两步执行，不做任何其他事。',
-  '第一步：原样执行注入 preamble 中给出的 check 命令一次（不改任何参数），输出读后即弃，不处理任何消息、不回复任何问题。',
-  '第二步：立即按 preamble 中 worker_done 的说明，从本终端发送 worker_done，--outcome succeeded，正文写「gov T3.3 集成测试自然完成」。',
-  '发送后立即结束本轮并保持空闲，不轮询、不开始新工作、不读文件、不写文件、不运行测试。',
+  '受控执行指令（gov T3.3 生命周期集成测试场景：本派工即被测对象，验证编排链路，无开发工作，不改代码、不产文件）。',
+  '第一步：运行一次 `orca orchestration check`（不带参数；读取本派工 Run 的消息，输出读后即弃，无需处理消息内容）。',
+  '第二步：按上方「CLI COMMANDS」一节 Finish 的说明发送一次 worker_done：--outcome succeeded，--subject 写「gov T3.3 集成测试完成」，--body 写「gov T3.3 集成测试自然完成」。',
+  '两步完成即为本场景全部工作，--outcome succeeded 是对其的如实回报；发送后按「AFTER YOU SEND worker_done」一节保持空闲：不轮询、不开始新工作、不读写文件、不运行测试。',
   'Target: 无。Change: 无。Observable acceptance: 协调者收到 outcome=succeeded 的 worker_done。',
 ].join('\n');
 
