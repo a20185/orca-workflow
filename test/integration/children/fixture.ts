@@ -161,7 +161,7 @@ export interface ChildrenRail {
   readonly jj: CountingJj;
   readonly orca: DispatchOrcaShim;
   /** resumeParent 经真实 Orca 发出的恢复消息（sendToDispatch 记录）。 */
-  readonly sentMessages: Array<{ dispatch: string; subject: string; body: string }>;
+  readonly sentMessages: Array<{ dispatch: string; subject: string; body: string; receipt?: unknown }>;
   readonly parentTaskId: string;
   readonly repoId: string;
   readonly baseCommit: string;
@@ -203,11 +203,18 @@ export async function buildChildrenRail(shared: ChildrenSharedContext, scenario:
   const orcaRepoId = added.raw.repo.id;
   const repoDisplayName = added.raw.repo.displayName ?? `repo${scenario}`;
   const orca = new DispatchOrcaShim(shared.orcaReal, repoDirReal, repoDisplayName);
-  const sentMessages: Array<{ dispatch: string; subject: string; body: string }> = [];
+  const sentMessages: Array<{ dispatch: string; subject: string; body: string; receipt?: unknown }> = [];
   const originalSend = orca.sendToDispatch.bind(orca);
   (orca as unknown as { sendToDispatch: typeof orca.sendToDispatch }).sendToDispatch = async (input) => {
-    sentMessages.push({ dispatch: input.dispatch, subject: input.subject, body: input.body });
-    return originalSend(input);
+    const record: (typeof sentMessages)[number] = { dispatch: input.dispatch, subject: input.subject, body: input.body };
+    sentMessages.push(record);
+    const sent = await originalSend(input);
+    record.receipt = sent.raw;
+    if (typeof sent.raw === 'object' && sent.raw !== null && 'followUpOf' in sent.raw && 'dispatchId' in sent.raw && typeof sent.raw.dispatchId === 'string') {
+      // follow-up 是新派工，纳入既有释放清单，避免测试结束留下活动执行者。
+      orca.realStarts.push(sent.raw.dispatchId);
+    }
+    return sent;
   };
   const rail: ChildrenRail = {
     scenario,
@@ -269,9 +276,8 @@ export interface ParentActive {
 
 /**
  * 父任务铺到 ACTIVE（声明→认领→接受）。默认走 worker 消失路径（启动后立即
- * workerStop 结算，最小真实模型用量）；keepDispatchAlive 时保留活派工——
- * Orca 对已结算派工拒发消息（dispatch_inactive「其 worker 永不读该邮箱」，
- * 首轮实测），恢复消息送达断言的场景用活派工。
+ * workerStop 结算，最小真实模型用量）；keepDispatchAlive 时保留活派工，覆盖直接
+ * 邮箱送达。旧版 Orca 对已结算派工拒发；1.4.255 改为 follow-up，由场景③验证。
  */
 export async function driveParentActive(
   rail: ChildrenRail,

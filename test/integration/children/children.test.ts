@@ -79,7 +79,7 @@ async function terminateChild(rail: ChildrenRail, childTaskId: string): Promise<
 test('① 拆分全链：父版本锁定→子完成→父快进恢复；原 requestId 返回结果', async () => {
   const rail = await buildChildrenRail(shared, 'ch1');
   const children = childrenServiceFor(rail, shared);
-  // 活派工：恢复消息送达断言需要存活的 dispatch 邮箱（Orca 对已结算派工拒发）。
+  // 活派工：覆盖直接 dispatch 邮箱送达；已结算派工的 follow-up 由场景③覆盖。
   const parent = await driveParentActive(rail, shared, { keepDispatchAlive: true });
 
   // 父未提交 WIP：锁定版本应包含它（快进后仍在父工作副本中）。
@@ -204,8 +204,8 @@ test('② 重复 resumeParent 幂等：零新外部动作、commitId 不变', as
 test('③ 父环境暂停失败：不建子任务、认领 UNCERTAIN、split FAILED；重试续跑后子失败收口不快进', async () => {
   const rail = await buildChildrenRail(shared, 'ch2');
   const children = childrenServiceFor(rail, shared);
-  // 默认 worker 消失路径（已结算派工）：本场景顺带实证恢复消息的尽力而为面
-  //（Orca 对已结算派工拒发 dispatch_inactive，① 的活派工覆盖送达面）。
+  // 默认 worker 消失路径（已结算派工）：1.4.255 把恢复消息转为 follow-up；
+  // ① 的活派工覆盖直接邮箱送达，本场景验证原派工身份与 follow-up 关系。
   const parent = await driveParentActive(rail, shared);
   const parentRevision = (await rail.jj.snapshot(parent.parentWsPath)).commitId;
   const spec = childSpecFor({ scenario: 'ch2', repoId: rail.repoId, parentTaskId: rail.parentTaskId, parentRevision });
@@ -246,8 +246,22 @@ test('③ 父环境暂停失败：不建子任务、认领 UNCERTAIN、split FAI
 
   const resumed = await children.resumeParent({ childTaskId: split.childTaskId, session: 'gov-it' });
   assert.equal(resumed.outcome, 'terminated');
-  assert.equal(resumed.messageSent, false, '已结算派工的邮箱不可达：消息尽力而为跳过');
-  assert.ok(taskEvents(shared, rail.parentTaskId, 'parent_resume_message_failed').length === 1, '消息失败应留审计事件');
+  const original = await shared.orcaReal.workerShow(parent.dispatchId);
+  assert.equal(original.raw.worker.state, 'stopped', '原派工必须保持已结算');
+  assert.equal(original.raw.dispatch.status, 'stopped');
+  const sentMessage = rail.sentMessages.at(-1);
+  assert.equal(sentMessage?.dispatch, parent.dispatchId, '恢复消息应发往原派工邮箱');
+  assert.ok(sentMessage?.body.includes(split.childTaskId), '恢复消息应保留子任务身份');
+  const sendReceipt = sentMessage?.receipt;
+  assert.ok(
+    typeof sendReceipt === 'object' && sendReceipt !== null && 'followUpOf' in sendReceipt && 'dispatchId' in sendReceipt && 'runId' in sendReceipt,
+    `1.4.255 应返回 follow-up 派工回执: ${JSON.stringify(sendReceipt)}`,
+  );
+  assert.equal(sendReceipt.followUpOf, parent.dispatchId, 'follow-up 必须引用已结算原派工');
+  assert.notEqual(sendReceipt.dispatchId, parent.dispatchId, 'follow-up 必须使用新的真实派工身份');
+  assert.equal(sendReceipt.runId, shared.runId, 'follow-up 不得改变 Run 归属');
+  assert.equal(resumed.messageSent, true, 'follow-up 已接受恢复消息，发送结果为成功');
+  assert.equal(taskEvents(shared, rail.parentTaskId, 'parent_resume_message_failed').length, 0, '成功 follow-up 不应记录发送失败');
   assert.equal(taskStatusOf(shared, rail.parentTaskId), 'ACTIVE');
   assert.equal(await rawCommitId(parent.parentWsPath, '@'), beforeCommit, '子失败恢复不得快进父版本');
   assert.equal(await dockerPaused(parent.parentEnvId), false);
@@ -255,7 +269,7 @@ test('③ 父环境暂停失败：不建子任务、认领 UNCERTAIN、split FAI
   const receipt = opReceiptOf(shared, 'split:gt-t42-ch2-p:2');
   const result = (receipt?.['body'] as { result?: { outcome?: string; messageSent?: boolean } } | undefined)?.result;
   assert.equal(result?.outcome, 'terminated');
-  assert.equal(result?.messageSent, false);
+  assert.equal(result?.messageSent, true);
 });
 
 test('④ 等待期父 replaceExecutor / supersedeTask 被拒（T4.1 接口门）', async () => {
@@ -486,6 +500,14 @@ after(async () => {
 
   for (const rail of shared.rails) {
     for (const dispatch of rail.orca.realStarts) {
+      // follow-up 可能仍处于 ready；先结算再释放，已结算派工的 stop 幂等。
+      try {
+        await shared.orcaReal.workerStop(dispatch);
+      } catch (err) {
+        if (!(err instanceof OrcaAdapterError && err.detail.orcaErrorCode === 'dispatch_inactive')) {
+          errors.push(err);
+        }
+      }
       try {
         await shared.orcaReal.workerRelease(dispatch);
       } catch (err) {

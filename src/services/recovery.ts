@@ -1567,7 +1567,26 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     if (wsRoot !== undefined && ctx.workspaceHostPath !== null) {
       const hostPath = ctx.workspaceHostPath;
       if (hostPath === wsRoot || hostPath.startsWith(`${wsRoot}/`)) {
-        rmSync(hostPath, { recursive: true, force: true });
+        // 清理序内 env 销毁/jj 注销的收尾（容器卸载、挂载面 flush）可能滞后于
+        // destroy 回执；rmSync 枚举与 rmdir 之间目录被再次写入即 ENOTEMPTY（C7
+        // 集成实测一次、复跑即消失的瞬时形态）。只对这一瞬时错误做有界等待，
+        // 其他错误照抛；等待超限后最后一次 rmSync 失败仍上抛，不静默吞掉。
+        let removed = false;
+        for (let attempt = 0; attempt < 12; attempt++) {
+          try {
+            rmSync(hostPath, { recursive: true, force: true });
+            removed = true;
+            break;
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code !== 'ENOTEMPTY') {
+              throw err;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 500));
+          }
+        }
+        if (!removed) {
+          rmSync(hostPath, { recursive: true, force: true });
+        }
       }
     }
     if (ctx.workspaceId !== null) {

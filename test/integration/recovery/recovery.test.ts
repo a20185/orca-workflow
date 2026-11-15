@@ -485,16 +485,29 @@ test('C6 trust after → verify DONE（信任条目在案）→ confirm 跳过 t
 test('C7 workerStart before → verify ABSENT（任务名下无派工）→ mark → 重走（旧派工不存在故无 retry-of）', async () => {
   const rail = await buildRail(shared, 'c7');
   const recovery = recoveryFor(rail, shared);
+  const envIndex = shared.env.createdEnvIds.length;
   await expectSimulatedExit(
     driveClaimed(rail, shared, { orca: withFaults(rail.orca, { method: 'workerStart', when: 'before' }) }),
     'before',
   );
   const claimId = liveClaimId(rail);
   const wsOp = opRow(shared.db, `claim:${claimId}:worker-start`);
+  // mid-prepare 认领的 claims.workspace_id 仍为 NULL（DISPATCHED 才落库）；
+  // 与 loadClaimContext 同口径：从 workspace 步骤账本回执取 workspaceId 再查宿主路径。
+  const wsReceipt = shared.db
+    .prepare('SELECT receipt_json FROM operations WHERE request_id = ?')
+    .get(`claim:${claimId}:workspace`) as { receipt_json: string } | undefined;
+  assert.ok(wsReceipt !== undefined, 'workspace 步骤操作行应存在');
+  const wsRefs = (JSON.parse(wsReceipt.receipt_json) as { body?: { refs?: { workspaceId?: unknown } } }).body?.refs;
+  assert.ok(typeof wsRefs?.workspaceId === 'string', `workspace 回执应含 workspaceId: ${wsReceipt.receipt_json.slice(0, 200)}`);
+  const workspace = shared.db
+    .prepare('SELECT host_path FROM workspaces WHERE workspace_id = ?')
+    .get(String(wsRefs.workspaceId)) as { host_path: string } | undefined;
+  assert.ok(workspace !== undefined, 'workspaces 行应存在');
 
   const v = await verifyExternal(recovery, wsOp.operationId);
   assert.equal(v.classification, 'EXTERNAL_ABSENT', v.reason);
-  asDisposition(
+  const marked = asDisposition(
     await recovery.operationResume({
       operationId: wsOp.operationId,
       action: 'mark-failed-retryable',
@@ -502,7 +515,13 @@ test('C7 workerStart before → verify ABSENT（任务名下无派工）→ mark
       session: OPERATOR_SESSION,
     }),
   );
+  assert.deepEqual((marked.summary as { cleanupErrors: string[] }).cleanupErrors, []);
   assert.equal(claimStatus(shared, claimId), 'FENCED');
+  const firstEnv = shared.env.createdEnvIds[envIndex];
+  assert.ok(firstEnv !== undefined);
+  assert.equal(await envExists(firstEnv), false, '半成品容器应先销毁');
+  assert.equal((await jjWsNames(rail, 'gt-')).length, 0, 'jj 工作区应先注销');
+  assert.equal(fs.existsSync(workspace.host_path), false, '清理完成后宿主工作区目录应删除');
 
   const before = counters(rail);
   const claim = await driveClaimed(rail, shared);

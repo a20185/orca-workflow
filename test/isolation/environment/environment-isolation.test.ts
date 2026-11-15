@@ -15,7 +15,7 @@
  * ⑤符号链接审计（容器内造链接 → destroy 回执 symlinkAudit.new 含清单 → 幂等）
  * ⑥跨任务隔离（两个并行容器互访对方 /work 任务路径不可达）
  * ⑦destroy 后全量零残留（容器/密钥/构建上下文/审计临时文件/宿主临时目录）
- * 另含：create 环境不可用拒绝启动（docker daemon 不可达 / 镜像缺失均非零退出）
+ * 另含：create 环境不可用拒绝启动（docker daemon 不可达 / 非法镜像引用均非零退出）
  * 与 claude CLI 安装面（任务用户可执行、安装与配置 broker 只读）。
  *
  * 串行执行：package.json 的 test:isolation 带 --test-concurrency=1（与 guard
@@ -519,7 +519,7 @@ describe('T5.2 容器隔离（真实 docker + create.sh 全链 + 统一镜像）
     assert.ok(!fs.existsSync(path.join(DEFAULT_VM_KEY_ROOT, containerB)), 'B 密钥目录应已清理');
   });
 
-  test('create 拒绝启动：docker daemon 不可达与镜像缺失均非零退出且不建容器', async () => {
+  test('create 拒绝启动：docker daemon 不可达与非法镜像引用均非零退出且不建容器', async () => {
     const { wsA } = fx();
 
     // daemon 不可达（假 DOCKER_HOST）：stage=docker-daemon，非零退出。
@@ -531,10 +531,10 @@ describe('T5.2 容器隔离（真实 docker + create.sh 全链 + 统一镜像）
     assert.equal(failBody.ok, false);
     assert.equal(failBody.stage, 'docker-daemon', `stage 应为 docker-daemon: ${daemonDown.stdout.slice(0, 300)}`);
 
-    // 镜像缺失（GOV_VM_IMAGE 指向不存在镜像）：stage=docker-run，非零退出。
-    const badImage = `gov-t52-nonexistent-image:${crypto.randomBytes(3).toString('hex')}`;
+    // 非法镜像引用由 docker run 同步拒绝，避免合法缺失镜像的外部拉取等待。
+    const badImage = 'gov-t52-nonexistent-image:bad tag';
     const imageMissing = await createWorkspace(wsA, 'task-a', { GOV_VM_IMAGE: badImage }, 120_000);
-    assert.notEqual(imageMissing.code, 0, '镜像缺失必须非零退出');
+    assert.notEqual(imageMissing.code, 0, '非法镜像引用必须非零退出');
     const failBody2 = JSON.parse(imageMissing.stdout) as { ok?: boolean; stage?: string; resourceId?: string };
     assert.equal(failBody2.ok, false);
     assert.equal(failBody2.stage, 'docker-run', `stage 应为 docker-run: ${imageMissing.stdout.slice(0, 300)}`);
