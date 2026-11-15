@@ -95,6 +95,8 @@ flowchart TD
 
 真实模型试点全部串行执行，避免供应商配额、桌面 Runtime 和容器资源互相影响。只有明确标记为可并行的文档或单元测试任务才可并行。
 
+实施方式调整（2026-11-15）：P0.1 首次实现返回 `BLOCKED` 后，用户批准扩大本阶段的 Orca/environment 适配器与直接回归测试范围，并改为逐阶段实现、独立评审和必要修复；后续不再使用无阶段评审的 simple-path。最终仍由独立 Opus reviewer 检查完整差异。
+
 | 波次 | 任务 | 可并行 | 退出条件 |
 |---|---|---|---|
 | W0 | P0.1 | 否 | 当前失败原因有证据，集成与隔离全部通过 |
@@ -116,7 +118,7 @@ flowchart TD
 
 | 任务 | 唯一写入范围 |
 |---|---|
-| P0.1 | `src/adapters/orca.ts`、`src/services/claims.ts`、`test/integration/recovery/` |
+| P0.1 | `src/adapters/orca.ts`、`src/adapters/environment.ts`、`src/services/claims.ts`、`test/unit/adapters/`、`test/integration/recovery/`、`test/integration/orca/`、`test/integration/environment/` |
 | P0.2 | `test/conformance/`、`package.json` 中的一致性测试脚本 |
 | P0.3 | `src/services/budgets.ts`、`src/services/status.ts`、`src/services/claims.ts`、`src/services/reviews.ts`、`src/api.ts`、`src/server.ts`、`src/adapters/jj.ts`、`test/unit/budgets/`、`test/unit/server/`、`test/integration/children/` |
 | P0.4 | `docs/pilot/`、`runbook.md`、`/Users/souler/yfp/.claude/skills/orca-coord/SKILL.md` |
@@ -142,11 +144,11 @@ flowchart TD
 
 ### P0.1 核实并修复当前集成测试失败
 
-- **Files**：修改 `src/adapters/orca.ts`、`src/services/claims.ts`、`test/integration/recovery/`；不得修改业务任务书或模型路由。
-- **Inputs**：`recovery.test.ts:630–670` 的 S3 场景、真实 `worker-start` 回执、当前 Orca runtime 版本、`execution/worker-start-readback-fix-report.md`，以及最新 `run_fc20a8144bf5` 的 ready/worker_done 探针记录。
-- **Outputs**：失败阶段的实际错误原文、根因分类、最小修复和 S3 回归证据。
-- **Accept rule**：区分回执形状变化、工作区配置、信任门和真实行为变化；只修复有证据支持的缺陷；不得用跳过测试或放宽断言掩盖失败。若根因不在本任务文件所有权内，先停下并调整计划，不跨文件修补。
-- **Verification gate**：`pnpm check`、`pnpm test:integration`、`pnpm test:isolation` 串行全部通过；S3 的 UNCERTAIN、结算、FENCED 和 retry-of 语义保持不变。
+- **Files**：修改 `src/adapters/orca.ts`、`src/adapters/environment.ts`、`src/services/claims.ts`、`test/unit/adapters/`、`test/integration/recovery/`、`test/integration/orca/`、`test/integration/environment/`；不得修改业务任务书或模型路由。
+- **Inputs**：`recovery.test.ts:630–670` 的 S3 场景、真实 `worker-start` 回执、当前 Orca runtime 版本、`execution/worker-start-readback-fix-report.md`、最新 `run_fc20a8144bf5` 的 ready/worker_done 探针记录，以及首次实现留下的 `execution/phase-0.1-report.md` 和定向日志。
+- **Outputs**：失败阶段的实际错误原文、根本原因分类、最小修复、S3 回归证据，以及 Orca 1.4.255 新回执与 environment 超时的直接验证证据。
+- **Accept rule**：区分回执形状变化、工作区配置、信任门和真实行为变化；只修复有证据支持的缺陷。可依据真实 Orca 回执更新已过时的集成测试断言，但必须保留对消息身份、内容、边界和错误语义的等价验证，不得用删除、跳过或弱化断言掩盖失败，也不得在适配器中伪造上游未提供的游标、身份或状态。environment 超时须先定位失败阶段；只能修改有证据支持的 environment 适配器或测试。若仍需修改其他文件，先停下并调整计划，不跨文件修补。
+- **Verification gate**：`pnpm check`、`pnpm test:integration`、`pnpm test:isolation` 串行全部通过；S3 的 UNCERTAIN、结算、FENCED 和 retry-of 语义保持不变；Orca 与 environment 定向集成测试全部通过；本阶段创建的 Orca、jj、Docker 和临时目录资源清理完成。
 
 ### P0.2 完成 T6.1 全量一致性测试
 
