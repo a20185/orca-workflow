@@ -336,16 +336,29 @@ test('终端不匹配：--terminal 复用他树终端 → terminal_worktree_mism
 
 test('定向消息：协调者车道 send --to dispatch:<id>（省略 --from）；type 白名单拒绝', async () => {
   const dispatch = req(ctx.dispatchIds.at(-1), 'dispatch');
-  const sent = await adapter.sendToDispatch({
-    dispatch,
-    type: 'status',
-    subject: `gov-t21-it-${stamp} 定向消息`,
-    body: '协调者定向消息探针：请忽略本消息，按原计划继续并按任务说明结束。',
-  });
+  const subject = `gov-t21-it-${stamp}-subject`;
+  const body = `gov-t21-it-${stamp}-body`;
+  const sent = await adapter.sendToDispatch({ dispatch, type: 'status', subject, body });
   assert.equal(sent.ok, true);
-  assert.ok(sent.raw.message.id.startsWith('msg_'));
-  assert.equal(sent.raw.message.to_handle, `dispatch:${dispatch}`);
-  assert.equal(sent.raw.message.type, 'status');
+  assert.ok('messageId' in sent.raw, `活跃派工应返回真实 messageId: ${JSON.stringify(sent.raw)}`);
+  const messageId: unknown = sent.raw.messageId;
+  assert.ok(typeof messageId === 'string' && messageId.startsWith('msg_'), 'messageId 必须是真实消息 ID');
+  assert.ok(!('message' in sent.raw), '1.4.255 回执不得伪造旧 message 信封');
+
+  // messageId 只证明受理；从目标 worker 的终端读回 subject/body，验证实际送达内容与目的地。
+  const list = await adapter.workerList({ run: req(ctx.runId, 'runId') });
+  const handle = list.raw.workers?.find((w) => w.dispatchId === dispatch)?.agentTerminalHandle;
+  assert.ok(typeof handle === 'string' && handle.length > 0, 'worker-list 应暴露目标 worker 的终端');
+  let delivered = '';
+  for (let attempt = 0; attempt < 60 && !(delivered.includes(subject) && delivered.includes(body)); attempt++) {
+    const read = await adapter.terminalRead({ terminal: handle, limit: 200 });
+    delivered = read.raw.terminal.tail.join('\n');
+    if (!(delivered.includes(subject) && delivered.includes(body))) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+  assert.ok(delivered.includes(subject), `目标 worker 终端应读回消息 subject: ${delivered}`);
+  assert.ok(delivered.includes(body), `目标 worker 终端应读回消息 body: ${delivered}`);
 
   const badType = await expectGovError(() =>
     adapter.sendToDispatch({
@@ -366,10 +379,11 @@ test('checkRun --wait：收到 worker_done（outcome=failed）并 ack', async ()
     timeoutMs: 300_000,
   });
   assert.equal(waited.ok, true);
-  const done = waited.raw.messages.find((m) => m.type === 'worker_done');
-  assert.ok(done !== undefined, '应收到 worker_done');
-  assert.ok((done.payload ?? '').includes('"outcome":"failed"'));
-  assert.ok((done.payload ?? '').includes(req(ctx.dispatchIds.at(-1), 'dispatch')));
+  const dispatch = req(ctx.dispatchIds.at(-1), 'dispatch');
+  const done = waited.raw.messages.find((m) => m.type === 'worker_done' && (m.payload ?? '').includes(dispatch));
+  assert.ok(done !== undefined, `应收到目标派工的 worker_done: ${JSON.stringify(waited.raw.messages)}`);
+  assert.ok((done.payload ?? '').includes('"outcome":"failed"'), `目标派工应按任务要求 failed: ${JSON.stringify(done)}`);
+  assert.ok((done.payload ?? '').includes(dispatch), 'worker_done 必须保留目标派工身份');
 
   // 双形态：旧回执带 deliveryId（批需下次 --ack 显式确认）；新回执（桌面 11-10 起）
   // 返回即标记已处理，不再携带 deliveryId/count。仅在旧形态下验证 ack 路径。
@@ -382,9 +396,14 @@ test('checkRun --wait：收到 worker_done（outcome=failed）并 ack', async ()
 
 test('worker-show：结算状态可见', async () => {
   const dispatch = req(ctx.dispatchIds.at(-1), 'dispatch');
-  const shown = await adapter.workerShow(dispatch);
+  // worker_done 收件与派工台账结算是两个可见点；有界读回直到真实状态沉淀，不把 ready 改写为 failed。
+  let shown = await adapter.workerShow(dispatch);
+  for (let attempt = 0; attempt < 60 && shown.raw.worker.state !== 'failed'; attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    shown = await adapter.workerShow(dispatch);
+  }
   assert.equal(shown.raw.dispatch.id, dispatch);
-  assert.equal(shown.raw.dispatch.status, 'failed');
+  assert.equal(shown.raw.dispatch.status, 'failed', `派工应在 worker_done 后完成结算: ${JSON.stringify(shown.raw)}`);
   assert.equal(shown.raw.worker.state, 'failed');
 });
 
@@ -400,18 +419,40 @@ test('worker-read 边界：limit 可下调不可上调', async () => {
   assert.equal(zero.code, 'E_REQUEST_INVALID');
 });
 
-test('terminalRead 边界：行数上限与游标续读', async () => {
+test('terminalRead 边界：行数上限、完整内容与游标续读/合法流末', async () => {
   const list = await adapter.workerList({ run: req(ctx.runId, 'runId') });
   const row = list.raw.workers?.find((w) => w.dispatchId === ctx.dispatchIds[ctx.dispatchIds.length - 1]);
   const handle = row?.agentTerminalHandle;
   assert.ok(typeof handle === 'string' && handle.length > 0, 'worker-list 应暴露 w1 的 agentTerminalHandle');
 
-  const first = await adapter.terminalRead({ terminal: handle, limit: 10 });
-  assert.ok(first.raw.terminal.tail.length <= 10);
-  assert.equal(first.raw.terminal.handle, handle);
+  // 派工已结算，终端内容稳定。tail 预览返回最新行；保留输出的向前分页从 oldestCursor 开始。
+  const whole = await adapter.terminalRead({ terminal: handle, limit: 200 });
+  assert.equal(whole.raw.terminal.handle, handle);
+  assert.ok(whole.raw.terminal.tail.length > 0, '受控 worker 应有终端输出');
+  assert.notEqual(whole.raw.terminal.limited, true, '200 行上限应覆盖受控 worker 的完整输出');
+  assert.equal(whole.raw.terminal.nextCursor, undefined, '最新 tail 预览应处于流末');
 
-  const next = await adapter.terminalRead({ terminal: handle, cursor: req(first.raw.terminal.nextCursor, 'nextCursor'), limit: 5 });
-  assert.ok(next.raw.terminal.tail.length <= 5);
+  const preview = await adapter.terminalRead({ terminal: handle, limit: 10 });
+  assert.equal(preview.raw.terminal.handle, handle);
+  assert.ok(preview.raw.terminal.tail.length <= 10);
+  assert.deepEqual(preview.raw.terminal.tail, whole.raw.terminal.tail.slice(-10), 'tail 预览应是最新 10 行');
+  assert.equal(preview.raw.terminal.nextCursor, undefined, 'tail 预览不得编造续读游标');
+
+  const oldestCursor: unknown = whole.raw.terminal.oldestCursor;
+  if (whole.raw.terminal.tail.length > 10 && typeof oldestCursor === 'string' && oldestCursor.length > 0) {
+    const first = await adapter.terminalRead({ terminal: handle, cursor: oldestCursor, limit: 10 });
+    assert.deepEqual(first.raw.terminal.tail, whole.raw.terminal.tail.slice(0, 10), 'oldestCursor 首页应是最早 10 行');
+    const nextCursor = req(first.raw.terminal.nextCursor, 'nextCursor');
+    const next = await adapter.terminalRead({ terminal: handle, cursor: nextCursor, limit: 200 });
+    assert.deepEqual(next.raw.terminal.tail, whole.raw.terminal.tail.slice(10), 'nextCursor 续读应恰好覆盖剩余内容');
+    assert.equal(next.raw.terminal.nextCursor, undefined, '剩余内容读完应到达流末');
+  } else {
+    // 该终端未发布 oldestCursor 时，上游没有可继续分页的游标；最新 tail 的 null 是合法流末。
+    assert.equal(preview.raw.terminal.nextCursor, undefined, '无上游游标时应保持合法流末');
+    if (whole.raw.terminal.tail.length <= 10) {
+      assert.deepEqual(preview.raw.terminal.tail, whole.raw.terminal.tail, '不足一页时不得截断或编造输出');
+    }
+  }
 
   const tooBig = await expectGovError(() => adapter.terminalRead({ terminal: handle, limit: 201 }));
   assert.equal(tooBig.code, 'E_REQUEST_INVALID');

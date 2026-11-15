@@ -253,10 +253,12 @@ test('destroy：幂等（二次调用成功）、目录权限恢复、密钥与�
   assert.equal(ghost.existed, false);
 });
 
-test('create 异常：错误镜像名 → E_ENV_CREATE_FAILED + 资源可查明且无残留', async () => {
+test('create 异常：非法镜像引用 → E_ENV_CREATE_FAILED + 资源可查明且无残留', async () => {
   const badAdapter = createEnvironmentAdapter({
     repoRoot,
-    imageName: 'gov-nonexistent-image-xyz',
+    // 合法但不存在的镜像会触发 registry pull，把 docker-run 错误验证变成外部网络等待；
+    // 非法引用由 docker run 同步拒绝，确定性覆盖同一失败阶段与资源清理语义。
+    imageName: 'gov-nonexistent-image-xyz:bad tag',
   });
   const err = await expectEnvError(() => badAdapter.create({ workspaceHostPath: workspaceDir, taskDirRel: 'src' }));
   assert.equal(err.code, 'E_ENV_CREATE_FAILED');

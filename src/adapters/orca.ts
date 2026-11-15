@@ -573,7 +573,7 @@ export type WorkerShowReceipt = z.infer<typeof workerShowResultSchema>;
 export type WorkerListReceipt = z.infer<typeof workerListResultSchema>;
 export type WorkerReadReceipt = z.infer<typeof workerReadResultSchema>;
 export type WorkerSettleReceipt = z.infer<typeof workerSettleResultSchema>;
-export type MessageReceipt = z.infer<typeof messageResultSchema>;
+export type MessageReceipt = z.infer<typeof sendResultSchema>;
 export type CheckReceipt = z.infer<ReturnType<typeof checkResultSchema>>;
 export type SearchReceipt = z.infer<typeof searchResultSchema>;
 export type TerminalReadReceipt = z.infer<typeof terminalReadResultSchema>;
@@ -987,19 +987,15 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
         args.push('--files-modified', input.filesModified.join(','));
       }
       args.push('--json');
-      // 1.4.255 成功送达回执已改为 follow-up 派工形态（sendFollowUpResultSchema），
-      // 不再含 message 信封；schema 双形态兼容两版 Orca，公共契约类型暂保持
-      // MessageReceipt（消费方 children/reviews 零字段依赖、仅以抛错判定送达）。
-      // 上游契约缺口由集成测试 red 项与 P0.1 报告呈报，不在适配器内伪造 message。
-      const sent = await callJson(args, sendResultSchema, 'send');
-      return sent as { ok: true; raw: MessageReceipt };
+      // 1.4.255 可能返回 messageId 或 follow-up 派工回执；保留三形态联合类型，
+      // 不把新回执伪装成旧 message 信封。
+      return callJson(args, sendResultSchema, 'send');
     },
 
     async reply(input: { readonly messageId: string; readonly body: string }): Promise<{ ok: true; raw: MessageReceipt }> {
       requireString(input.messageId, 'messageId');
       requireString(input.body, 'body');
-      const replied = await callJson(['orchestration', 'reply', '--id', input.messageId, '--body', input.body, '--json'], sendResultSchema, 'reply');
-      return replied as { ok: true; raw: MessageReceipt };
+      return callJson(['orchestration', 'reply', '--id', input.messageId, '--body', input.body, '--json'], sendResultSchema, 'reply');
     },
 
     /** 消费式 check：默认返回最旧未确认 FIFO 批；ackDeliveryId 先确认上一批再查/等。 */
