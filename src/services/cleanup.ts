@@ -1,33 +1,47 @@
 /**
- * 资源记账清理与归档（T3.3，设计 §8.6）。
+ * 资源记账清理与归档（T3.3，设计 §8.6；P1.2 扩展 run-root/artifact-root 执行）。
  *
  * 三件事：
  * 1. 资源台账：cleanup_items 表按 (taskId, kind, refId) 确定性登记每项待清资源
- *    （env/workspace/dispatch/terminal），重复登记幂等跳过；
- * 2. runCleanup 逐项执行，固定顺序 dispatch → terminal → env → workspace，每项
- *    幂等（done 跳过），失败记 failed+lastError 可单独重试、不阻塞其他项；任一项
- *    未完成 → 任务保持 cleanup_pending（tasks.blocked_reason），不影响已确认
- *    合并/结算事实，也不重开开发；
+ *    （env/workspace/dispatch/terminal/run-root/artifact-root），重复登记幂等跳过；
+ * 2. runCleanup 逐项执行，固定顺序 dispatch → terminal → env → workspace →
+ *    run-root → artifact-root，每项幂等（done 跳过），失败记 failed+lastError
+ *    可单独重试、不阻塞其他项；任一项未完成 → 任务保持 cleanup_pending
+ *    （tasks.blocked_reason），不影响已确认合并/结算事实，也不重开开发；
  * 3. archiveTask 在任何删除之前落盘：任务书全文 + 结算/评审/合并回执快照 +
- *    evidence 产物（内容哈希校验后落盘）。归档失败 → cleanup_pending、不删任何
- *    资源。认领侧（dev）资源清理额外要求「归档完成 + 无活动写入者」。
+ *    evidence 产物（内容哈希校验后落盘；P1.2 起 research/experiment 分流为
+ *    v2 任务书 + 快照 + runRoot/artifactRoot 内容复制）。归档失败 →
+ *    cleanup_pending、不删任何资源。认领侧（dev）资源清理额外要求
+ *    「归档完成 + 无活动写入者」。
+ *
+ * P1.2 约束：runRoot 只有归档成功后才可销毁；artifactRoot 只归档和保留，任何
+ * 清理路径不得删除（不依赖 confirmMerge）；工作流未到业务终态（含 PARKED——
+ * 恢复需要资源在位）拒绝清理根目录；归档失败保留全部目录进 cleanup_pending。
  *
  * 触发点（意图事件消费者 consumeCleanupIntents）：评审结论受理（含中止）→ 评审
- * 侧资源；task fail/cancel/supersede → 全量；正常完成（归档后）→ 全量。
+ * 侧资源；task fail/cancel/supersede → 全量；工作流业务终态（P1.2，
+ * workflow_terminal）→ 全量；正常完成（归档后）→ 全量。
  * T3.2 服务只发 cleanup_intent 事件，本模块是唯一执行方。
  *
  * 本模块与 services/ 全目录禁止 import node:child_process；外部动作全部经注入
  * 端口（ports.ts）。
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { GovConfig } from '../config.ts';
 import { GovError } from '../domain/errors.ts';
+import {
+  asEngineeringSpec,
+  asRunOrientedSpec,
+  isWithinTempArea,
+  workTypeOf,
+} from '../domain/workflow-spec.ts';
 import { applyClaimTransition } from '../state/claim-machine.ts';
 import type { EnvPort, JjPort, OrcaSettlementPort } from './ports.ts';
-import { loadDeclaredSpec } from './tasks.ts';
+import { loadDeclaredSpec, loadDeclaredSpecAny, readTaskWorkType } from './tasks.ts';
+import { readWorkflowStatus } from './workflow-state.ts';
 import { errorMessage, recordTaskEvent, sha256Hex, withStepTimeout } from './submissions.ts';
 
 /** 任务级清理未完成标记（tasks.blocked_reason）。 */
@@ -356,9 +370,11 @@ function isArchived(db: DatabaseSync, taskId: string): boolean {
 }
 
 /**
- * 认领侧资源门控：归档完成 + 任务已到收尾面（终态或 MERGED/COMPLETED）+
- * 无活动写入者。claim 仍 ACTIVE 时由本流程就地结算（正常完成 → RELEASED，
- * 失败/取消/被替代 → FENCED）——写权限随派工停止与环境销毁在本轮收回。
+ * 认领侧资源门控：归档完成 + 业务已到收尾面 + 无活动写入者。claim 仍 ACTIVE
+ * 时由本流程就地结算（正常完成 → RELEASED，失败/取消/被替代 → FENCED）——
+ * 写权限随派工停止与环境销毁在本轮收回。收尾面判定按 workType 分流：
+ * engineering 看任务状态（终态或 MERGED/COMPLETED）；research/experiment 的
+ * DONE/DECIDED/CANCELLED 是业务终态、不经 MERGED，以工作流状态为准。
  */
 function enforceClaimGate(deps: CleanupServiceDeps, taskId: string, actor: string): void {
   const db = deps.db;
@@ -366,12 +382,26 @@ function enforceClaimGate(deps: CleanupServiceDeps, taskId: string, actor: strin
   if (task === undefined) {
     throw new GovError('E_NOT_FOUND', `任务不存在: ${taskId}`);
   }
-  const status = String(task.status);
-  if (!['MERGED', 'COMPLETED', 'FAILED', 'CANCELLED', 'SUPERSEDED'].includes(status)) {
-    throw new GovError(
-      'E_CLEANUP_FAILED',
-      `任务状态 ${status} 未到收尾面，不允许清理认领侧资源: ${taskId}`,
-    );
+  let releaseClaim: boolean;
+  const workType = readTaskWorkType(db, taskId);
+  if (workType === 'engineering') {
+    const status = String(task.status);
+    if (!['MERGED', 'COMPLETED', 'FAILED', 'CANCELLED', 'SUPERSEDED'].includes(status)) {
+      throw new GovError(
+        'E_CLEANUP_FAILED',
+        `任务状态 ${status} 未到收尾面，不允许清理认领侧资源: ${taskId}`,
+      );
+    }
+    releaseClaim = status === 'MERGED' || status === 'COMPLETED';
+  } else {
+    const wf = readWorkflowStatus(db, taskId);
+    if (!['DONE', 'DECIDED', 'CANCELLED'].includes(wf.status)) {
+      throw new GovError(
+        'E_CLEANUP_FAILED',
+        `工作流状态 ${wf.status} 未到业务终态(DONE/DECIDED/CANCELLED)，不允许清理认领侧资源: ${taskId}`,
+      );
+    }
+    releaseClaim = wf.status === 'DONE' || wf.status === 'DECIDED';
   }
   if (!isArchived(db, taskId)) {
     throw new GovError('E_CLEANUP_FAILED', `归档未完成，拒绝清理认领侧资源（先 archive）: ${taskId}`);
@@ -384,7 +414,7 @@ function enforceClaimGate(deps: CleanupServiceDeps, taskId: string, actor: strin
   if (claim === undefined || String(claim.status) !== 'ACTIVE') {
     return;
   }
-  const next = status === 'MERGED' || status === 'COMPLETED' ? 'RELEASED' : 'FENCED';
+  const next = releaseClaim ? 'RELEASED' : 'FENCED';
   applyClaimTransition(db, claimId, next);
   recordTaskEvent(db, taskId, CLEANUP_EVENT_TYPES.claimSettled, actor, { claimId, from: 'ACTIVE', to: next });
 }
@@ -403,6 +433,61 @@ export async function runCleanup(
   const before = cleanupItems(db, input.taskId);
   if (before.length === 0) {
     return { taskId: input.taskId, total: 0, done: 0, failed: 0, pending: 0, items: [] };
+  }
+
+  // P1.2：research/experiment 的根目录项门控 + 归档前置（完成/取消均经
+  // archive+cleanup，且 runRoot 只有归档成功后才可销毁）。工作流未到业务终态
+  // （进行态或 PARKED——恢复需要资源在位）时拒绝执行根目录项。工程任务归档
+  // 仍由 merges/children 完成链负责，此处零改动。归档失败 → run-root/
+  // artifact-root 项 failed、全部目录保留、任务 cleanup_pending（重跑
+  // runCleanup 即重试，幂等）；本轮跳过认领侧门控与其余项（其要求先归档）。
+  const workType = readTaskWorkType(db, input.taskId);
+  if (workType !== 'engineering' && before.some((item) => item.kind === 'run-root' || item.kind === 'artifact-root')) {
+    const wf = readWorkflowStatus(db, input.taskId);
+    if (!['DONE', 'DECIDED', 'CANCELLED'].includes(wf.status)) {
+      throw new GovError(
+        'E_CLEANUP_FAILED',
+        `工作流状态 ${wf.status} 未到业务终态(DONE/DECIDED/CANCELLED)，拒绝清理根目录: ${input.taskId}`,
+      );
+    }
+    if (!isArchived(db, input.taskId)) {
+      try {
+        archiveTask(deps, { taskId: input.taskId, actor: input.actor });
+      } catch (err) {
+        const message = `归档失败，全部目录保留: ${errorMessage(err)}`;
+        const rootOutcomes: CleanupItemRow[] = [];
+        for (const item of before.filter((row) => row.kind === 'run-root' || row.kind === 'artifact-root')) {
+          rootOutcomes.push(markItem(db, item, 'failed', message));
+          recordTaskEvent(db, input.taskId, CLEANUP_EVENT_TYPES.itemFailed, input.actor, {
+            id: item.id,
+            kind: item.kind,
+            refId: item.refId,
+            message,
+            uncertain: false,
+          });
+        }
+        db.prepare('UPDATE tasks SET blocked_reason = ?, updated_at = ? WHERE task_id = ?').run(
+          CLEANUP_PENDING_REASON,
+          new Date().toISOString(),
+          input.taskId,
+        );
+        recordTaskEvent(db, input.taskId, CLEANUP_EVENT_TYPES.receipt, input.actor, {
+          total: rootOutcomes.length,
+          done: 0,
+          failed: rootOutcomes.length,
+          pending: 0,
+          items: rootOutcomes.map((item) => ({ kind: item.kind, refId: item.refId, status: item.status })),
+        });
+        return {
+          taskId: input.taskId,
+          total: rootOutcomes.length,
+          done: 0,
+          failed: rootOutcomes.length,
+          pending: 0,
+          items: rootOutcomes,
+        };
+      }
+    }
   }
 
   // 认领侧项存在时先过门控（评审侧资源销毁不依赖任务结局，无门控）。
@@ -479,14 +564,29 @@ async function executeItem(
   stepTimeoutMs: number,
 ): Promise<void> {
   const db = deps.db;
-  if (item.kind === 'run-root' || item.kind === 'artifact-root') {
-    // P1.1 只做登记与类型安全；runRoot 的 destroy 与 artifactRoot 的 retain
-    // 执行语义属 P1.2。在此之前显式拒绝执行——既不删除，也不让这两类落入
-    // workspace 分支被误报成「工作区行缺失」。
-    throw new GovError(
-      'E_CLEANUP_FAILED',
-      `runRoot/artifactRoot 清理执行未接入(P1.2)，该项转人工: ${item.kind} ${item.refId}`,
-    );
+  if (item.kind === 'run-root') {
+    // runRoot 只有在归档成功后才可删除（task_archived 事件为真源）；未归档
+    // 即 failed 转人工（cleanup_pending 可重试），目录保留。
+    if (!isArchived(db, item.taskId)) {
+      throw new GovError(
+        'E_CLEANUP_FAILED',
+        `runRoot 销毁前置归档未完成(先 archive), 目录保留: ${item.refId}`,
+      );
+    }
+    // 临时区守卫同 prepareRunRoot：台账行异常时宁可残留也不误删异位目录。
+    if (!isWithinTempArea(item.refId)) {
+      throw new GovError(
+        'E_CLEANUP_FAILED',
+        `runRoot 不在系统临时区, 拒绝删除(转人工): ${item.refId}`,
+      );
+    }
+    rmSync(item.refId, { recursive: true, force: true });
+    return;
+  }
+  if (item.kind === 'artifact-root') {
+    // artifactRoot 是交付目录：只归档（archiveTask 已随清理前置执行）和保留，
+    // 任何清理路径不得删除，也不依赖 confirmMerge。
+    return;
   }
   if (item.kind === 'dispatch') {
     // 已结算才 release；未结算先 stop。stop 本身幂等（已结算 → alreadySettled、
@@ -577,7 +677,13 @@ export function consumeCleanupIntents(
     const reviewId = typeof payload.review?.reviewId === 'string' ? payload.review.reviewId : null;
     const claimId = typeof payload.claim?.claimId === 'string' ? payload.claim.claimId : null;
     let scope: CleanupScope | undefined;
-    if (reason === 'task_failed' || reason === 'task_cancelled' || reason === 'task_superseded') {
+    if (
+      reason === 'task_failed' ||
+      reason === 'task_cancelled' ||
+      reason === 'task_superseded' ||
+      // P1.2：工作流业务终态（DONE/DECIDED/CANCELLED）同样全量收尾。
+      reason === 'workflow_terminal'
+    ) {
       scope = { kind: 'full' };
     } else if (reviewId !== null) {
       scope = { kind: 'review', reviewId };
@@ -668,6 +774,20 @@ function buildDbSnapshot(db: DatabaseSync, taskId: string): Record<string, unkno
     events: db
       .prepare('SELECT seq, type, actor, payload_json, payload_hash, created_at FROM events WHERE task_id = ? ORDER BY seq ASC')
       .all(taskId),
+    // P1.2 工作流档案（engineering 任务为 null/空数组，加法键不影响旧档）。
+    workflowState:
+      db.prepare('SELECT task_id, work_type, status, updated_at FROM workflow_states WHERE task_id = ?').get(taskId) ??
+      null,
+    workflowEvidence: db
+      .prepare(
+        'SELECT evidence_id, task_id, kind, payload_json, corrects_evidence_id, recorded_by, recorded_at FROM workflow_evidence WHERE task_id = ? ORDER BY rowid ASC',
+      )
+      .all(taskId),
+    operatorExemptions: db
+      .prepare(
+        'SELECT exemption_id, task_id, gate, operator, reason, exempted_at FROM operator_exemptions WHERE task_id = ? ORDER BY rowid ASC',
+      )
+      .all(taskId),
   };
 }
 
@@ -706,6 +826,55 @@ interface EvidenceCopyPlan {
   readonly expectedHash: string | null;
 }
 
+/** 单个根目录的归档结果（P1.2）：源缺失如实记录，不伪造产物。 */
+export interface ArchivedRoot {
+  readonly source: string;
+  readonly status: 'copied' | 'missing';
+  readonly files: ReadonlyArray<{ readonly name: string; readonly bytes: number; readonly sha256: string }>;
+}
+
+/**
+ * 递归复制一个根目录到归档目录 <label>/ 下，逐文件记 sha256（§13.8：读取时
+ * 可复验）。目录缺失记 missing（archiveTask 对 missing 不视为失败——交付目录
+ * 可能从未创建；事实进 manifest）。符号链接等非普通文件跳过。
+ */
+function archiveRootTree(
+  dir: string,
+  label: string,
+  sourceRoot: string,
+  written: Array<{ name: string; bytes: number; sha256: string }>,
+): ArchivedRoot {
+  const files: Array<{ name: string; bytes: number; sha256: string }> = [];
+  try {
+    if (!statSync(sourceRoot).isDirectory()) {
+      return { source: sourceRoot, status: 'missing', files };
+    }
+  } catch {
+    return { source: sourceRoot, status: 'missing', files };
+  }
+  const walk = (rel: string): void => {
+    for (const entry of readdirSync(join(sourceRoot, rel), { withFileTypes: true })) {
+      const relPath = rel === '' ? entry.name : join(rel, entry.name);
+      if (entry.isDirectory()) {
+        walk(relPath);
+        continue;
+      }
+      if (!entry.isFile()) {
+        continue;
+      }
+      const content = readFileSync(join(sourceRoot, relPath));
+      const name = `${label}/${relPath}`;
+      mkdirSync(join(dir, label, rel), { recursive: true });
+      writeFileSync(join(dir, name), content);
+      const record = { name, bytes: content.length, sha256: createHash('sha256').update(content).digest('hex') };
+      files.push(record);
+      written.push(record);
+    }
+  };
+  walk('');
+  return { source: sourceRoot, status: 'copied', files };
+}
+
 /**
  * 归档：archiveRoot/<taskId>/ 下落任务书全文、库内回执快照、operations 回执与
  * evidence 产物（内容哈希校验后落盘；文件缺失/哈希不符如实记入 manifest，不伪造
@@ -727,7 +896,7 @@ export function archiveTask(
   }
 
   try {
-    const spec = loadDeclaredSpec(db, input.taskId, deps.config);
+    const specAny = loadDeclaredSpecAny(db, input.taskId, deps.config);
     const dir = join(deps.config.archiveRoot, input.taskId);
     mkdirSync(dir, { recursive: true });
     const written: Array<{ name: string; bytes: number; sha256: string }> = [];
@@ -736,13 +905,46 @@ export function archiveTask(
       written.push({ name, bytes: Buffer.byteLength(content, 'utf8'), sha256: sha256Hex(content) });
     };
 
-    writeFile('task-spec.json', JSON.stringify(spec, null, 2));
+    writeFile('task-spec.json', JSON.stringify(specAny, null, 2));
     writeFile('db-snapshot.json', JSON.stringify(buildDbSnapshot(db, input.taskId), null, 2));
     writeFile('operations.json', JSON.stringify(buildOperationsSnapshot(db, input.taskId), null, 2));
 
+    // P1.2 分流：research/experiment 无工程验收标准与评审工作区，归档面是
+    // v2 任务书 + 库内快照（含 workflow_evidence/operator_exemptions）+ 两个
+    // 根目录的内容复制（runRoot 销毁前保全、artifactRoot 留档）。工程路径
+    // 逐字保持（v2 engineering 经 asEngineeringSpec 投影后与 v1 同形）。
+    if (workTypeOf(specAny) !== 'engineering') {
+      const runSpec = asRunOrientedSpec(specAny);
+      const roots = [
+        archiveRootTree(dir, 'run-root', runSpec.runRoot, written),
+        archiveRootTree(dir, 'artifact-root', runSpec.artifactRoot, written),
+      ];
+      const manifest = {
+        taskId: input.taskId,
+        archivedAt: new Date().toISOString(),
+        workType: workTypeOf(specAny),
+        files: written,
+        roots,
+      };
+      const manifestJson = JSON.stringify(manifest, null, 2);
+      writeFileSync(join(dir, 'archive-manifest.json'), manifestJson, 'utf8');
+      recordTaskEvent(db, input.taskId, ARCHIVED_EVENT_TYPE, input.actor, {
+        dir,
+        fileCount: written.length + 1,
+        manifestSha256: sha256Hex(manifestJson),
+      });
+      return {
+        taskId: input.taskId,
+        dir,
+        fileCount: written.length + 1,
+        evidenceCopied: roots.reduce((sum, root) => sum + root.files.length, 0),
+        idempotentReplay: false,
+      };
+    }
+    const spec = asEngineeringSpec(specAny);
+
     // evidence 产物：artifact 标准的期望哈希取该 criterion 最新评审证据行；
     // 候选来源按「归档先于清理」假设：开发工作区与评审工作区仍可能存在。
-    // research/experiment 的归档分流属 P1.2（本阶段 loadDeclaredSpec 只回工程视图）。
     const plans: EvidenceCopyPlan[] = spec.acceptanceCriteria
       .filter((c) => c.type === 'artifact')
       .map((c) => ({ criterionId: c.criterionId, path: c.config.path, expectedHash: null }))

@@ -56,6 +56,27 @@ export function insertTask(db: DatabaseSync, taskId: string, status: TaskStatus 
   );
 }
 
+/** P1.2：research/experiment 任务行（target_json 落 worktype 分发标记）。 */
+export function insertRunTask(
+  db: DatabaseSync,
+  taskId: string,
+  workType: 'research' | 'experiment',
+  status: TaskStatus = 'DECLARED',
+): void {
+  db.prepare(
+    `INSERT INTO tasks (task_id, spec_hash, status, target_json, declared_session, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    taskId,
+    `sha256:${taskId}`,
+    status,
+    JSON.stringify({ kind: 'worktype', workType }),
+    'session-opener',
+    T0,
+    T0,
+  );
+}
+
 export function insertClaim(
   db: DatabaseSync,
   claimId: string,

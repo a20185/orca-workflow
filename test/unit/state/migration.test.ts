@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { openDatabase, withTransaction } from '../../../src/db/database.ts';
 import { MIGRATIONS, migrate } from '../../../src/db/migrations.ts';
 import { GovError } from '../../../src/domain/errors.ts';
-import { T0, insertTask, openMigratedMemoryDb, openMigratedTmpDb } from './testing.ts';
+import { assertWriteRejects, T0, insertTask, openMigratedMemoryDb, openMigratedTmpDb } from './testing.ts';
 
 const EXPECTED_TABLES = [
   'tasks',
@@ -23,6 +23,10 @@ const EXPECTED_TABLES = [
   'capabilities',
   // 迁移 2（T3.3 §8.6）：资源台账。
   'cleanup_items',
+  // 迁移 4（P1.2）：工作流档案（状态行、四类证据、操作员豁免）。
+  'workflow_states',
+  'workflow_evidence',
+  'operator_exemptions',
 ];
 
 function objectNames(db: ReturnType<typeof openDatabase>, kind: 'table' | 'index' | 'trigger') {
@@ -33,7 +37,7 @@ function objectNames(db: ReturnType<typeof openDatabase>, kind: 'table' | 'index
     .sort();
 }
 
-test('migrate 建齐 §6.2 全部 13 张记录表 + migrations + 业务索引与触发器', () => {
+test('migrate 建齐 §6.2 全部 16 张记录表 + migrations + 业务索引与触发器', () => {
   const db = openMigratedMemoryDb();
   const tables = objectNames(db, 'table');
   for (const name of [...EXPECTED_TABLES, 'migrations']) {
@@ -48,6 +52,8 @@ test('migrate 建齐 §6.2 全部 13 张记录表 + migrations + 业务索引与
     'uq_reviews_conclusive_per_submission',
     'uq_operations_request',
     'ix_cleanup_items_task',
+    'ix_workflow_evidence_task',
+    'ix_operator_exemptions_task',
   ]) {
     assert.ok(indexes.includes(name), `缺索引: ${name}`);
   }
@@ -185,6 +191,94 @@ test('迁移 3 幂等：升级后重复 migrate 不再改表、数据不动', ()
   migrate(db);
   migrate(db);
   assert.equal(db.prepare("SELECT COUNT(*) AS c FROM cleanup_items WHERE id = 'gci-idem'").get()?.c, 1);
+  db.close();
+});
+
+// ---------------------------------------------------------------------------
+// 迁移 4（P1.2）：workflow_states / workflow_evidence / operator_exemptions
+// ---------------------------------------------------------------------------
+
+test('迁移 4 升级路径：迁移 3 库上建三表，枚举/外键/自引用约束生效', () => {
+  const db = openDatabase(':memory:');
+  db.exec('CREATE TABLE IF NOT EXISTS migrations (id INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
+  db.exec(MIGRATIONS[0]!.sql);
+  db.exec(MIGRATIONS[1]!.sql);
+  db.exec(MIGRATIONS[2]!.sql);
+  db.prepare('INSERT INTO migrations (id, applied_at) VALUES (1, ?)').run(T0);
+  db.prepare('INSERT INTO migrations (id, applied_at) VALUES (2, ?)').run(T0);
+  db.prepare('INSERT INTO migrations (id, applied_at) VALUES (3, ?)').run(T0);
+  insertTask(db, 'gt-wf-up');
+
+  migrate(db);
+
+  // work_type 枚举：engineering 拒（工作流档案只属 research/experiment）。
+  db.prepare(
+    "INSERT INTO workflow_states (task_id, work_type, status, updated_at) VALUES ('gt-wf-up', 'research', 'COLLECTING', ?)",
+  ).run(T0);
+  assertWriteRejects(
+    db,
+    "INSERT INTO workflow_states (task_id, work_type, status, updated_at) VALUES ('gt-wf-up-2', 'engineering', 'ACTIVE', ?)",
+    [T0],
+    'CHECK constraint failed',
+    'engineering 不得写入 workflow_states',
+  );
+
+  // 四类证据枚举 + 自引用修正链 + 任务外键。
+  db.prepare(
+    "INSERT INTO workflow_evidence (evidence_id, task_id, kind, payload_json, recorded_by, recorded_at) VALUES ('gwe-1', 'gt-wf-up', 'decision', '{}', 'op', ?)",
+  ).run(T0);
+  db.prepare(
+    "INSERT INTO workflow_evidence (evidence_id, task_id, kind, payload_json, corrects_evidence_id, recorded_by, recorded_at) VALUES ('gwe-2', 'gt-wf-up', 'decision', '{}', 'gwe-1', 'op', ?)",
+  ).run(T0);
+  assertWriteRejects(
+    db,
+    "INSERT INTO workflow_evidence (evidence_id, task_id, kind, payload_json, recorded_by, recorded_at) VALUES ('gwe-bad', 'gt-wf-up', 'intuition', '{}', 'op', ?)",
+    [T0],
+    'CHECK constraint failed',
+    '未知证据类别必须被 CHECK 拒绝',
+  );
+  assertWriteRejects(
+    db,
+    "INSERT INTO workflow_evidence (evidence_id, task_id, kind, payload_json, corrects_evidence_id, recorded_by, recorded_at) VALUES ('gwe-orphan', 'gt-wf-up', 'decision', '{}', 'gwe-none', 'op', ?)",
+    [T0],
+    'FOREIGN KEY',
+    '修正引用必须指向已存在的证据行',
+  );
+  assertWriteRejects(
+    db,
+    "INSERT INTO workflow_evidence (evidence_id, task_id, kind, payload_json, recorded_by, recorded_at) VALUES ('gwe-fk', 'gt-none', 'metric', '{}', 'op', ?)",
+    [T0],
+    'FOREIGN KEY',
+    '证据行必须归属真实任务',
+  );
+
+  // 豁免三要素列存在且非空约束由服务层把门；此处验证表可用 + 任务外键。
+  db.prepare(
+    "INSERT INTO operator_exemptions (exemption_id, task_id, gate, operator, reason, exempted_at) VALUES ('gox-1', 'gt-wf-up', 'review_accept', 'op-1', '人工裁量', ?)",
+  ).run(T0);
+  assertWriteRejects(
+    db,
+    "INSERT INTO operator_exemptions (exemption_id, task_id, gate, operator, reason, exempted_at) VALUES ('gox-fk', 'gt-none', 'review_accept', 'op-1', 'x', ?)",
+    [T0],
+    'FOREIGN KEY',
+    '豁免行必须归属真实任务',
+  );
+  db.close();
+});
+
+test('迁移 4 幂等：升级后重复 migrate 数据不动', () => {
+  const db = openMigratedMemoryDb();
+  insertTask(db, 'gt-wf-idem');
+  db.prepare(
+    "INSERT INTO workflow_states (task_id, work_type, status, updated_at) VALUES ('gt-wf-idem', 'experiment', 'RUNNING', ?)",
+  ).run(T0);
+  migrate(db);
+  migrate(db);
+  assert.equal(db.prepare("SELECT COUNT(*) AS c FROM workflow_states").get()?.c, 1);
+  assert.equal(
+    String(db.prepare("SELECT status FROM workflow_states WHERE task_id = 'gt-wf-idem'").get()?.status),
+    'RUNNING',
+  );
   db.close();
 });
 

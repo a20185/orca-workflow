@@ -248,10 +248,53 @@ ALTER TABLE cleanup_items_v3 RENAME TO cleanup_items;
 CREATE INDEX ix_cleanup_items_task ON cleanup_items(task_id);
 `;
 
+/**
+ * P1.2 工作流档案三表：
+ * - workflow_states：research/experiment 任务的当前工作流状态（一行一任务，
+ *   状态集与合法边唯一真源在 src/state/workflow-profiles.ts，故 status 不设
+ *   CHECK——避免第二真源漂移；写入全部经 applyWorkflowTransition）；
+ * - workflow_evidence：四类工作流证据（source/run-receipt/metric/decision），
+ *   只增不改（无 UPDATE 路径），修正以新行 corrects_evidence_id 引用旧行；
+ * - operator_exemptions：操作员豁免（gate/operator/reason/exempted_at 四要素，
+ *   简报口径为操作者、理由、时间三要素 + 归属门槛）。
+ */
+const MIGRATION_V4 = `
+CREATE TABLE workflow_states (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id),
+  work_type TEXT NOT NULL CHECK (work_type IN ('research','experiment')),
+  status TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE workflow_evidence (
+  evidence_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id),
+  kind TEXT NOT NULL CHECK (kind IN ('source','run-receipt','metric','decision')),
+  payload_json TEXT NOT NULL,
+  corrects_evidence_id TEXT REFERENCES workflow_evidence(evidence_id),
+  recorded_by TEXT NOT NULL,
+  recorded_at TEXT NOT NULL
+);
+
+CREATE INDEX ix_workflow_evidence_task ON workflow_evidence(task_id);
+
+CREATE TABLE operator_exemptions (
+  exemption_id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL REFERENCES tasks(task_id),
+  gate TEXT NOT NULL,
+  operator TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  exempted_at TEXT NOT NULL
+);
+
+CREATE INDEX ix_operator_exemptions_task ON operator_exemptions(task_id);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { id: 1, sql: MIGRATION_V1 },
   { id: 2, sql: MIGRATION_V2 },
   { id: 3, sql: MIGRATION_V3 },
+  { id: 4, sql: MIGRATION_V4 },
 ] as const;
 
 function appliedIds(db: DatabaseSync): number[] {
