@@ -77,6 +77,11 @@ export function createFakeHost(options: { readonly stepTimeoutMs?: number } = {}
     schemaVersion: 1,
     repos: [{ repoId: 'demo', hostPath: path.join(repoRoot, 'repo'), targets: ['main'] }],
     archiveRoot: path.join(repoRoot, 'archive'),
+    // P1.1：v2 任务书 stageChannels 的引用面（形状校验用，不读 settings 文件）。
+    channels: [
+      { channelId: 'chan-a', settingsPath: path.join(repoRoot, 'channels', 'chan-a.settings.json') },
+      { channelId: 'chan-b', settingsPath: path.join(repoRoot, 'channels', 'chan-b.settings.json') },
+    ],
   };
   const db = openClaimsTestDb();
   const orca = new FakeOrca();

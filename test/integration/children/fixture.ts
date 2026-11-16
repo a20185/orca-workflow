@@ -299,6 +299,9 @@ export async function driveParentActive(
     stepTimeoutMs: 120_000,
   });
   const claim = await claims.claim('gov-it-coord', { taskId: rail.parentTaskId });
+  if (claim.workType !== 'engineering') {
+    throw new Error('父任务夹具只支持 engineering 认领');
+  }
   if (options.keepDispatchAlive !== true) {
     await rail.orca.workerStop(claim.dispatchId);
   }

@@ -44,7 +44,7 @@ export const CLEANUP_EVENT_TYPES = {
   claimSettled: 'claim_settled_for_cleanup',
 } as const;
 
-export type CleanupItemKind = 'env' | 'workspace' | 'dispatch' | 'terminal';
+export type CleanupItemKind = 'env' | 'workspace' | 'dispatch' | 'terminal' | 'run-root' | 'artifact-root';
 
 /** 各资源项应到达的终态（销毁凭据口径，落入 expected_state 列）。 */
 const EXPECTED_STATE_BY_KIND: Readonly<Record<CleanupItemKind, string>> = {
@@ -52,14 +52,19 @@ const EXPECTED_STATE_BY_KIND: Readonly<Record<CleanupItemKind, string>> = {
   workspace: 'forgotten',
   dispatch: 'released',
   terminal: 'settled',
+  // P1.1 TaskSpec v2：runRoot 是可销毁临时目录；artifactRoot 只登记保留，不删除。
+  'run-root': 'destroyed',
+  'artifact-root': 'retained',
 };
 
-/** 执行顺序：先停派工（进程与终端随之关闭），再销毁容器，最后注销工作区。 */
+/** 执行顺序：先停派工（进程与终端随之关闭），再销毁容器，最后注销工作区/目录。 */
 const KIND_RANK: Readonly<Record<CleanupItemKind, number>> = {
   dispatch: 0,
   terminal: 1,
   env: 2,
   workspace: 3,
+  'run-root': 4,
+  'artifact-root': 5,
 };
 
 export type CleanupScope =
@@ -206,6 +211,50 @@ export interface ScheduleCleanupResult {
   readonly newlyRegistered: readonly CleanupItemRow[];
 }
 
+/**
+ * 直接登记资源台账（P1.1 起 claims 路径为 runRoot/artifactRoot 使用）：主键
+ * (taskId, kind, refId) 确定性去重，重复登记幂等跳过；有新行时落
+ * cleanup_scheduled 事件。与 scheduleCleanup 共用同一登记语义。
+ */
+export function registerCleanupItems(
+  db: DatabaseSync,
+  taskId: string,
+  refs: ReadonlyArray<{ readonly kind: CleanupItemKind; readonly refId: string }>,
+  actor: string,
+): CleanupItemRow[] {
+  return registerRefs(db, taskId, refs, actor, 'direct');
+}
+
+function registerRefs(
+  db: DatabaseSync,
+  taskId: string,
+  refs: ReadonlyArray<{ readonly kind: CleanupItemKind; readonly refId: string }>,
+  actor: string,
+  scopeLabel: string,
+): CleanupItemRow[] {
+  const newlyRegistered: CleanupItemRow[] = [];
+  for (const ref of refs) {
+    if (insertItem(db, taskId, ref.kind, ref.refId)) {
+      newlyRegistered.push({
+        id: cleanupItemId(taskId, ref.kind, ref.refId),
+        kind: ref.kind,
+        refId: ref.refId,
+        taskId,
+        expectedState: EXPECTED_STATE_BY_KIND[ref.kind],
+        status: 'pending',
+        lastError: null,
+      });
+    }
+  }
+  if (newlyRegistered.length > 0) {
+    recordTaskEvent(db, taskId, CLEANUP_EVENT_TYPES.scheduled, actor, {
+      scope: scopeLabel,
+      items: newlyRegistered.map((item) => ({ id: item.id, kind: item.kind, refId: item.refId })),
+    });
+  }
+  return newlyRegistered;
+}
+
 export function scheduleCleanup(
   deps: CleanupServiceDeps,
   taskId: string,
@@ -247,26 +296,7 @@ export function scheduleCleanup(
     }
   }
 
-  const newlyRegistered: CleanupItemRow[] = [];
-  for (const ref of refs) {
-    if (insertItem(db, taskId, ref.kind, ref.refId)) {
-      newlyRegistered.push({
-        id: cleanupItemId(taskId, ref.kind, ref.refId),
-        kind: ref.kind,
-        refId: ref.refId,
-        taskId,
-        expectedState: EXPECTED_STATE_BY_KIND[ref.kind],
-        status: 'pending',
-        lastError: null,
-      });
-    }
-  }
-  if (newlyRegistered.length > 0) {
-    recordTaskEvent(db, taskId, CLEANUP_EVENT_TYPES.scheduled, actor, {
-      scope: scope.kind,
-      items: newlyRegistered.map((item) => ({ id: item.id, kind: item.kind, refId: item.refId })),
-    });
-  }
+  const newlyRegistered = registerRefs(db, taskId, refs, actor, scope.kind);
   return { taskId, scope, newlyRegistered };
 }
 
@@ -449,6 +479,15 @@ async function executeItem(
   stepTimeoutMs: number,
 ): Promise<void> {
   const db = deps.db;
+  if (item.kind === 'run-root' || item.kind === 'artifact-root') {
+    // P1.1 只做登记与类型安全；runRoot 的 destroy 与 artifactRoot 的 retain
+    // 执行语义属 P1.2。在此之前显式拒绝执行——既不删除，也不让这两类落入
+    // workspace 分支被误报成「工作区行缺失」。
+    throw new GovError(
+      'E_CLEANUP_FAILED',
+      `runRoot/artifactRoot 清理执行未接入(P1.2)，该项转人工: ${item.kind} ${item.refId}`,
+    );
+  }
   if (item.kind === 'dispatch') {
     // 已结算才 release；未结算先 stop。stop 本身幂等（已结算 → alreadySettled、
     // 无进程动作，T2.1 实测），故无条件先 stop 再 release，不猜状态枚举。
@@ -703,6 +742,7 @@ export function archiveTask(
 
     // evidence 产物：artifact 标准的期望哈希取该 criterion 最新评审证据行；
     // 候选来源按「归档先于清理」假设：开发工作区与评审工作区仍可能存在。
+    // research/experiment 的归档分流属 P1.2（本阶段 loadDeclaredSpec 只回工程视图）。
     const plans: EvidenceCopyPlan[] = spec.acceptanceCriteria
       .filter((c) => c.type === 'artifact')
       .map((c) => ({ criterionId: c.criterionId, path: c.config.path, expectedHash: null }))

@@ -184,6 +184,7 @@ export const stateScenarios: readonly ScenarioDef[] = [
         ctx.id('dispatch', result.dispatchId);
         return result;
       });
+      assert.ok(claim.workType === 'engineering', '状态场景夹具只支持 engineering 认领');
       await ctx.expectReject('并发第二认领被拒（E_CLAIM_EXISTS，§14.1.2 唯一写入者）', 'E_CLAIM_EXISTS', '任务已有未终结认领', () =>
         claimsFor(ctx.rail, ctx.shared).claim(COORD_SESSION, { taskId: ctx.rail.taskId }),
       );

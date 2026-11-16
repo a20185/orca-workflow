@@ -14,8 +14,10 @@ import type { EnvConnectionReceipt } from '../adapters/environment.ts';
 import type { GovConfig } from '../config.ts';
 import { GovError } from '../domain/errors.ts';
 import type { TaskSpec } from '../domain/task-spec.ts';
+import { isWithinTempArea } from '../domain/workflow-spec.ts';
 import type { EnvPort, JjPort, TrustHandle, TrustProvision } from './ports.ts';
 import { isUncertainOutcome } from './ports.ts';
+import { registerCleanupItems } from './cleanup.ts';
 
 /** 认领准备阶段名（错误消息、blockedReason 语义与 operations.current_step 共用）。 */
 export type PrepStage = 'workspace' | 'env' | 'trust';
@@ -284,6 +286,86 @@ export async function prepareWorkspace(
         rmSync(hostPath, { recursive: true, force: true });
       }
       settleWorkspaceRow(db, workspaceId, envSettled ? null : 'uncertain', 'released');
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// research/experiment 准备（P1.1 TaskSpec v2）：runRoot/artifactRoot
+// ---------------------------------------------------------------------------
+
+export interface PreparedRunRoot {
+  /** 临时执行目录（worker 工作目录与证据根目录；任务收尾按 run-root 清理项销毁）。 */
+  readonly runRoot: string;
+  /** 交付目录（只登记保留状态，任何认领回滚/普通清理不得删除）。 */
+  readonly artifactRoot: string;
+  /** 认领确定失败时的回滚：只删 runRoot（临时区守卫），artifactRoot 永不删除。 */
+  cleanup(errors: string[]): Promise<void>;
+}
+
+export interface PrepareRunRootDeps {
+  readonly db: DatabaseSync;
+  readonly ledger: StepLedger;
+}
+
+/**
+ * research/experiment 的 claim 准备步（替代 workspace → env → trust 三步）：创建
+ * runRoot/artifactRoot 并登记清理台账（run-root=destroy、artifact-root=retain）。
+ * 本地 mkdir 无外部结果不确定形态：确定失败即回滚（删临时区内的已建目录）。
+ * runRoot/artifactRoot 的落区与互斥校验在 parseWorkflowSpec 完成；删除前仍复验
+ * 临时区守卫，路径异常时宁可残留也不误删。
+ */
+export async function prepareRunRoot(
+  deps: PrepareRunRootDeps,
+  input: {
+    readonly taskId: string;
+    readonly runRoot: string;
+    readonly artifactRoot: string;
+    readonly actor: string;
+  },
+): Promise<PreparedRunRoot> {
+  const { db, ledger } = deps;
+  const op = ledger.begin('runroot', {
+    taskId: input.taskId,
+    runRoot: input.runRoot,
+    artifactRoot: input.artifactRoot,
+  });
+  try {
+    mkdirSync(input.runRoot, { recursive: true });
+    mkdirSync(input.artifactRoot, { recursive: true });
+    registerCleanupItems(
+      db,
+      input.taskId,
+      [
+        { kind: 'run-root', refId: input.runRoot },
+        { kind: 'artifact-root', refId: input.artifactRoot },
+      ],
+      input.actor,
+    );
+  } catch (err) {
+    const message = errorMessage(err);
+    ledger.fail(op, 'runroot', err instanceof GovError ? err.code : 'E_CLAIM_PREP_FAILED', message);
+    if (isWithinTempArea(input.runRoot)) {
+      rmSync(input.runRoot, { recursive: true, force: true });
+    }
+    throw new GovError('E_CLAIM_PREP_FAILED', `认领准备失败(阶段 runroot, 已回滚): ${message}`);
+  }
+  ledger.confirm(op, 'runroot', { runRoot: input.runRoot, artifactRoot: input.artifactRoot });
+
+  return {
+    runRoot: input.runRoot,
+    artifactRoot: input.artifactRoot,
+    async cleanup(errors: string[]): Promise<void> {
+      // artifactRoot 是交付目录：任何回滚路径都不删除（保留语义由台账承载）。
+      if (!isWithinTempArea(input.runRoot)) {
+        errors.push(`runRoot 不在系统临时区，跳过自动删除(转人工): ${input.runRoot}`);
+        return;
+      }
+      try {
+        rmSync(input.runRoot, { recursive: true, force: true });
+      } catch (cleanupErr) {
+        errors.push(`rm(${input.runRoot}): ${errorMessage(cleanupErr)}`);
+      }
     },
   };
 }

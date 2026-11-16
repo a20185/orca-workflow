@@ -483,6 +483,7 @@ export async function setupActiveTask(
     stepTimeoutMs: h.stepTimeoutMs,
   });
   const claim = await claims.claim(COORD_SESSION, { taskId });
+  assert.ok(claim.workType === 'engineering');
   await claims.accept({ taskId, claimId: claim.claimId, tokenClaimId: claim.claimId, session: EXEC_SESSION });
   const ws = h.db
     .prepare('SELECT w.host_path, w.env_instance_id FROM workspaces w WHERE w.workspace_id = ?')

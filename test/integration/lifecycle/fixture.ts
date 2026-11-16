@@ -595,6 +595,9 @@ export async function driveToActive(rail: Rail, shared: SharedContext): Promise<
     stepTimeoutMs: 120_000,
   });
   const claim = await claims.claim(COORD_SESSION, { taskId: rail.taskId });
+  if (claim.workType !== 'engineering') {
+    throw new Error('生命周期夹具只支持 engineering 认领');
+  }
   // worker 消失路径：启动后立即被 gov workerStop 结算（幂等；后续合并再 stop 已 settled）。
   await rail.orca.workerStop(claim.dispatchId);
   await claims.accept({

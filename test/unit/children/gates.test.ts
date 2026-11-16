@@ -252,6 +252,7 @@ async function driveActive(host: Host, spec: Record<string, unknown>): Promise<{
     stepTimeoutMs: 50,
   });
   const claimed = await claims.claim(SESSION, { taskId });
+  assert.ok(claimed.workType === 'engineering');
   await claims.accept({ taskId, claimId: claimed.claimId, tokenClaimId: claimed.claimId, session: SESSION });
   const ws = host.db
     .prepare('SELECT env_instance_id FROM workspaces WHERE workspace_id = ?')

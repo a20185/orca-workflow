@@ -356,6 +356,7 @@ test('⑧ worker 自然 done：worker_done succeeded 后收尾清理（dispatch 
     stepTimeoutMs: 120_000,
   });
   const claim = await claims.claim('gov-it-coord', { taskId: rail.taskId });
+  assert.equal(claim.workType, 'engineering');
   const ws = shared.db
     .prepare('SELECT host_path, env_instance_id FROM workspaces WHERE workspace_id = ?')
     .get(claim.workspace.workspaceId) as { host_path: string; env_instance_id: string };

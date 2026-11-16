@@ -8,6 +8,10 @@ const nonEmptyText = z.string().min(1);
 const gtTaskId = nonEmptyText.regex(/^gt-.+$/);
 const baseCommitId = nonEmptyText.regex(/^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/);
 
+// P1.1 起供 workflow-spec.ts（TaskSpec v2）复用：v1 schema 仍是工程任务书的
+// 唯一真源，v2 只引用这些原语，不在别处重复定义口径。
+export { nonEmptyText, gtTaskId, baseCommitId };
+
 /**
  * 目标为 kind 判别联合：top-level 必填 bookmark、出现 parentClaimId 即拒；
  * parent-claim 必填 gt- 前缀的 parentClaimId、出现 bookmark 即拒。分支内
@@ -133,8 +137,9 @@ function sortKeysDeep(value: unknown): unknown {
 /**
  * 任务书规范化：递归键排序后的稳定 JSON 与其 sha256（specHash）。
  * specHash 是内容的确定性指纹，与原始键序无关，用于幂等比对与缓存键。
+ * P1.1 起对 v1/v2 任务书同构适用（只做键序归一，不读字段）。
  */
-export function normalizeTaskSpec(spec: TaskSpec): { canonical: string; specHash: string } {
+export function normalizeTaskSpec<T extends object>(spec: T): { canonical: string; specHash: string } {
   const canonical = JSON.stringify(sortKeysDeep(spec));
   const specHash = createHash('sha256').update(canonical, 'utf8').digest('hex');
   return { canonical, specHash };

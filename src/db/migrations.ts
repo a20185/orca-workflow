@@ -220,9 +220,38 @@ CREATE TABLE cleanup_items (
 CREATE INDEX ix_cleanup_items_task ON cleanup_items(task_id);
 `;
 
+/**
+ * P1.1 TaskSpec v2 资源语义：清理项类型扩展 run-root（destroy，临时执行目录）
+ * 与 artifact-root（retain，交付目录只登记保留、不删除）。SQLite CHECK 不可原地
+ * 修改，按标准十二步做表重建（建新表→搬数据→删旧表→改名→重建索引）；既有
+ * env/workspace/dispatch/terminal 四类语义不变，已有行原样保留。
+ */
+const MIGRATION_V3 = `
+CREATE TABLE cleanup_items_v3 (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('env','workspace','dispatch','terminal','run-root','artifact-root')),
+  ref_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  expected_state TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','done','failed')),
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+INSERT INTO cleanup_items_v3
+  SELECT id, kind, ref_id, task_id, expected_state, status, last_error, created_at, updated_at FROM cleanup_items;
+
+DROP TABLE cleanup_items;
+ALTER TABLE cleanup_items_v3 RENAME TO cleanup_items;
+
+CREATE INDEX ix_cleanup_items_task ON cleanup_items(task_id);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { id: 1, sql: MIGRATION_V1 },
   { id: 2, sql: MIGRATION_V2 },
+  { id: 3, sql: MIGRATION_V3 },
 ] as const;
 
 function appliedIds(db: DatabaseSync): number[] {

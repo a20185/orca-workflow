@@ -367,6 +367,9 @@ export function realJjOf(rail: Rail): JjAdapter {
 export async function claimAndAccept(rail: Rail, shared: SharedContext, coordinatorSession: string): Promise<ActiveState> {
   const claims = claimsFor(rail, shared);
   const claim = await claims.claim(coordinatorSession, { taskId: rail.taskId });
+  if (claim.workType !== 'engineering') {
+    throw new ScenarioFailure('claimAndAccept 夹具只支持 engineering 认领');
+  }
   await rail.orca.workerStop(claim.dispatchId);
   await claims.accept({
     taskId: rail.taskId,

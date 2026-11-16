@@ -61,6 +61,9 @@ test('GOV_ERROR_CODES 恰为契约约定的全部错误码（T1.1 九码 + T1.3 
     'E_CHILD_DEPTH_EXCEEDED',
     'E_CHILD_EXISTS',
     'E_PARENT_DIVERGED',
+    // P1.1 TaskSpec v2：riskLevel 与 stageChannels 校验专属码。
+    'E_RISK_LEVEL_INVALID',
+    'E_CHANNEL_NOT_CONFIGURED',
   ]);
 });
 

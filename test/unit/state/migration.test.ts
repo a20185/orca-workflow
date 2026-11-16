@@ -138,6 +138,56 @@ test('文件库打开即 WAL + 外键强制', () => {
   tmp.close();
 });
 
+// ---------------------------------------------------------------------------
+// 迁移 3（P1.1）：cleanup_items kind 扩展 run-root/artifact-root（表重建）
+// ---------------------------------------------------------------------------
+
+test('迁移 3 升级路径：迁移 2 的既有台账行原样保留，新 kind 可写入，索引重建', () => {
+  const db = openDatabase(':memory:');
+  // 手工铺到迁移 2（模拟旧版本库），并预置一行旧 kind 台账。migrations 表由
+  // migrate() 自建（不在任何迁移 SQL 内），此处同样手工补齐。
+  db.exec('CREATE TABLE IF NOT EXISTS migrations (id INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)');
+  db.exec(MIGRATIONS[0]!.sql);
+  db.exec(MIGRATIONS[1]!.sql);
+  db.prepare('INSERT INTO migrations (id, applied_at) VALUES (1, ?)').run(T0);
+  db.prepare('INSERT INTO migrations (id, applied_at) VALUES (2, ?)').run(T0);
+  db.prepare(
+    "INSERT INTO cleanup_items (id, kind, ref_id, task_id, expected_state, status, last_error, created_at, updated_at) VALUES ('gci-old', 'env', 'env-1', 'gt-old', 'destroyed', 'done', NULL, ?, ?)",
+  ).run(T0, T0);
+
+  migrate(db);
+
+  const oldRow = db.prepare("SELECT kind, status FROM cleanup_items WHERE id = 'gci-old'").get();
+  assert.deepEqual([String(oldRow?.kind), String(oldRow?.status)], ['env', 'done'], '旧数据经表重建后保留');
+
+  // 新 kind 通过 CHECK；迁移 3 后 run-root/artifact-root 可登记。
+  db.prepare(
+    "INSERT INTO cleanup_items (id, kind, ref_id, task_id, expected_state, status, created_at, updated_at) VALUES ('gci-run', 'run-root', '/tmp/x', 'gt-new', 'destroyed', 'pending', ?, ?)",
+  ).run(T0, T0);
+  db.prepare(
+    "INSERT INTO cleanup_items (id, kind, ref_id, task_id, expected_state, status, created_at, updated_at) VALUES ('gci-art', 'artifact-root', '/srv/d', 'gt-new', 'retained', 'pending', ?, ?)",
+  ).run(T0, T0);
+  assert.throws(() =>
+    db.prepare(
+      "INSERT INTO cleanup_items (id, kind, ref_id, task_id, expected_state, status, created_at, updated_at) VALUES ('gci-bad', 'bogus', 'x', 'gt-new', 'x', 'pending', ?, ?)",
+    ).run(T0, T0),
+  /CHECK constraint failed/, '未知 kind 仍被 CHECK 拒绝');
+
+  assert.ok(objectNames(db, 'index').includes('ix_cleanup_items_task'), '任务索引随表重建恢复');
+  db.close();
+});
+
+test('迁移 3 幂等：升级后重复 migrate 不再改表、数据不动', () => {
+  const db = openMigratedMemoryDb();
+  db.prepare(
+    "INSERT INTO cleanup_items (id, kind, ref_id, task_id, expected_state, status, created_at, updated_at) VALUES ('gci-idem', 'run-root', '/tmp/y', 'gt-idem', 'destroyed', 'pending', ?, ?)",
+  ).run(T0, T0);
+  migrate(db);
+  migrate(db);
+  assert.equal(db.prepare("SELECT COUNT(*) AS c FROM cleanup_items WHERE id = 'gci-idem'").get()?.c, 1);
+  db.close();
+});
+
 test('withTransaction：成功提交、抛错整体回滚', () => {
   const db = openMigratedMemoryDb();
   withTransaction(db, (tx) => {

@@ -20,6 +20,11 @@ import { z } from 'zod';
 import type { GovConfig } from '../config.ts';
 import { formatZodIssues, GovError } from '../domain/errors.ts';
 import type { TaskSpec } from '../domain/task-spec.ts';
+import {
+  asRunOrientedSpec,
+  type RunOrientedSpec,
+  type WorkType,
+} from '../domain/workflow-spec.ts';
 import { applyClaimTransition, type ClaimStatus } from '../state/claim-machine.ts';
 import { applyTaskTransition } from '../state/task-machine.ts';
 import { withTransaction } from '../db/database.ts';
@@ -38,11 +43,11 @@ import {
 } from './ports.ts';
 import {
   createDefaultTrustProvision,
+  prepareRunRoot,
   prepareWorkspace,
-  type PreparedWorkspace,
   type StepLedger,
 } from './workspaces.ts';
-import { loadDeclaredSpec } from './tasks.ts';
+import { loadDeclaredSpec, loadDeclaredSpecAny, readTaskWorkType } from './tasks.ts';
 import { assertTaskClaimAdmission, type ConcurrencyLimits } from './budgets.ts';
 import { recordExceptionNotification } from './status.ts';
 import type { ActionContext, ActionHandler } from '../api.ts';
@@ -139,6 +144,37 @@ function countWorkerStartAttempts(db: DatabaseSync, taskId: string): number {
   return Number(row?.c ?? 0);
 }
 
+/**
+ * 任务级墙钟预算门（P1.1 research/experiment）：锚点 = 最早的 worker 启动尝试
+ * 事件（首次认领时无事件即 now），maxWallSeconds 是任务级总预算（区别于单次
+ * 运行的 maxRunSeconds）。超限在创建任何认领资源之前拒绝——E_BUDGET_EXCEEDED
+ * 是等待/停止信号，不改治理状态、不自动重试。返回锚定截止时刻供令牌签发。
+ */
+function runWallDeadlineMs(db: DatabaseSync, taskId: string, maxWallSeconds: number): number {
+  const row = db
+    .prepare('SELECT created_at FROM events WHERE task_id = ? AND type = ? ORDER BY seq ASC LIMIT 1')
+    .get(taskId, CLAIM_EVENT_TYPES.workerStartAttempt);
+  const anchorMs = row === undefined ? Date.now() : Date.parse(String(row.created_at));
+  const deadlineMs = anchorMs + maxWallSeconds * 1000;
+  if (Date.now() >= deadlineMs) {
+    throw new GovError(
+      'E_BUDGET_EXCEEDED',
+      `任务级墙钟预算已耗尽(maxWallSeconds=${maxWallSeconds})，停止派发且不自动重试: ${taskId}`,
+    );
+  }
+  return deadlineMs;
+}
+
+/**
+ * worker 令牌期限（P1.1 research/experiment）：剩余墙钟与配置上限取小。重派/
+ * 恢复沿用同一锚定截止（锚点 + maxWallSeconds 即首次签发的到期时刻），缺失
+ * 期限不可能到达本函数——maxWallSeconds 是 v2 schema 必填字段。
+ */
+function runTokenTtlSeconds(deadlineMs: number, capSeconds: number | undefined): number {
+  const remainingSeconds = Math.max(1, Math.ceil((deadlineMs - Date.now()) / 1000));
+  return capSeconds === undefined ? remainingSeconds : Math.min(remainingSeconds, capSeconds);
+}
+
 // ---------------------------------------------------------------------------
 // 服务
 // ---------------------------------------------------------------------------
@@ -149,22 +185,41 @@ export interface ClaimInput {
   readonly retryOf?: string | undefined;
 }
 
-export interface ClaimResult {
+/** 认领准备资源的统一回滚面（工程 workspace 与 research/experiment runRoot 同构）。 */
+interface CleanupCapable {
+  cleanup(errors: string[]): Promise<void>;
+}
+
+export interface ClaimResultBase {
   readonly claimId: string;
   readonly taskId: string;
   readonly status: 'DISPATCHED';
   readonly dispatchId: string;
   readonly terminalHandle: string | null;
-  readonly workspace: {
-    readonly workspaceId: string;
-    readonly hostPath: string;
-    readonly taskDirRel: string;
-  };
   /** executor 明文令牌，仅此一次返回（库中只落 sha256；回执经 deepMaskGovTokens 遮蔽）。 */
   readonly executorToken: string;
   readonly executorCapabilityId: string;
   readonly executorTokenExpiresAt: string | null;
 }
+
+export type ClaimResult = ClaimResultBase &
+  (
+    | {
+        /** engineering：jj workspace + 一次性执行环境（现状路径）。 */
+        readonly workType: 'engineering';
+        readonly workspace: {
+          readonly workspaceId: string;
+          readonly hostPath: string;
+          readonly taskDirRel: string;
+        };
+      }
+    | {
+        /** research/experiment：runRoot 启动（无代码工作区/容器）。 */
+        readonly workType: 'research' | 'experiment';
+        readonly runRoot: string;
+        readonly artifactRoot: string;
+      }
+  );
 
 export interface AcceptInput {
   readonly taskId: string;
@@ -174,18 +229,28 @@ export interface AcceptInput {
   readonly session: string;
 }
 
-export interface AcceptResult {
+export type AcceptResult = {
   readonly taskId: string;
   readonly claimId: string;
   readonly status: 'ACTIVE';
   readonly taskStatus: string;
-  readonly workspace: {
-    readonly hostPath: string;
-    readonly taskDirRel: string;
-    /** 只写 ownedPaths 的提示（声明任务书的持久真源）。 */
-    readonly ownedPaths: readonly string[];
-  };
-}
+} & (
+  | {
+      readonly workType: 'engineering';
+      readonly workspace: {
+        readonly hostPath: string;
+        readonly taskDirRel: string;
+        /** 只写 ownedPaths 的提示（声明任务书的持久真源）。 */
+        readonly ownedPaths: readonly string[];
+      };
+    }
+  | {
+      /** research/experiment：accept 即翻状态（无容器写权限切换步骤）。 */
+      readonly workType: 'research' | 'experiment';
+      readonly runRoot: string;
+      readonly artifactRoot: string;
+    }
+);
 
 export interface ClaimView {
   readonly claimId: string;
@@ -219,6 +284,12 @@ export interface ClaimServiceDeps {
    * 必须经携带本项的生产 deps 构造服务。
    */
   readonly concurrency?: ConcurrencyLimits | undefined;
+  /**
+   * P1.1 worker 令牌期限配置上限：research/experiment 的令牌有效期取
+   * min(剩余任务墙钟, 本上限)；缺省不另设限（仍恒为有限值——maxWallSeconds
+   * 是 v2 schema 必填字段，缺失期限在 schema 层即被拒，不存在永不过期路径）。
+   */
+  readonly workerTokenTtlCapSeconds?: number | undefined;
 }
 
 export interface ClaimService {
@@ -257,7 +328,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     taskId: string,
     session: string,
     stage: string,
-    prepared: PreparedWorkspace | undefined,
+    prepared: CleanupCapable | undefined,
   ): Promise<void> {
     const rollbackErrors: string[] = [];
     if (prepared !== undefined) {
@@ -361,10 +432,28 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     }
 
     // 任务书从声明事件恢复（tasks 表无 spec 载荷列，见文件头适配记录）。
-    const spec = loadDeclaredSpec(db, input.taskId, deps.config);
-    const repo = deps.config.repos.find((r) => r.repoId === spec.repoId);
-    if (repo === undefined) {
-      throw new GovError('E_REPO_NOT_CONFIGURED', `repoId 未在配置中: ${spec.repoId}`);
+    // P1.1 起按 workType 分支：engineering（v1 与 v2 同一管线）走原 workspace
+    // 路径；research/experiment 走 runRoot 路径（无代码工作区/容器/信任预置）。
+    const workType: WorkType = readTaskWorkType(db, input.taskId);
+    type ClaimPlan =
+      | { readonly kind: 'engineering'; readonly spec: TaskSpec; readonly repoHostPath: string }
+      | { readonly kind: 'run'; readonly spec: RunOrientedSpec; readonly wallDeadlineMs: number };
+    let plan: ClaimPlan;
+    if (workType === 'engineering') {
+      const spec = loadDeclaredSpec(db, input.taskId, deps.config);
+      const repo = deps.config.repos.find((r) => r.repoId === spec.repoId);
+      if (repo === undefined) {
+        throw new GovError('E_REPO_NOT_CONFIGURED', `repoId 未在配置中: ${spec.repoId}`);
+      }
+      plan = { kind: 'engineering', spec, repoHostPath: repo.hostPath };
+    } else {
+      const spec = asRunOrientedSpec(loadDeclaredSpecAny(db, input.taskId, deps.config));
+      // 墙钟预算门在创建认领行与任何目录之前：超限 = 等待信号（不改状态、不重试）。
+      plan = {
+        kind: 'run',
+        spec,
+        wallDeadlineMs: runWallDeadlineMs(db, input.taskId, spec.budget.maxWallSeconds),
+      };
     }
 
     const claimId = CLAIM_ID_PREFIX + randomBytes(12).toString('base64url');
@@ -385,13 +474,39 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
 
     const ledger = createStepLedger(db, claimId);
 
-    // —— 第 2–4 步：workspace → env → trust（确定失败在内部回滚并抛阶段错误）——
-    let prepared: PreparedWorkspace | undefined;
+    // —— 第 2–4 步：engineering 为 workspace → env → trust（确定失败在内部回滚并
+    // 抛阶段错误）；research/experiment 为 runRoot/artifactRoot 创建与清理登记 ——
+    let prepared: CleanupCapable | undefined;
+    let worktreeSelector: string | undefined;
+    let executorAgent: string | undefined;
+    let preparedWorkspaceView:
+      | { readonly workspaceId: string; readonly hostPath: string; readonly taskDirRel: string }
+      | undefined;
     try {
-      prepared = await prepareWorkspace(
-        { db, jj: deps.jj, env: deps.env, config: deps.config, trustProvision, ledger },
-        { claimId, spec, repoHostPath: repo.hostPath },
-      );
+      if (plan.kind === 'engineering') {
+        const ws = await prepareWorkspace(
+          { db, jj: deps.jj, env: deps.env, config: deps.config, trustProvision, ledger },
+          { claimId, spec: plan.spec, repoHostPath: plan.repoHostPath },
+        );
+        prepared = ws;
+        worktreeSelector = `path:${ws.hostPath}`;
+        executorAgent = plan.spec.agentPolicy.executor;
+        preparedWorkspaceView = { workspaceId: ws.workspaceId, hostPath: ws.hostPath, taskDirRel: ws.taskDirRel };
+      } else {
+        const rr = await prepareRunRoot(
+          { db, ledger },
+          {
+            taskId: input.taskId,
+            runRoot: plan.spec.runRoot,
+            artifactRoot: plan.spec.artifactRoot,
+            actor: coordinatorSession,
+          },
+        );
+        prepared = rr;
+        // worker 以 runRoot 启动（工作目录与证据根目录）；claims 不再只接受 hostPath。
+        worktreeSelector = `path:${rr.runRoot}`;
+        executorAgent = plan.spec.agentPolicy.executor;
+      }
     } catch (err) {
       if (err instanceof GovError && err.code === 'E_CLAIM_UNCERTAIN') {
         // 准备资源不清理（外部可能仍在建），认领 UNCERTAIN 阻断第二认领。
@@ -401,12 +516,15 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       await releaseClaim(claimId, input.taskId, coordinatorSession, 'prepare', undefined);
       throw err;
     }
+    if (worktreeSelector === undefined || executorAgent === undefined) {
+      throw new GovError('E_CLAIM_PREP_FAILED', '认领准备回执缺失（内部不变量破坏）');
+    }
 
     // —— 第 5 步：worker 启动（同任务尝试计数；信任门首死不盲重试）——
     const attempt = attemptsBefore + 1;
     const wsOp = ledger.begin('worker-start', {
       task: String(task.orca_task_id),
-      worktree: `path:${prepared.hostPath}`,
+      worktree: worktreeSelector,
       retryOf: input.retryOf ?? null,
       attempt,
     });
@@ -415,8 +533,8 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       const started = await withStepTimeout(
         deps.orca.workerStart({
           task: String(task.orca_task_id),
-          worktree: `path:${prepared.hostPath}`,
-          agent: spec.agentPolicy.executor,
+          worktree: worktreeSelector,
+          agent: executorAgent,
           ...(input.retryOf !== undefined ? { retryOf: input.retryOf } : {}),
         }),
         stepTimeoutMs,
@@ -505,6 +623,12 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     });
 
     // —— 第 6 步：DISPATCHED + executor 令牌（原子提交）——
+    // 令牌期限：engineering 沿用任务书 maxWallSeconds（v1 语义）；research/
+    // experiment 取 min(剩余任务墙钟, 配置上限)，重派沿用同一锚定截止。
+    const tokenTtlSeconds =
+      plan.kind === 'engineering'
+        ? plan.spec.budget.maxWallSeconds
+        : runTokenTtlSeconds(plan.wallDeadlineMs, deps.workerTokenTtlCapSeconds);
     const dispatchedAt = new Date().toISOString();
     const issued = withTransaction(db, (tx) => {
       applyClaimTransition(tx, claimId, 'DISPATCHED');
@@ -512,7 +636,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         role: 'executor',
         taskId: input.taskId,
         claimId,
-        ttlSeconds: spec.budget.maxWallSeconds,
+        ttlSeconds: tokenTtlSeconds,
       });
       tx.prepare(
         'UPDATE claims SET dispatch_id = ?, terminal_handle = ?, claimer_session = ?, token_hash = ?, workspace_id = ?, updated_at = ? WHERE claim_id = ?',
@@ -521,7 +645,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         receipt.terminalHandle ?? null,
         coordinatorSession,
         sha256Hex(token.token),
-        prepared.workspaceId,
+        preparedWorkspaceView === undefined ? null : preparedWorkspaceView.workspaceId,
         dispatchedAt,
         claimId,
       );
@@ -541,17 +665,33 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       promptSetHash: promptSetHash(),
     });
 
+    if (plan.kind === 'engineering') {
+      const view = preparedWorkspaceView;
+      if (view === undefined) {
+        throw new GovError('E_CLAIM_PREP_FAILED', '工程工作区回执缺失（内部不变量破坏）');
+      }
+      return {
+        claimId,
+        taskId: input.taskId,
+        status: 'DISPATCHED',
+        dispatchId: receipt.dispatchId,
+        terminalHandle: receipt.terminalHandle ?? null,
+        workType: 'engineering' as const,
+        workspace: view,
+        executorToken: issued.token,
+        executorCapabilityId: issued.capabilityId,
+        executorTokenExpiresAt: issued.expiresAt,
+      };
+    }
     return {
       claimId,
       taskId: input.taskId,
       status: 'DISPATCHED',
       dispatchId: receipt.dispatchId,
       terminalHandle: receipt.terminalHandle ?? null,
-      workspace: {
-        workspaceId: prepared.workspaceId,
-        hostPath: prepared.hostPath,
-        taskDirRel: prepared.taskDirRel,
-      },
+      workType: plan.spec.workType,
+      runRoot: plan.spec.runRoot,
+      artifactRoot: plan.spec.artifactRoot,
       executorToken: issued.token,
       executorCapabilityId: issued.capabilityId,
       executorTokenExpiresAt: issued.expiresAt,
@@ -591,6 +731,25 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     }
     if (String(claim.status) !== 'DISPATCHED') {
       throw new GovError('E_CLAIM_STATE_INVALID', `认领状态 ${String(claim.status)} 不可接受(须 DISPATCHED): ${input.claimId}`);
+    }
+    // P1.1 分支：research/experiment 认领不绑定代码工作区与容器（runRoot 即工作
+    // 目录，天然可写），accept 不做工程工作区校验与写权限切换，直接翻状态。
+    if (readTaskWorkType(db, input.taskId) !== 'engineering') {
+      applyClaimTransition(db, input.claimId, 'ACTIVE');
+      const transition = applyTaskTransition(db, input.taskId, 'accept', {
+        actor: input.session,
+        payload: { claimId: input.claimId },
+      });
+      const spec = asRunOrientedSpec(loadDeclaredSpecAny(db, input.taskId, deps.config));
+      return {
+        taskId: input.taskId,
+        claimId: input.claimId,
+        status: 'ACTIVE' as const,
+        taskStatus: transition.to,
+        workType: spec.workType,
+        runRoot: spec.runRoot,
+        artifactRoot: spec.artifactRoot,
+      };
     }
     if (claim.workspace_id === null) {
       throw new GovError('E_CLAIM_STATE_INVALID', `认领未绑定工作区: ${input.claimId}`);
@@ -661,6 +820,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       claimId: input.claimId,
       status: 'ACTIVE',
       taskStatus: transition.to,
+      workType: 'engineering' as const,
       workspace: {
         hostPath: String(workspace.host_path),
         taskDirRel,
@@ -724,6 +884,8 @@ export interface ClaimHandlersDeps {
   readonly stepTimeoutMs?: number | undefined;
   /** T6.2 任务并发准入；生产装配注入（见 ClaimServiceDeps.concurrency）。 */
   readonly concurrency?: ConcurrencyLimits | undefined;
+  /** P1.1 worker 令牌期限配置上限（见 ClaimServiceDeps.workerTokenTtlCapSeconds）。 */
+  readonly workerTokenTtlCapSeconds?: number | undefined;
 }
 
 function buildService(deps: ClaimHandlersDeps, ctx: ActionContext): ClaimService {
@@ -736,6 +898,9 @@ function buildService(deps: ClaimHandlersDeps, ctx: ActionContext): ClaimService
     ...(deps.trustProvision !== undefined ? { trustProvision: deps.trustProvision } : {}),
     ...(deps.stepTimeoutMs !== undefined ? { stepTimeoutMs: deps.stepTimeoutMs } : {}),
     ...(deps.concurrency !== undefined ? { concurrency: deps.concurrency } : {}),
+    ...(deps.workerTokenTtlCapSeconds !== undefined
+      ? { workerTokenTtlCapSeconds: deps.workerTokenTtlCapSeconds }
+      : {}),
   });
 }
 

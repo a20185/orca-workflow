@@ -34,6 +34,7 @@ test('claim 成功全链：DISPATCHED、current_claim_id、workspaces 行、exec
   try {
     const { taskId } = await declareSampleTask(h);
     const claim = await makeService(h).claim(SESSION, { taskId });
+    assert.ok(claim.workType === 'engineering');
 
     assert.equal(claim.status, 'DISPATCHED');
     assert.equal(claim.taskId, taskId);

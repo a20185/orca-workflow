@@ -45,6 +45,7 @@ test('accept 成功：任务与认领均 ACTIVE、setWritable 调一次、返回
     const service = makeService(h);
     const { taskId, claimId } = await dispatch(h, service);
     const accepted = await service.accept({ taskId, claimId, tokenClaimId: claimId, session: SESSION });
+    assert.ok(accepted.workType === 'engineering');
 
     assert.equal(accepted.status, 'ACTIVE');
     assert.equal(accepted.taskStatus, 'ACTIVE');

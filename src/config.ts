@@ -30,6 +30,26 @@ export const govConfigSchema = z.strictObject({
     .string()
     .min(1)
     .refine((p) => p.startsWith('/'), { message: 'archiveRoot 必须是以 / 开头的绝对路径' }),
+  // 模型通道登记（P1.1 TaskSpec v2 stageChannels 的引用面）：任务书只能引用这里
+  // 已配置的 channelId；settingsPath 是 P1.3 绝对路径 settings 注入的载体。配置文件
+  // 只登记路径，不携带任何凭据（凭据只存在于 settings 文件本体）。
+  channels: z
+    .array(
+      z.strictObject({
+        channelId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, {
+          message: 'channelId 只允许 [A-Za-z0-9._-] 且不以 . _ - 开头',
+        }),
+        settingsPath: z
+          .string()
+          .min(1)
+          .refine((p) => p.startsWith('/'), { message: 'settingsPath 必须是以 / 开头的绝对路径' }),
+      }),
+    )
+    .min(1)
+    .refine((channels) => new Set(channels.map((c) => c.channelId)).size === channels.length, {
+      message: 'channels 内 channelId 不得重复',
+    })
+    .optional(),
 });
 
 export type RepoConfig = z.infer<typeof repoConfigSchema>;

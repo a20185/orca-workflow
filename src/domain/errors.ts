@@ -73,6 +73,10 @@ export const GOV_ERROR_CODES = [
   'E_CHILD_DEPTH_EXCEEDED',
   'E_CHILD_EXISTS',
   'E_PARENT_DIVERGED',
+  // P1.1 TaskSpec v2：engineering 专用 riskLevel 缺失或未知值（不凭空推断）；
+  // stageChannels 引用未配置通道，或值形状夹带路径/凭据而非通道引用。
+  'E_RISK_LEVEL_INVALID',
+  'E_CHANNEL_NOT_CONFIGURED',
 ] as const;
 
 export type GovErrorCode = (typeof GOV_ERROR_CODES)[number];

@@ -3,6 +3,11 @@
  * T3.x 业务动词后续经 registerHandler 接入；契约内（§9.1）未注册动作由
  * server 层返回 E_ACTION_UNIMPLEMENTED。
  *
+ * P1.1 TaskSpec v2 路由：declare/claim/accept 复用既有动作名，按任务书
+ * workType 的分支在 tasks.ts/claims.ts 服务内部完成（engineering 走原 workspace
+ * 管线；research/experiment 走 runRoot 路径）——本注册表与 P0.3 生产装配不新增
+ * 第二套入口、适配器层或 v1 启动路径。
+ *
  * 本模块与 server.ts / auth.ts / operations.ts 在整条调用链上禁止
  * import node:child_process：payload 的任何字段只作为数据查库或校验，
  * 绝不拼接为 shell 命令或文件路径执行。

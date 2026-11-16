@@ -104,6 +104,69 @@ test('生产装配：12 个动作全部注册可达（行为探针逐个命中 h
   }
 });
 
+test('v2 任务书经生产装配 declare 路由：research/experiment/engineering 校验分支真实可达', async () => {
+  const h = await host();
+  const tokens = await roleTokens(h);
+  const v2Research: Record<string, unknown> = {
+    schemaVersion: 2,
+    taskId: 'gt-probe-v2r',
+    problem: '调研探针',
+    inScope: ['模型路由'],
+    outOfScope: ['实现'],
+    nonGoals: ['不写代码'],
+    workType: 'research',
+    complexity: 'simple',
+    stageChannels: {},
+    sourceScope: ['官方文档'],
+    runRoot: '/tmp/gov-probe-v2-run',
+    artifactRoot: '/srv/delivery/gov-probe-v2',
+    agentPolicy: { executor: 'opencode', reviewer: 'claude' },
+    budget: { maxSources: 5, maxSourceBytes: 102_400, maxWallSeconds: 600 },
+  };
+  const v2Engineering: Record<string, unknown> = {
+    schemaVersion: 2,
+    taskId: 'gt-probe-v2e',
+    problem: '工程探针',
+    inScope: ['src/'],
+    outOfScope: ['docs/'],
+    nonGoals: ['不换模型'],
+    workType: 'engineering',
+    complexity: 'medium',
+    stageChannels: {},
+    riskLevel: 'ultra',
+    ownedPaths: ['src/a.ts'],
+    repoId: 'demo',
+    target: { kind: 'top-level', bookmark: 'main' },
+    baseCommitId: '1f'.repeat(20),
+    acceptanceCriteria: [
+      { type: 'manual', criterionId: 'm1', config: { description: '人工验收' } },
+    ],
+    agentPolicy: { executor: 'opencode', reviewer: 'claude' },
+    budget: { maxReviewRounds: 2, maxWallSeconds: 600, maxEvidenceBytes: 102_400 },
+  };
+
+  // 该宿主配置未登记任何通道：任何 stageChannels 引用都应 E_CHANNEL_NOT_CONFIGURED。
+  const probes: ReadonlyArray<{ readonly name: string; readonly spec: Record<string, unknown>; readonly code: string }> = [
+    { name: 'research 缺来源范围', spec: { ...v2Research, sourceScope: undefined }, code: 'E_SPEC_INVALID' },
+    {
+      name: 'research 引用未配置通道',
+      spec: { ...v2Research, stageChannels: { collect: 'chan-none' } },
+      code: 'E_CHANNEL_NOT_CONFIGURED',
+    },
+    { name: 'engineering 未知 riskLevel', spec: v2Engineering, code: 'E_RISK_LEVEL_INVALID' },
+  ];
+  for (const probe of probes) {
+    // declare 的 payload 即任务书本体（createDeclareHandler 直接以 payload 为 spec）。
+    const result = await call(h, {
+      token: tokens.coordinator,
+      action: 'declare',
+      payload: probe.spec,
+    });
+    expectError(result, probe.code);
+    assert.notEqual(result.status, 501, `v2 declare 路由(${probe.name})不应是未实现`);
+  }
+});
+
 test('生产装配：claim 在两任务占用时经 HTTP 阻断（E_BUDGET_EXCEEDED 等待，不触适配器）', async () => {
   const h = await host();
   const tokens = await roleTokens(h);
