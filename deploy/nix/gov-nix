@@ -1,0 +1,435 @@
+#!/bin/bash
+# gov-nix —— gov 环境的 Nix 工具锁定入口（T7.1 / P0.5）。
+#
+# 职责边界（已裁定，不重开）：只锁定任务可用工具与依赖的版本
+# （flake.nix + 提交入库的 flake.lock）。文件权限隔离与资源限制仍由
+# Docker 双层挂载与 create.sh 固定参数承担（deploy/README.md）。
+#
+# 失败关闭契约：nix 缺失、版本过低、flake.lock 缺失、lock 与 flake.nix
+# 不匹配（lock-stale）、评估失败、工具属性名在锁定 nixpkgs 中不存在、
+# gc root 登记目录不可写——一律非零退出并输出单行 JSON 回执，绝不静默
+# 回退到系统包（PATH 上的 node/git/jj 不经本入口不得作为任务工具面）。
+#
+# 全局清理红线：本脚本不执行 nix-collect-garbage、nix store gc 或任何
+# profile 删除；清理只发生在 gc-root-remove 对单个任务 root 的逐一删除。
+#
+# 用法：
+#   gov-nix preflight                     # 只做环境与锁文件校验，不构建
+#   gov-nix env [-c CMD...]               # 按锁文件进入 devShell（-c 直通执行）
+#   gov-nix gc-root-register <taskId>     # 登记任务级 gc root（幂等 upsert）
+#   gov-nix gc-root-remove <taskId>       # 删除该任务 root（已不存在视为成功）
+#   gov-nix gc-root-list                  # 列出已登记 root 与存活状态
+#
+# 环境变量：
+#   GOV_NIX_STATE_DIR        状态目录（默认 ${XDG_STATE_HOME:-~/.local/state}
+#                            /gov/nix；内含 registry.jsonl 与 gcroots.d/）
+#   GOV_NIX_GCROOTS_SCAN_DIR 间接 gc root 落点覆盖（默认按 nix 官方扫描目录
+#                            发现：per-user → /nix/var/nix/gcroots，均不可写
+#                            则失败关闭——登记不到被扫描位置的 root 不给假保护）
+#
+# stdout 回执约定与 scripts/orca-vm/ 一致：仅最终单行 JSON；例外是
+# `env`（直通执行器，子命令输出归子命令，回执走 stderr）。
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE_DIR="${GOV_NIX_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/gov/nix}"
+MIN_NIX_VERSION=2013 # 2.13：--no-update-lock-file / nix eval --json 稳定期
+
+# JSON 字符串字面量（含引号转义）：优先 python3，缺失时退化到字符净化。
+json_str() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.argv[1]))' "$1"
+  else
+    printf '"%s"' "$(printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g')"
+  fi
+}
+
+# 单行失败回执 + 非零退出。stage 见文件头注释。
+fail() {
+  local stage="$1" message="$2"
+  printf '{"schemaVersion":1,"ok":false,"stage":%s,"message":%s}\n' \
+    "$(json_str "$stage")" "$(json_str "$message")"
+  exit 1
+}
+
+# 所有 nix 调用统一旗标：flake 评估所需的实验特性不依赖用户 nix.conf。
+run_nix() {
+  nix --extra-experimental-features "nix-command flakes" "$@"
+}
+
+# python3 heredoc 辅助：成功时 stdout 落 PY_OUT；失败返回非零（不直接
+# fail——调用点在 || 链上，fail 必须发生在当前 shell，否则回执被 $() 吃掉）。
+PY_OUT=""
+run_py() {
+  local tmpf
+  command -v python3 >/dev/null 2>&1 || return 127
+  tmpf="$(mktemp "${TMPDIR:-/tmp}/gov-nix-py-XXXXXX")" || return 1
+  if ! python3 "$@" > "$tmpf"; then
+    rm -f "$tmpf"
+    return 1
+  fi
+  PY_OUT="$(cat "$tmpf")"
+  rm -f "$tmpf"
+}
+
+gate_python3() {
+  command -v python3 >/dev/null 2>&1 || fail registry "本子命令需要 python3（registry 与探针校验的 JSON 处理依赖它）"
+}
+
+# ---------------------------------------------------------------------------
+# 门 1：nix 存在且版本可解析（低于下限视为环境不可用，失败关闭）。
+# ---------------------------------------------------------------------------
+gate_nix_present() {
+  command -v nix >/dev/null 2>&1 || fail nix-missing "nix 不在 PATH：本机未安装 Nix。gov-nix 不回退系统包，请先安装 Nix（见 deploy/nix/README.md）"
+  local raw version major minor packed
+  raw="$(nix --version 2>/dev/null)" || fail nix-version "nix --version 执行失败"
+  version="$(printf '%s' "$raw" | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)"
+  if [ -z "$version" ]; then
+    fail nix-version "无法从 'nix --version' 输出解析版本号：$raw"
+  fi
+  major="${version%%.*}"
+  minor="$(printf '%s' "$version" | cut -d. -f2)"
+  packed=$((major * 1000 + ${minor:-0}))
+  if [ "$packed" -lt "$MIN_NIX_VERSION" ]; then
+    fail nix-version "Nix $version 低于下限 2.13（--no-update-lock-file / eval --json 语义稳定期）"
+  fi
+  NIX_VERSION="$version"
+}
+
+# ---------------------------------------------------------------------------
+# 门 2：flake.lock 存在（提交入库是硬要求；缺失=锁未生成，不是可跳过态）。
+# ---------------------------------------------------------------------------
+gate_lock_present() {
+  if [ ! -f "$SCRIPT_DIR/flake.lock" ]; then
+    fail lock-missing "deploy/nix/flake.lock 不存在。在有 nix 的宿主上运行 'nix flake lock' 生成并提交入库（见 deploy/nix/README.md）"
+  fi
+}
+
+# 评估探针：成功把 JSON 落 EVAL_OUT；失败按 stderr 线索分类（lock 不新鲜/
+# store 不可达/评估失败），全部失败关闭，分类只为回执可诊断。
+EVAL_OUT=""
+eval_probe() {
+  local attr="$1" out rc=0
+  out="$(cd "$SCRIPT_DIR" && run_nix eval --json --no-update-lock-file "$attr" 2>&1)" || rc=1
+  if [ "$rc" -ne 0 ]; then
+    if printf '%s' "$out" | grep -qi 'lock file'; then
+      fail lock-stale "flake.lock 与 flake.nix 的 inputs 不匹配：$out"
+    fi
+    if printf '%s' "$out" | grep -qiE 'daemon|could not connect|socket'; then
+      fail nix-store "nix store/daemon 不可达：$out"
+    fi
+    fail eval "flake 评估失败：$out"
+  fi
+  EVAL_OUT="$out"
+}
+
+# ---------------------------------------------------------------------------
+# 门 3：probe.packageNames 可评估（lock 一致性 + flake 语法）；
+# 门 4：probe.results.<system> 里每个工具属性名都存在于锁定的 nixpkgs。
+# 二者都不实例化任何包（无构建、无 IFD）。
+# ---------------------------------------------------------------------------
+gate_probe() {
+  local system missing
+  eval_probe '.#probe.packageNames'
+  run_py - "$EVAL_OUT" <<'PYEOF' || fail eval "probe.packageNames 校验失败（python3 或 JSON 解析）"
+import json, sys
+try:
+    v = json.loads(sys.argv[1])
+except Exception as e:
+    sys.exit(f"probe.packageNames 不是合法 JSON: {e}")
+if not (isinstance(v, list) and v and all(isinstance(x, str) and x for x in v)):
+    sys.exit("probe.packageNames 应为非空字符串数组")
+PYEOF
+
+  system="$(run_nix config show system 2>/dev/null | sed -nE 's/^system[[:space:]]*=[[:space:]]*//p' | head -n1)" || true
+  if [ -z "$system" ]; then
+    fail nix-config "无法读取 'nix config show system'"
+  fi
+  case "$system" in
+    x86_64-linux | aarch64-linux | x86_64-darwin | aarch64-darwin) ;;
+    *) fail eval "当前系统 '$system' 不在 flake 支持清单内" ;;
+  esac
+  eval_probe ".#probe.results.$system"
+  run_py - "$EVAL_OUT" <<'PYEOF' || fail package-missing "probe.results 校验失败（python3 或 JSON 解析）"
+import json, sys
+try:
+    v = json.loads(sys.argv[1])
+except Exception as e:
+    sys.exit(f"probe.results 不是合法 JSON: {e}")
+if not isinstance(v, dict) or not v:
+    sys.exit("probe.results 应为非空对象")
+absent = sorted(k for k, present in v.items() if present is not True)
+if absent:
+    print(",".join(absent))
+PYEOF
+  missing="$PY_OUT"
+  if [ -n "$missing" ]; then
+    fail package-missing "工具属性名在锁定的 nixpkgs 中不存在：${missing}（改 flake.nix 的 toolPackageNames 后需重锁）"
+  fi
+  PROBE_SYSTEM="$system"
+}
+
+# 全部门（preflight = 门 1-4 串行）。
+all_gates() {
+  gate_nix_present
+  gate_lock_present
+  gate_probe
+}
+
+# ---------------------------------------------------------------------------
+# taskId 校验与命名：sanitized + 原始 id 的 sha256 前 8 位，保证不同 taskId
+# 永不碰撞（sanitization 造成的同形 id 也区分开）。scan_name_for 是纯函数
+#（只打印），校验失败由调用方在当前 shell fail——fail 进 $() 会被吞掉。
+# ---------------------------------------------------------------------------
+validate_task_id() {
+  local task_id="$1"
+  if [ -z "$task_id" ] || [ "${#task_id}" -gt 128 ]; then
+    return 1
+  fi
+  case "$task_id" in
+    */*) return 1 ;;
+  esac
+  return 0
+}
+
+scan_name_for() {
+  local task_id="$1" sanitized digest
+  sanitized="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9._-' '_' | tr -d '\n')"
+  run_py -c 'import hashlib,sys; sys.stdout.write(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8])' "$task_id"
+  digest="$PY_OUT"
+  printf 'gov-nix-%s-%s' "$sanitized" "$digest"
+}
+
+# 发现 nix GC 会扫描的登记目录：per-user（多用户安装的标准落点）→ 全局
+# gcroots（单用户 Linux）。都不可写返回非零——登记进不被扫描的目录等于
+# 假保护，宁可失败关闭。GOV_NIX_GCROOTS_SCAN_DIR 显式覆盖优先。
+discover_scan_dir() {
+  if [ -n "${GOV_NIX_GCROOTS_SCAN_DIR:-}" ]; then
+    if mkdir -p "$GOV_NIX_GCROOTS_SCAN_DIR" 2>/dev/null && [ -d "$GOV_NIX_GCROOTS_SCAN_DIR" ]; then
+      printf '%s' "$GOV_NIX_GCROOTS_SCAN_DIR"
+      return 0
+    fi
+    return 1
+  fi
+  local per_user="/nix/var/nix/gcroots/per-user/$(id -un)"
+  if mkdir -p "$per_user" 2>/dev/null && [ -w "$per_user" ]; then
+    printf '%s' "$per_user"
+    return 0
+  fi
+  if [ -d /nix/var/nix/gcroots ] && [ -w /nix/var/nix/gcroots ]; then
+    printf '%s' '/nix/var/nix/gcroots'
+    return 0
+  fi
+  return 1
+}
+
+registry_file() { printf '%s/registry.jsonl' "$STATE_DIR"; }
+
+# registry.jsonl 按 taskId 原值 upsert（单行 JSONL；损坏行=失败关闭）。
+registry_upsert() {
+  local entry="$1"
+  mkdir -p "$STATE_DIR" 2>/dev/null || fail registry "状态目录不可创建：$STATE_DIR"
+  run_py - "$(registry_file)" "$entry" <<'PYEOF' || fail registry "registry upsert 失败"
+import json, os, sys
+reg_path, new_line = sys.argv[1], sys.argv[2]
+entry = json.loads(new_line)
+entries = []
+if os.path.exists(reg_path):
+    with open(reg_path, encoding="utf-8") as f:
+        for ln in f:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                e = json.loads(ln)
+            except json.JSONDecodeError:
+                sys.exit(f"registry 存在非 JSON 行：{ln[:80]}")
+            if e.get("taskId") != entry["taskId"]:
+                entries.append(e)
+entries.append(entry)
+tmp = reg_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    for e in entries:
+        f.write(json.dumps(e, ensure_ascii=False) + "\n")
+os.replace(tmp, reg_path)
+PYEOF
+}
+
+# 删除 registry 中该 taskId 的行，把被删条目的 root/scanLink 以 JSON 写
+# PY_OUT（无条目时输出 null）——remove 按登记记录逐项清理，不重算命名。
+registry_drop() {
+  local task_id="$1"
+  if [ ! -f "$(registry_file)" ]; then
+    PY_OUT="null"
+    return 0
+  fi
+  run_py - "$(registry_file)" "$task_id" <<'PYEOF' || fail registry "registry drop 失败"
+import json, os, sys
+reg_path, task_id = sys.argv[1], sys.argv[2]
+kept, dropped = [], None
+with open(reg_path, encoding="utf-8") as f:
+    for ln in f:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            e = json.loads(ln)
+        except json.JSONDecodeError:
+            sys.exit(f"registry 存在非 JSON 行：{ln[:80]}")
+        if e.get("taskId") == task_id:
+            dropped = e
+        else:
+            kept.append(e)
+tmp = reg_path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    for e in kept:
+        f.write(json.dumps(e, ensure_ascii=False) + "\n")
+os.replace(tmp, reg_path)
+print(json.dumps(dropped, ensure_ascii=False))
+PYEOF
+}
+
+cmd_preflight() {
+  gate_python3
+  all_gates
+  printf '{"schemaVersion":1,"ok":true,"stage":"preflight","nixVersion":%s,"system":%s}\n' \
+    "$(json_str "$NIX_VERSION")" "$(json_str "$PROBE_SYSTEM")"
+}
+
+cmd_env() {
+  gate_python3
+  all_gates
+  # 直通执行器：子命令的 stdout 归子命令；本入口的回执走 stderr。
+  printf '{"schemaVersion":1,"ok":true,"stage":"env","system":%s}\n' \
+    "$(json_str "$PROBE_SYSTEM")" >&2
+  if [ "${1:-}" = "-c" ] && [ "$#" -ge 2 ]; then
+    shift
+    cd "$SCRIPT_DIR"
+    exec nix --extra-experimental-features "nix-command flakes" \
+      develop .#gov --no-update-lock-file -c "$@"
+  fi
+  cd "$SCRIPT_DIR"
+  exec nix --extra-experimental-features "nix-command flakes" \
+    develop .#gov --no-update-lock-file
+}
+
+cmd_gc_root_register() {
+  local task_id="${1:-}"
+  if ! validate_task_id "$task_id"; then
+    fail usage "taskId 非法（空、超 128 字符或含 '/'）"
+  fi
+  gate_python3
+  all_gates
+  local scan_name out_link scan_dir scan_link store_path replaced=0
+  scan_name="$(scan_name_for "$task_id")" || fail registry "taskId 摘要计算失败（需要 python3）"
+  out_link="$STATE_DIR/gcroots.d/$scan_name"
+  if [ -e "$out_link" ] || [ -L "$out_link" ]; then
+    replaced=1
+  fi
+  mkdir -p "$STATE_DIR/gcroots.d" 2>/dev/null || fail registry "状态目录不可创建：$STATE_DIR/gcroots.d"
+
+  # 构建锁定工具聚合，把 out-link 落在状态目录（真实闭包句柄）。
+  if ! (cd "$SCRIPT_DIR" && run_nix build --no-update-lock-file -o "$out_link" '.#gov-task-tools'); then
+    fail gcroot-build "nix build .#gov-task-tools 失败（taskId=${task_id}）"
+  fi
+  if [ ! -L "$out_link" ]; then
+    fail gcroot-build "构建成功但 out-link 未生成：$out_link"
+  fi
+  store_path="$(readlink "$out_link")"
+
+  # 间接 root：扫描目录里的符号链接指向 out-link（官方 GC roots 机制）。
+  # 先 rm 再 ln：-n 在 BSD ln 不可移植，且重登记时闭包已由 out-link 保住。
+  scan_dir="$(discover_scan_dir)" || fail gcroot-scan-dir "找不到可写的 nix GC 扫描目录（per-user 与 /nix/var/nix/gcroots 均不可用）。用 GOV_NIX_GCROOTS_SCAN_DIR 显式指定"
+  scan_link="$scan_dir/$scan_name"
+  rm -f "$scan_link"
+  ln -s "$out_link" "$scan_link" 2>/dev/null || fail gcroot-scan-dir "无法在扫描目录创建符号链接：$scan_link"
+  if [ ! -L "$scan_link" ]; then
+    fail gcroot-scan-dir "扫描目录符号链接未生效：$scan_link"
+  fi
+
+  registry_upsert "$(printf '{"registeredAt":%s,"taskId":%s,"scanName":%s,"root":%s,"scanLink":%s,"storePath":%s}' \
+    "$(json_str "$(date -u +%Y-%m-%dT%H:%M:%SZ)")" \
+    "$(json_str "$task_id")" "$(json_str "$scan_name")" "$(json_str "$out_link")" \
+    "$(json_str "$scan_link")" "$(json_str "$store_path")")"
+
+  printf '{"schemaVersion":1,"ok":true,"stage":"gc-root-register","taskId":%s,"scanName":%s,"root":%s,"scanLink":%s,"storePath":%s,"replaced":%s}\n' \
+    "$(json_str "$task_id")" "$(json_str "$scan_name")" "$(json_str "$out_link")" "$(json_str "$scan_link")" "$(json_str "$store_path")" "$replaced"
+}
+
+cmd_gc_root_remove() {
+  local task_id="${1:-}"
+  if ! validate_task_id "$task_id"; then
+    fail usage "taskId 非法（空、超 128 字符或含 '/'）"
+  fi
+  # 删除不需要 nix：只动 registry 登记的符号链接与记录本身——环境损坏时
+  # 清理路径必须仍然可用（与 destroy.sh 不依赖构建工具同理）。按登记记录
+  # 逐项删除（root/scanLink 来自 registry，不重算命名）；绝不调用任何形式
+  # 的全局 GC。registry 维护需要 python3，缺失即失败关闭。
+  gate_python3
+  local removed=0 entry root scan_link
+  registry_drop "$task_id"
+  if [ "$PY_OUT" != "null" ]; then
+    removed=1
+    entry="$PY_OUT"
+    root="$(printf '%s' "$entry" | python3 -c 'import json,sys; e=json.load(sys.stdin); sys.stdout.write(e.get("root",""))')"
+    scan_link="$(printf '%s' "$entry" | python3 -c 'import json,sys; e=json.load(sys.stdin); sys.stdout.write(e.get("scanLink",""))')"
+    if [ -n "$root" ]; then
+      rm -f "$root" 2>/dev/null || fail gcroot-remove "root 删除失败：$root"
+    fi
+    if [ -n "$scan_link" ]; then
+      rm -f "$scan_link" 2>/dev/null || fail gcroot-remove "扫描符号链接删除失败：$scan_link"
+    fi
+  fi
+  printf '{"schemaVersion":1,"ok":true,"stage":"gc-root-remove","taskId":%s,"removed":%s}\n' \
+    "$(json_str "$task_id")" "$removed"
+}
+
+cmd_gc_root_list() {
+  # 不需要 nix：纯 registry 读取 + 符号链接存活检查。
+  local reg
+  reg="$(registry_file)"
+  if [ ! -f "$reg" ]; then
+    printf '{"schemaVersion":1,"ok":true,"stage":"gc-root-list","roots":[]}\n'
+    exit 0
+  fi
+  gate_python3
+  run_py - "$reg" <<'PYEOF' || fail registry "registry 解析失败"
+import json, os, sys
+reg_path = sys.argv[1]
+rows = []
+with open(reg_path, encoding="utf-8") as f:
+    for ln in f:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            e = json.loads(ln)
+        except json.JSONDecodeError:
+            sys.exit(f"registry 存在非 JSON 行：{ln[:80]}")
+        e["live"] = os.path.islink(e.get("scanLink", "")) or os.path.islink(e.get("root", ""))
+        rows.append(e)
+print(json.dumps(rows, ensure_ascii=False))
+PYEOF
+  printf '{"schemaVersion":1,"ok":true,"stage":"gc-root-list","roots":%s}\n' "$PY_OUT"
+}
+
+usage() {
+  cat >&2 <<'EOF'
+用法：gov-nix <子命令> [参数]
+  preflight                 校验 nix、flake.lock、评估与工具属性名（不构建）
+  env [-c CMD...]           按锁文件进入 devShell；-c 在其中直通执行命令
+  gc-root-register <taskId> 登记任务级 gc root（幂等 upsert）
+  gc-root-remove <taskId>   删除该任务 root（已不存在视为成功；无全局 GC）
+  gc-root-list              列出已登记 root 与存活状态
+EOF
+  exit 2
+}
+
+case "${1:-}" in
+  preflight) shift; cmd_preflight "$@" ;;
+  env) shift; cmd_env "$@" ;;
+  gc-root-register) shift; cmd_gc_root_register "$@" ;;
+  gc-root-remove) shift; cmd_gc_root_remove "$@" ;;
+  gc-root-list) shift; cmd_gc_root_list "$@" ;;
+  *) usage ;;
+esac

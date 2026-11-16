@@ -1,0 +1,2 @@
+# GOV_NIX_STATE_DIR 指到仓库内时的落点（默认在 XDG 状态目录，不入库）。
+state/
