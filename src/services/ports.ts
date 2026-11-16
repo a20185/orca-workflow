@@ -36,6 +36,13 @@ export interface OrcaPort {
     readonly deps?: readonly string[] | undefined;
     readonly parent?: string | undefined;
   }): Promise<{ ok: true; raw: TaskReceipt }>;
+  /**
+   * agent 的两种取值（P1.3）：无阶段通道时为 harness 本名（agentPolicy 选择）；
+   * 有阶段通道时为 agent Command（如 `claude --settings <绝对路径>`），settings
+   * 只经该命令字符串注入——workerStart 没有 settings 参数，CLI 也没有该旗标。
+   * run 是调用方已知的 Run 钉扎（P1.1 串扰防护）：提供时适配器显式携带 --run，
+   * 不再依赖机器级当前 Run 绑定；缺省沿用适配器构造期的钉扎或旧解析行为。
+   */
   workerStart(input: {
     readonly task: string;
     readonly worktree: string;
@@ -44,6 +51,7 @@ export interface OrcaPort {
     readonly retryOf?: string | undefined;
     readonly repo?: string | undefined;
     readonly name?: string | undefined;
+    readonly run?: string | undefined;
   }): Promise<{ ok: true; raw: WorkerStartReceipt }>;
 }
 

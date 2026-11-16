@@ -50,6 +50,11 @@ export const govConfigSchema = z.strictObject({
       message: 'channels 内 channelId 不得重复',
     })
     .optional(),
+  // P1.3 Run 钉扎：部署期已知的本 gov 实例所属 Orca Run。提供时派发类动词
+  // （task-create/worker-start）显式携带 --run，不再解析机器级当前 Run 绑定——
+  // 并行/收尾期其他会话的编排调用会翻转该绑定，造成 task_not_found 串扰
+  // （P1.1 integration ③ 实证）。缺省保持旧解析行为（调用面清单见 phase-1.3 报告）。
+  orcaRunId: z.string().min(1).optional(),
 });
 
 export type RepoConfig = z.infer<typeof repoConfigSchema>;

@@ -21,16 +21,26 @@ import type { GovConfig } from '../config.ts';
 import { formatZodIssues, GovError } from '../domain/errors.ts';
 import type { TaskSpec } from '../domain/task-spec.ts';
 import {
+  asEngineeringSpec,
   asRunOrientedSpec,
   type RunOrientedSpec,
+  type TaskSpecAny,
   type WorkType,
+  workTypeOf,
 } from '../domain/workflow-spec.ts';
 import { applyClaimTransition, type ClaimStatus } from '../state/claim-machine.ts';
 import { applyTaskTransition } from '../state/task-machine.ts';
 import { withTransaction } from '../db/database.ts';
 import { beginOperation, canonicalRequestHash, finalizeOperation } from '../operations.ts';
 import { issueToken } from '../auth.ts';
-import { PROMPT_SET_HASH_EVENT_TYPE, PROMPT_SET_VERSION, promptSetHash } from '../prompts/prompt-set.ts';
+import {
+  PROMPT_SET_HASH_EVENT_TYPE,
+  PROMPT_SET_VERSION,
+  PROMPT_SET_V2_VERSION,
+  promptSetHash,
+  promptSetV2Hash,
+} from '../prompts/prompt-set.ts';
+import { resolveStageAgentLaunch, type ChannelReceipt } from './model-channels.ts';
 import type { WorkerStartReceipt } from '../adapters/orca.ts';
 import {
   isTrustGateFailure,
@@ -142,6 +152,16 @@ function countWorkerStartAttempts(db: DatabaseSync, taskId: string): number {
     .prepare('SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = ?')
     .get(taskId, CLAIM_EVENT_TYPES.workerStartAttempt);
   return Number(row?.c ?? 0);
+}
+
+/** 通道回执的审计载荷字段（无通道时为空对象，attempt 事件 payload 保持 v1 兼容形状）。 */
+function channelReceiptPayload(
+  receipt: ChannelReceipt | undefined,
+): { readonly channelId?: string; readonly settingsPath?: string } {
+  if (receipt === undefined) {
+    return {};
+  }
+  return { channelId: receipt.channelId, settingsPath: receipt.settingsPath };
 }
 
 /**
@@ -379,11 +399,15 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     payload: {
       readonly claimId: string;
       readonly attempt: number;
+      /** P1.3 审计：本次派发实际使用的 agent 值（harness 或 agent Command）。 */
+      readonly agent: string;
       readonly dispatchId: string | null;
       readonly state: string;
       readonly failedStage: string | null;
       readonly retryOf: string | null;
       readonly errorCode?: string;
+      readonly channelId?: string;
+      readonly settingsPath?: string;
     },
   ): void {
     recordTaskEvent(db, taskId, CLAIM_EVENT_TYPES.workerStartAttempt, session, payload);
@@ -434,20 +458,33 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     // 任务书从声明事件恢复（tasks 表无 spec 载荷列，见文件头适配记录）。
     // P1.1 起按 workType 分支：engineering（v1 与 v2 同一管线）走原 workspace
     // 路径；research/experiment 走 runRoot 路径（无代码工作区/容器/信任预置）。
-    const workType: WorkType = readTaskWorkType(db, input.taskId);
+    // P1.3 起联合读取一次：v2 专属字段（stageChannels/complexity）供阶段通道
+    // 解析与 v2 材料指纹使用；工程视图投影照旧供 workspace 管线。
+    const specAny: TaskSpecAny = loadDeclaredSpecAny(db, input.taskId, deps.config);
+    const workType: WorkType = workTypeOf(specAny);
+    // 阶段通道解析在创建认领行与任何资源之前：通道未登记、settings 缺失或形态
+    // 不支持是确定失败，fail-closed 拒绝派发（不消耗 worker 启动尝试次数）。
+    // executor 阶段无通道时 agent 即 agentPolicy 的 harness（v1 行为逐字保持）。
+    const executorChannelId =
+      specAny.schemaVersion === 2 ? specAny.stageChannels['executor'] : undefined;
+    const executorLaunch = resolveStageAgentLaunch(
+      deps.config,
+      specAny.agentPolicy.executor,
+      executorChannelId,
+    );
     type ClaimPlan =
       | { readonly kind: 'engineering'; readonly spec: TaskSpec; readonly repoHostPath: string }
       | { readonly kind: 'run'; readonly spec: RunOrientedSpec; readonly wallDeadlineMs: number };
     let plan: ClaimPlan;
     if (workType === 'engineering') {
-      const spec = loadDeclaredSpec(db, input.taskId, deps.config);
+      const spec = asEngineeringSpec(specAny);
       const repo = deps.config.repos.find((r) => r.repoId === spec.repoId);
       if (repo === undefined) {
         throw new GovError('E_REPO_NOT_CONFIGURED', `repoId 未在配置中: ${spec.repoId}`);
       }
       plan = { kind: 'engineering', spec, repoHostPath: repo.hostPath };
     } else {
-      const spec = asRunOrientedSpec(loadDeclaredSpecAny(db, input.taskId, deps.config));
+      const spec = asRunOrientedSpec(specAny);
       // 墙钟预算门在创建认领行与任何目录之前：超限 = 等待信号（不改状态、不重试）。
       plan = {
         kind: 'run',
@@ -490,7 +527,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         );
         prepared = ws;
         worktreeSelector = `path:${ws.hostPath}`;
-        executorAgent = plan.spec.agentPolicy.executor;
+        executorAgent = executorLaunch.agent;
         preparedWorkspaceView = { workspaceId: ws.workspaceId, hostPath: ws.hostPath, taskDirRel: ws.taskDirRel };
       } else {
         const rr = await prepareRunRoot(
@@ -505,7 +542,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         prepared = rr;
         // worker 以 runRoot 启动（工作目录与证据根目录）；claims 不再只接受 hostPath。
         worktreeSelector = `path:${rr.runRoot}`;
-        executorAgent = plan.spec.agentPolicy.executor;
+        executorAgent = executorLaunch.agent;
       }
     } catch (err) {
       if (err instanceof GovError && err.code === 'E_CLAIM_UNCERTAIN') {
@@ -525,6 +562,8 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     const wsOp = ledger.begin('worker-start', {
       task: String(task.orca_task_id),
       worktree: worktreeSelector,
+      agent: executorAgent,
+      ...(executorLaunch.receipt !== undefined ? { channel: executorLaunch.receipt } : {}),
       retryOf: input.retryOf ?? null,
       attempt,
     });
@@ -536,6 +575,8 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           worktree: worktreeSelector,
           agent: executorAgent,
           ...(input.retryOf !== undefined ? { retryOf: input.retryOf } : {}),
+          // Run 钉扎（P1.1 串扰防护）：配置声明了 orcaRunId 即显式携带。
+          ...(deps.config.orcaRunId !== undefined ? { run: deps.config.orcaRunId } : {}),
         }),
         stepTimeoutMs,
         'worker_start',
@@ -547,11 +588,13 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       recordWorkerStartAttempt(input.taskId, coordinatorSession, {
         claimId,
         attempt,
+        agent: executorAgent,
         dispatchId: null,
         state: 'error',
         failedStage: null,
         retryOf: input.retryOf ?? null,
         errorCode: code,
+        ...(channelReceiptPayload(executorLaunch.receipt)),
       });
       if (isUncertainOutcome(err)) {
         ledger.uncertain(wsOp, 'worker_start', message);
@@ -565,10 +608,12 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     recordWorkerStartAttempt(input.taskId, coordinatorSession, {
       claimId,
       attempt,
+      agent: executorAgent,
       dispatchId: receipt.dispatchId,
       state: receipt.state,
       failedStage: receipt.failedStage ?? null,
       retryOf: input.retryOf ?? null,
+      ...(channelReceiptPayload(executorLaunch.receipt)),
     });
     if (!isWorkerStartReady(receipt)) {
       const stageNote = `state=${receipt.state}${receipt.failedStage !== undefined ? ` failedStage=${receipt.failedStage}` : ''}`;
@@ -657,13 +702,26 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       return token;
     });
 
-    // T5.3 装配点：认领成功即冻结该认领使用的角色提示词集指纹（事件为审计真源）。
-    recordTaskEvent(db, input.taskId, PROMPT_SET_HASH_EVENT_TYPE, coordinatorSession, {
-      claimId,
-      role: 'executor',
-      promptSetVersion: PROMPT_SET_VERSION,
-      promptSetHash: promptSetHash(),
-    });
+    // T5.3 装配点：认领成功即冻结该认领使用的角色材料指纹（事件为审计真源）。
+    // P1.3 起 v2 任务按 workType profile 记录 v2 材料集指纹（独立版本与 hash）；
+    // v1 任务逐字保持原事件形状（版本 1 + 根目录四模板 hash）。
+    const promptEventPayload =
+      specAny.schemaVersion === 2
+        ? {
+            claimId,
+            role: 'executor',
+            promptSetVersion: PROMPT_SET_V2_VERSION,
+            promptSetHash: promptSetV2Hash(workType),
+            profile: workType,
+            complexity: specAny.complexity,
+          }
+        : {
+            claimId,
+            role: 'executor',
+            promptSetVersion: PROMPT_SET_VERSION,
+            promptSetHash: promptSetHash(),
+          };
+    recordTaskEvent(db, input.taskId, PROMPT_SET_HASH_EVENT_TYPE, coordinatorSession, promptEventPayload);
 
     if (plan.kind === 'engineering') {
       const view = preparedWorkspaceView;

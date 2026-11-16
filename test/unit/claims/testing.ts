@@ -73,6 +73,12 @@ export function sampleSpec(overrides: { readonly taskId?: string } = {}): Record
 export function createFakeHost(options: { readonly stepTimeoutMs?: number } = {}): FakeHost {
   const rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'gov-claims-test-'));
   const repoRoot = fs.realpathSync(rawRoot);
+  // P1.3：chan-a/chan-b 的 settings 文件真实落盘（派发期存在性校验 fail-closed
+  // 的可测前提；内容是空 JSON——本仓不读取、不复制通道文件内容）。
+  fs.mkdirSync(path.join(repoRoot, 'channels'), { recursive: true });
+  for (const channelId of ['chan-a', 'chan-b']) {
+    fs.writeFileSync(path.join(repoRoot, 'channels', `${channelId}.settings.json`), '{}\n');
+  }
   const config: GovConfig = {
     schemaVersion: 1,
     repos: [{ repoId: 'demo', hostPath: path.join(repoRoot, 'repo'), targets: ['main'] }],
@@ -134,6 +140,7 @@ export interface RecordedWorkerStart {
   readonly worktree: string;
   readonly agent?: string;
   readonly retryOf?: string;
+  readonly run?: string;
 }
 
 export class FakeOrca implements OrcaPort {
@@ -165,12 +172,14 @@ export class FakeOrca implements OrcaPort {
     readonly agent?: string;
     readonly terminal?: string;
     readonly retryOf?: string;
+    readonly run?: string;
   }): Promise<{ ok: true; raw: WorkerStartReceipt }> {
     const recorded: RecordedWorkerStart = {
       task: input.task,
       worktree: input.worktree,
       ...(input.agent !== undefined ? { agent: input.agent } : {}),
       ...(input.retryOf !== undefined ? { retryOf: input.retryOf } : {}),
+      ...(input.run !== undefined ? { run: input.run } : {}),
     };
     this.workerStartCalls.push(recorded);
     const entry = this.script[this.workerStartCalls.length - 1] ?? { kind: 'ready' } as const;

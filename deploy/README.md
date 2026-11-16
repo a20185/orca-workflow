@@ -52,6 +52,25 @@ docker run 阶段报错，create 非零退出）。
   当前为空对象占位。任务用户自身运行态（`~/.claude.json` 信任种子等）由
   create.sh 按容器写入，不在镜像内预置。
 
+## 模型通道 settings 注入面（P1.3）
+
+模型通道是宿主侧 claude settings 文件（登记于 gov 配置 `channels`，形如
+`{channelId, settingsPath}`；候选见 `docs/research/model-routing-doctrine.md`），
+与容器内的 managed settings 是两个互不重叠的面：
+
+- 通道文件留在宿主（典型如 `~/.cenv/*.json`），**不进入镜像、不进仓、不被
+  gov 读取或复制内容**——gov 只登记并校验其绝对路径存在。
+- 注入方式：claim 解析任务书 `stageChannels` 后生成 agent Command
+  （`claude --settings <绝对路径>`）作为 worker-start 的 `--agent` 值；settings
+  绝不进入 workerStart 参数（CLI 该动词也没有 `--settings` 旗标，见 P1.3 报告
+  留档的 `--help` 证据），也绝不经 shell 拼接（execFile 参数逐字）。
+- 路径纪律：settingsPath 必须是 `/` 开头的绝对路径，禁止 `~` 展开；派发时点
+  文件缺失即 fail-closed 拒绝派发（不得静默以无配置模型启动）。
+- `orca orchestration worker-start --environment` 是「选择配对的 Orca server」，
+  **不是** settings 文件参数，两者不得混用。
+- 通道是候选不是默认：不写死「某阶段必用某模型」的路由；路由决定归试点
+  （P3.4）后。
+
 ## 配对码铸造（T5.1 探针口径，候选 A）
 
 容器内真 CLI 经 `ORCA_PAIRING_CODE` 回连桌面 Orca runtime（同一 runtimeId，不在

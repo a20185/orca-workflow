@@ -81,7 +81,11 @@ function assembleProductionCoreDeps(config: GovConfig, configPath: string): Core
   if (repo === undefined) {
     throw new GovError('E_CONFIG_INVALID', '配置仓库清单为空（schema 已拒空清单，防御分支）');
   }
-  const orca = createOrcaAdapter();
+  // P1.3 Run 钉扎：配置声明的 orcaRunId 进入适配器，task-create/worker-start
+  // 显式携带 --run，不再受机器级当前 Run 绑定翻转影响（P1.1 串扰根因）。
+  const orca = createOrcaAdapter(
+    config.orcaRunId !== undefined ? { runId: config.orcaRunId } : {},
+  );
   const jj = createJjAdapter({ repoRoot: repo.hostPath, config });
   const env = createEnvironmentAdapter();
   const trustProvision = createDefaultTrustProvision();

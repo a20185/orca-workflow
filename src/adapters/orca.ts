@@ -455,14 +455,17 @@ const messageResultSchema = z.object({ message: messageShape }).passthrough();
 // 1.4.255 check 收件箱消息行（集成实测，E_ORCA_SCHEMA 原文）：{id, type, from,
 // subject?, body?, followUp?, payload<object>}——from_handle 改名 from、payload 由
 // 字符串变对象、run_id/to_handle 消失。归一：from→from_handle；对象 payload JSON
-// 序列化回字符串契约；run_id 由 check 请求的 --run 上下文注入（收件箱本就按 Run
-// 过滤，属台账事实而非伪造）。
+// 序列化回字符串契约；run_id 优先取消息行自带的值（P0.1 评审 Important 项：上游
+// 自带 run_id 时不得被请求上下文覆写——否则跨 Run 污染被静默改标为本 Run），
+// 缺省才按 check 请求的 --run 上下文注入（收件箱按 Run 过滤属台账事实），注入
+// 与自带值的一致性由 assertCheckRunEcho 在解析后强制。
 const inboxMessageShape = (runId: string) =>
   z
     .object({
       id: nonEmpty,
       type: z.string(),
       from: z.string(),
+      run_id: z.string().optional(),
       subject: z.string().optional(),
       body: z.string().optional(),
       followUp: z.string().optional(),
@@ -472,7 +475,7 @@ const inboxMessageShape = (runId: string) =>
     .transform(
       (d): z.infer<typeof messageShape> => ({
         id: d.id,
-        run_id: runId,
+        run_id: d.run_id ?? runId,
         type: d.type,
         from_handle: d.from,
         ...(d.subject !== undefined ? { subject: d.subject } : {}),
@@ -518,6 +521,31 @@ const checkResultSchema = (runId: string) =>
       timedOut: z.boolean().optional(),
     })
     .passthrough();
+
+/**
+ * check 收件箱 runId 回显防护（P0.1 评审 Important 项，P1.3 落地）：上游回执
+ * 自带 run_id（消息行或信封顶层回显）且与请求 --run 不一致时，是跨 Run 污染
+ * ——不得覆写、不得改标为本 Run 消息，按 E_ORCA_SCHEMA 上报（共享协调者收件箱
+ * 下 --run 过滤并非硬保证，P0.1 集成实测）。缺省注入（上游未带值）不受影响。
+ */
+function assertCheckRunEcho(raw: CheckReceipt, requestedRunId: string): void {
+  if (raw.runId !== undefined && raw.runId !== requestedRunId) {
+    throw new OrcaAdapterError(
+      'E_ORCA_SCHEMA',
+      `check 回执顶层 runId 回显(${raw.runId})与请求 --run(${requestedRunId})不一致（跨 Run 污染，拒绝改标）`,
+      { verb: 'check' },
+    );
+  }
+  for (const [index, message] of raw.messages.entries()) {
+    if (message.run_id !== requestedRunId) {
+      throw new OrcaAdapterError(
+        'E_ORCA_SCHEMA',
+        `check 收件箱消息 ${message.id}(第${index}条)自带 run_id(${message.run_id})与请求 --run(${requestedRunId})不一致（跨 Run 污染，拒绝改标）`,
+        { verb: 'check' },
+      );
+    }
+  }
+}
 
 const searchResultSchema = z
   .object({
@@ -595,6 +623,13 @@ export interface OrcaAdapterOptions {
   /** 单次 CLI 调用 wall-clock 上限（默认 120 秒；check --wait 等长阻塞调用按需放宽）。 */
   readonly execTimeoutMs?: number;
   readonly maxBufferBytes?: number;
+  /**
+   * Run 钉扎（P1.3，P1.1 integration ③ 串扰根治）：提供时派发类动词
+   * （task-create/worker-start）固定携带 --run，不再解析机器级当前 Run 绑定——
+   * 并行/收尾期其他会话的编排调用会翻转该绑定。workerStart 的逐调用 run
+   * 覆盖本默认值；绑定管理动词（run-use/run-current）不受钉扎影响。
+   */
+  readonly runId?: string;
 }
 
 interface ExecOptions {
@@ -607,6 +642,7 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
   const orcaPath = options.orcaPath ?? DEFAULT_ORCA_PATH;
   const defaultTimeoutMs = options.execTimeoutMs ?? 120_000;
   const maxBuffer = options.maxBufferBytes ?? 16 * 1024 * 1024;
+  const pinnedRunId = options.runId;
   let runtimeVerified = false;
 
   /** 派生 Orca CLI 进程的唯一出口；白名单门卫在派生前执行。 */
@@ -839,6 +875,9 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
       if (input.parent !== undefined) {
         args.push('--parent', input.parent);
       }
+      if (pinnedRunId !== undefined) {
+        args.push('--run', pinnedRunId);
+      }
       args.push('--json');
       return callJson(args, taskResultSchema, 'task-create');
     },
@@ -860,6 +899,7 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
       readonly retryOf?: string;
       readonly repo?: string;
       readonly name?: string;
+      readonly run?: string;
     }): Promise<{ ok: true; raw: WorkerStartReceipt }> {
       requireString(input.task, 'task');
       requireString(input.worktree, 'worktree');
@@ -881,6 +921,11 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
       }
       if (input.name !== undefined) {
         args.push('--name', input.name);
+      }
+      // Run 钉扎：逐调用值优先，回落适配器构造期钉扎；两者皆无时保持旧解析行为。
+      const runId = input.run ?? pinnedRunId;
+      if (runId !== undefined) {
+        args.push('--run', runId);
       }
       args.push('--json');
       await ensureRuntimeReady();
@@ -1027,9 +1072,13 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
       if (input.wait === true) {
         // CLI 的 --timeout-ms 先到点（信封返回 timedOut），exec 上限留 30 秒余量。
         const execTimeout = input.timeoutMs !== undefined ? input.timeoutMs + 30_000 : 600_000;
-        return callJson(args, checkResultSchema(input.runId), 'check', { timeoutMs: execTimeout });
+        const waited = await callJson(args, checkResultSchema(input.runId), 'check', { timeoutMs: execTimeout });
+        assertCheckRunEcho(waited.raw, input.runId);
+        return waited;
       }
-      return callJson(args, checkResultSchema(input.runId), 'check');
+      const checked = await callJson(args, checkResultSchema(input.runId), 'check');
+      assertCheckRunEcho(checked.raw, input.runId);
+      return checked;
     },
 
     async searchSessions(input: { readonly query: string; readonly limit?: number }): Promise<{ ok: true; raw: SearchReceipt }> {
