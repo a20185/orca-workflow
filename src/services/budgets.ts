@@ -19,7 +19,8 @@ import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { GovError } from '../domain/errors.ts';
 import type { GovConfig } from '../config.ts';
-import { loadDeclaredSpec } from './tasks.ts';
+import type { TaskSpecAny } from '../domain/workflow-spec.ts';
+import { loadDeclaredSpecAny } from './tasks.ts';
 
 /** 设计 §11.2 跨任务预算常量：两个活动任务、一个活动评审。 */
 export const MAX_ACTIVE_TASKS = 2;
@@ -288,8 +289,32 @@ export function createBudgetsService(deps: BudgetsServiceDeps): BudgetsService {
     cancelled: boolean;
   }
 
+  /**
+   * 按类型的预算面（P2.1 起联合读取，P1.1 疑虑 3 的归属落实）：engineering
+   * （v1 与 v2）沿用 maxEvidenceBytes；research 的字节上限是任务书冻结的
+   * maxSourceBytes；experiment 沿用 maxEvidenceBytes（maxRuns/maxRunSeconds/
+   * maxConcurrentRuns 的派发侧消费归 P2.2）。墙钟字段三类同名直传。
+   */
+  function loadBudgetFace(taskId: string): { readonly maxWallSeconds: number; readonly maxEvidenceBytes: number } {
+    const specAny: TaskSpecAny = loadDeclaredSpecAny(db, taskId, deps.config);
+    if (specAny.schemaVersion === 2 && specAny.workType === 'research') {
+      return {
+        maxWallSeconds: specAny.budget.maxWallSeconds,
+        maxEvidenceBytes: specAny.budget.maxSourceBytes,
+      };
+    }
+    if (specAny.schemaVersion === 2 && specAny.workType === 'experiment') {
+      return {
+        maxWallSeconds: specAny.budget.maxWallSeconds,
+        maxEvidenceBytes: specAny.budget.maxEvidenceBytes,
+      };
+    }
+    // 剩余分支：v1 或 v2 engineering——预算字段同名同义，直传。
+    return { maxWallSeconds: specAny.budget.maxWallSeconds, maxEvidenceBytes: specAny.budget.maxEvidenceBytes };
+  }
+
   function compute(taskId: string, nowMs: number): UsageSnapshot {
-    const spec = loadDeclaredSpec(db, taskId, deps.config);
+    const budgetFace = loadBudgetFace(taskId);
     const events = loadBudgetEvents(db, taskId);
     const sources = new Set<string>();
     const runs = new Map<string, RunLedger>();
@@ -355,10 +380,10 @@ export function createBudgetsService(deps: BudgetsServiceDeps): BudgetsService {
       }
     }
     const reasons: BudgetParkedReason[] = [];
-    if (wallSecondsUsed >= spec.budget.maxWallSeconds) {
+    if (wallSecondsUsed >= budgetFace.maxWallSeconds) {
       reasons.push('task_wall_seconds');
     }
-    if (bytesUsed >= spec.budget.maxEvidenceBytes) {
+    if (bytesUsed >= budgetFace.maxEvidenceBytes) {
       reasons.push('evidence_bytes');
     }
     if (sources.size >= deps.limits.maxSourceDispatches) {
@@ -374,11 +399,11 @@ export function createBudgetsService(deps: BudgetsServiceDeps): BudgetsService {
       taskId,
       startedAt,
       wallSecondsUsed,
-      wallSecondsLimit: spec.budget.maxWallSeconds,
+      wallSecondsLimit: budgetFace.maxWallSeconds,
       sourceDispatches: sources.size,
       runDispatches: runs.size,
       bytesUsed,
-      bytesLimit: spec.budget.maxEvidenceBytes,
+      bytesLimit: budgetFace.maxEvidenceBytes,
       activeRuns,
       timedOutRuns,
       exceeded: reasons.length > 0,

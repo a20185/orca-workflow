@@ -8,6 +8,10 @@
  * 管线；research/experiment 走 runRoot 路径）——本注册表与 P0.3 生产装配不新增
  * 第二套入口、适配器层或 v1 启动路径。
  *
+ * P2.1 研究路由：research 任务在 declare/claim/cancel 三个动作上先判型再分派
+ * ——researchDeps 注入时到达研究服务（services/research.ts），缺省时抛
+ * E_ACTION_UNIMPLEMENTED 明确失败关闭（research 任务绝不静默走工程路径）。
+ *
  * 本模块与 server.ts / auth.ts / operations.ts 在整条调用链上禁止
  * import node:child_process：payload 的任何字段只作为数据查库或校验，
  * 绝不拼接为 shell 命令或文件路径执行。
@@ -48,6 +52,14 @@ import { createSplitHandler, type ChildrenHandlersDeps } from './services/childr
 import { createGuardAuthorizeHandler } from './guard/guard-authorize.ts';
 import { assertTaskClaimAdmission, type ConcurrencyLimits } from './services/budgets.ts';
 import { createStatusService } from './services/status.ts';
+import {
+  createResearchCancelHandler,
+  createResearchClaimHandler,
+  createResearchDeclareHandler,
+  type ResearchHandlersDeps,
+} from './services/research.ts';
+import { readTaskWorkType } from './services/tasks.ts';
+import type { WorkType } from './domain/workflow-spec.ts';
 
 export interface ActionContext {
   readonly db: DatabaseSync;
@@ -245,6 +257,12 @@ export interface CoreHandlerDeps {
    */
   readonly childrenDeps?: ChildrenHandlersDeps | undefined;
   /**
+   * P2.1 研究流程端口依赖：注入后 research 任务的 declare/claim/cancel 经
+   * 路由包装到达研究服务（services/research.ts）；缺省时 research 任务在这些
+   * 动作上明确失败关闭（E_ACTION_UNIMPLEMENTED），绝不静默落入工程路径。
+   */
+  readonly researchDeps?: ResearchHandlersDeps | undefined;
+  /**
    * T6.2 跨任务并发准入（§11.2 两任务一评审）：claim/review 已由服务层
    * （claimDeps/reviewDeps.concurrency）强制；split 会在服务内部为子任务建
    * 认领（children.ts 不在 T6.2 改动面），因此在 handler 层包同一任务准入。
@@ -269,6 +287,66 @@ function withSplitTaskAdmission(limits: ConcurrencyLimits | undefined, handler: 
   };
 }
 
+// ---------------------------------------------------------------------------
+// P2.1 研究路由：research 任务在 declare/claim/cancel 上到达研究服务；
+// researchDeps 缺省时明确失败关闭，不误走工程路径。
+// ---------------------------------------------------------------------------
+
+function unregisteredResearchHandler(action: string): ActionHandler {
+  return async () => {
+    throw new GovError(
+      'E_ACTION_UNIMPLEMENTED',
+      `研究流程服务未装配(researchDeps 缺省)，research 任务的 ${action} 明确未实现——不落入工程路径`,
+    );
+  };
+}
+
+/** declare 载荷即任务书本体：浅读 schemaVersion/workType 判 research（判错交给 parse 层）。 */
+function declarePayloadWorkType(payload: unknown): WorkType | undefined {
+  const record = payload as { schemaVersion?: unknown; workType?: unknown } | null | undefined;
+  if (record === null || typeof record !== 'object') {
+    return undefined;
+  }
+  if (record.schemaVersion === 2) {
+    const workType = record.workType;
+    return workType === 'research' || workType === 'experiment' || workType === 'engineering'
+      ? workType
+      : undefined;
+  }
+  return record.schemaVersion === 1 ? 'engineering' : undefined;
+}
+
+function routeDeclareBySpec(base: ActionHandler, research: ActionHandler | undefined): ActionHandler {
+  return async (ctx: ActionContext) =>
+    declarePayloadWorkType(ctx.payload) === 'research'
+      ? (research ?? unregisteredResearchHandler('declare'))(ctx)
+      : base(ctx);
+}
+
+function routeClaimByTask(base: ActionHandler, research: ActionHandler | undefined): ActionHandler {
+  return async (ctx: ActionContext) => {
+    const taskId = (ctx.payload as { taskId?: unknown } | null)?.taskId;
+    if (typeof taskId === 'string' && taskId.length > 0 && readTaskWorkType(ctx.db, taskId) === 'research') {
+      return (research ?? unregisteredResearchHandler('claim'))(ctx);
+    }
+    return base(ctx);
+  };
+}
+
+/**
+ * research 任务的 cancel 经工作流层驱动（applyWorkflowTransition 的 cancel 联动
+ * 任务状态机，P1.2 疑虑 6 的双层取消窗口在此收口）；工程任务逐字保持原路径。
+ */
+function routeCancelByTask(base: ActionHandler, research: ActionHandler | undefined): ActionHandler {
+  return async (ctx: ActionContext) => {
+    const taskId = (ctx.payload as { taskId?: unknown } | null)?.taskId;
+    if (typeof taskId === 'string' && taskId.length > 0 && readTaskWorkType(ctx.db, taskId) === 'research') {
+      return (research ?? unregisteredResearchHandler('cancel'))(ctx);
+    }
+    return base(ctx);
+  };
+}
+
 /** 注册 T1.3 的三个真实现；其余动作保持未注册（E_ACTION_UNIMPLEMENTED）。 */
 export function registerCoreHandlers(registry: HandlerRegistry, deps: CoreHandlerDeps): void {
   registry.registerHandler('doctor', doctorHandler());
@@ -277,8 +355,21 @@ export function registerCoreHandlers(registry: HandlerRegistry, deps: CoreHandle
   // T5.1：guard-authorize 只依赖库与令牌事实，无条件注册；角色/绑定门在 handler 内。
   registry.registerHandler('guard-authorize', createGuardAuthorizeHandler());
   if (deps.claimDeps !== undefined) {
-    registry.registerHandler('declare', createDeclareHandler(deps.claimDeps));
-    registry.registerHandler('claim', createClaimHandler(deps.claimDeps));
+    const researchHandlers = deps.researchDeps;
+    registry.registerHandler(
+      'declare',
+      routeDeclareBySpec(
+        createDeclareHandler(deps.claimDeps),
+        researchHandlers === undefined ? undefined : createResearchDeclareHandler(researchHandlers),
+      ),
+    );
+    registry.registerHandler(
+      'claim',
+      routeClaimByTask(
+        createClaimHandler(deps.claimDeps),
+        researchHandlers === undefined ? undefined : createResearchClaimHandler(researchHandlers),
+      ),
+    );
     registry.registerHandler('accept', createAcceptHandler(deps.claimDeps));
   }
   if (deps.reviewDeps !== undefined) {
@@ -287,7 +378,13 @@ export function registerCoreHandlers(registry: HandlerRegistry, deps: CoreHandle
     const concurrencyOpts = rd.concurrency !== undefined ? { concurrency: rd.concurrency } : {};
     registry.registerHandler('submit', createSubmitHandler({ config: deps.config, jj: rd.jj, ...timeoutOpts }));
     registry.registerHandler('fail', createFailHandler({ config: deps.config, jj: rd.jj, ...timeoutOpts }));
-    registry.registerHandler('cancel', createCancelHandler({ config: deps.config, jj: rd.jj, ...timeoutOpts }));
+    registry.registerHandler(
+      'cancel',
+      routeCancelByTask(
+        createCancelHandler({ config: deps.config, jj: rd.jj, ...timeoutOpts }),
+        deps.researchDeps === undefined ? undefined : createResearchCancelHandler(deps.researchDeps),
+      ),
+    );
     registry.registerHandler('rebase', createRebaseHandler({ config: deps.config, jj: rd.jj, ...timeoutOpts }));
     registry.registerHandler(
       'review-request',

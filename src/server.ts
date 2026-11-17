@@ -95,6 +95,9 @@ function assembleProductionCoreDeps(config: GovConfig, configPath: string): Core
     claimDeps: { config, orca, jj, env, trustProvision, concurrency: PRODUCTION_CONCURRENCY_LIMITS },
     reviewDeps: { orca, jj, env, concurrency: PRODUCTION_CONCURRENCY_LIMITS },
     childrenDeps: { config, orca, jj, env, trustProvision },
+    // P2.1 研究流程装配：research 任务的 declare/claim/cancel 经 api.ts 路由到达
+    // 研究服务（同一组适配器；不新增第二套服务层）。
+    researchDeps: { config, orca, jj, env, trustProvision, concurrency: PRODUCTION_CONCURRENCY_LIMITS },
     concurrency: PRODUCTION_CONCURRENCY_LIMITS,
   };
 }
