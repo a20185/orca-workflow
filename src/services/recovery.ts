@@ -62,6 +62,8 @@ import {
 } from './workspaces.ts';
 import { createStepLedger, CLAIM_EVENT_TYPES, WORKER_START_RETRY_LIMIT } from './claims.ts';
 import { loadDeclaredSpec } from './tasks.ts';
+import { RESEARCH_EVENT_TYPES } from './research.ts';
+import { EXPERIMENT_EVENT_TYPES } from './experiments.ts';
 import {
   errorMessage,
   lastKnownTargetCommit,
@@ -121,6 +123,8 @@ export type OperationCategory =
   | 'claim-worker-start'
   | 'claim-accept-writable'
   | 'merge-confirm'
+  | 'research-source'
+  | 'experiment-run'
   | 'envelope';
 
 export interface OperationLinkage {
@@ -129,6 +133,9 @@ export interface OperationLinkage {
   readonly claimId: string | null;
   readonly stage: string | null;
   readonly submissionId: string | null;
+  /** research-source/experiment-run 操作的来源/运行标识与尝试号（其余类别缺省）。 */
+  readonly runWorkerId?: string | undefined;
+  readonly runAttempt?: number | undefined;
 }
 
 interface OperationRow {
@@ -221,6 +228,27 @@ function parseLinkage(db: DatabaseSync, op: OperationRow): OperationLinkage {
       stage: null,
       submissionId,
     };
+  }
+  // research/experiment 的派发步骤操作（P2.1 评审 I1 后半，P2.2 落地）：
+  // research:<taskId>:source:<sourceId>:<n> / experiment:<taskId>:run:<runId>:<n>。
+  // 归入专属操作类后 operation-show/resume 恢复面对这两类真实可达（此前落入
+  // envelope 使 confirm/mark-failed 双拒，UNCERTAIN 步骤账本无法结算）。
+  const runWorkMatch = /^(research|experiment):(.+):(source|run):([^:]+):(\d+)$/.exec(op.requestId);
+  if (runWorkMatch !== null) {
+    const flow = runWorkMatch[1] as 'research' | 'experiment';
+    const expectedKind = flow === 'research' ? 'research-source' : 'experiment-run';
+    if (op.kind === expectedKind) {
+      const workerKind = runWorkMatch[3] as 'source' | 'run';
+      return {
+        category: flow === 'research' ? 'research-source' : 'experiment-run',
+        taskId: runWorkMatch[2] as string,
+        claimId: null,
+        stage: `${workerKind}-start`,
+        submissionId: null,
+        runWorkerId: runWorkMatch[4] as string,
+        runAttempt: Number(runWorkMatch[5]),
+      };
+    }
   }
   // 信封级操作（kind=动作名）：载荷不落库，无法机械连线任务——verify 如实
   // 返回 UNKNOWN 并引导按 claim:/merge: 前缀逐段查明。
@@ -439,6 +467,60 @@ async function gatherExternalFacts(
     }
   }
 
+  // dispatch 事实（research-source/experiment-run，P2.2）：不确定派发步骤的
+  // 查明面。任务名下可能同时存在认领 worker、其他来源/运行的已人账派工与本
+  // 步骤的孤儿派工——按账本排除已人账派工（claim_worker_start 记认领尝试、
+  // research_source_dispatched / experiment_run_dispatched 记步骤成功），余集
+  // 即本步骤的候选：1 个可判 DONE 收养、0 个判 ABSENT、多个判 UNKNOWN。
+  if (
+    (linkage.category === 'research-source' || linkage.category === 'experiment-run') &&
+    taskId !== null
+  ) {
+    const orcaTaskId = db.prepare('SELECT orca_task_id FROM tasks WHERE task_id = ?').get(taskId)?.orca_task_id;
+    if (orcaTaskId !== null && orcaTaskId !== undefined) {
+      const accounted = new Set<string>();
+      for (const type of ['claim_worker_start', 'research_source_dispatched', 'experiment_run_dispatched']) {
+        const rows = db
+          .prepare('SELECT payload_json FROM events WHERE task_id = ? AND type = ?')
+          .all(taskId, type);
+        for (const row of rows) {
+          try {
+            const dispatchId = (JSON.parse(String(row.payload_json)) as { dispatchId?: unknown }).dispatchId;
+            if (typeof dispatchId === 'string' && dispatchId.length > 0) {
+              accounted.add(dispatchId);
+            }
+          } catch {
+            // 损坏行跳过：人账面以可解析账本为准（宁可多一次 UNKNOWN 转人工）。
+          }
+        }
+      }
+      try {
+        const runScope = deps.runId !== undefined ? { run: deps.runId } : {};
+        const byId = new Map<string, { dispatchId: string; state: string; terminalHandle: string | null }>();
+        const collect = async (scope: { run?: string }): Promise<void> => {
+          const listed = await withStepTimeout(deps.orca.workerList(scope), stepTimeoutMs, 'facts_worker_list_runwork');
+          for (const w of (listed.raw.workers ?? []).filter((w) => w.taskId === String(orcaTaskId))) {
+            byId.set(w.dispatchId, {
+              dispatchId: w.dispatchId,
+              state: w.workerState,
+              terminalHandle: w.agentTerminalHandle ?? null,
+            });
+          }
+        };
+        await collect(runScope);
+        if (byId.size === 0) {
+          await collect({});
+        }
+        facts.dispatch = {
+          dispatches: [...byId.values()].filter((d) => !accounted.has(d.dispatchId)),
+          error: null,
+        };
+      } catch (err) {
+        facts.dispatch = { dispatches: [], error: errorMessage(err) };
+      }
+    }
+  }
+
   // dispatch 事实：认领行已知派工 → workerShow；无回执派工 → workerList 按任务发现。
   if (claim !== null && taskId !== null) {
     const orcaTaskId = db.prepare('SELECT orca_task_id FROM tasks WHERE task_id = ?').get(taskId)?.orca_task_id;
@@ -603,6 +685,25 @@ function classify(category: OperationCategory, facts: ExternalFacts): { classifi
       return {
         classification: 'EXTERNAL_UNKNOWN',
         reason: `bookmark 在第三处(${b.current}，基线 ${b.expected}，目标 ${b.to})，需人工判读`,
+      };
+    }
+    case 'research-source':
+    case 'experiment-run': {
+      // dispatch 事实已在收集面排除已人账派工：余集是本步骤的孤儿派工候选。
+      const d = facts.dispatch;
+      if (d === null || d.error !== null) {
+        return { classification: 'EXTERNAL_UNKNOWN', reason: d?.error ?? 'dispatch 事实缺失' };
+      }
+      if (d.dispatches.length === 1) {
+        const found = d.dispatches[0] as DispatchFact;
+        return { classification: 'EXTERNAL_DONE', reason: `未人账派工存在(state=${found.state}): ${found.dispatchId}` };
+      }
+      if (d.dispatches.length === 0) {
+        return { classification: 'EXTERNAL_ABSENT', reason: '任务名下无未人账派工（外部启动未生效）' };
+      }
+      return {
+        classification: 'EXTERNAL_UNKNOWN',
+        reason: `任务名下有 ${d.dispatches.length} 个未人账派工，无法唯一归属本步骤，需人工判读`,
       };
     }
     case 'envelope':
@@ -1065,6 +1166,9 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     if (linkage.category === 'merge-confirm') {
       return settleConfirmedMerge(linkage, verification);
     }
+    if (linkage.category === 'research-source' || linkage.category === 'experiment-run') {
+      return settleConfirmedRunWork(op, linkage, verification);
+    }
     if (linkage.category === 'envelope') {
       throw new GovError(
         'E_RECOVERY_UNVERIFIED',
@@ -1463,6 +1567,75 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     return { taskId: linkage.taskId, taskStatus: 'MERGED', mergeId, bookmarkMovedAgain: false };
   }
 
+  /**
+   * 派发步骤查明 DONE（P2.1 评审 I1 后半，P2.2 落地）：外部 worker 已就绪但
+   * 首跑未收到回执——补齐账面（落步骤成功事件，携带查明 dispatchId 与
+   * adopted 标记），此后停止/臂归属/尝试计数都能按事件真源工作。不驱动工作流
+   * （若任务已因超时停车，由操作员 resume 后继续；账面收养先于状态恢复）。
+   */
+  function settleConfirmedRunWork(
+    op: OperationRow,
+    linkage: OperationLinkage,
+    verification: VerificationRecord,
+  ): Record<string, unknown> {
+    if (linkage.taskId === null || linkage.runWorkerId === undefined || linkage.runAttempt === undefined) {
+      throw new GovError('E_RECOVERY_STATE_INVALID', `派发步骤操作缺任务/来源运行/尝试关联: ${op.requestId}`);
+    }
+    const d = verification.facts.dispatch;
+    const found = d?.dispatches[0];
+    if (d === null || d.dispatches.length !== 1 || found === undefined) {
+      throw new GovError('E_RECOVERY_UNVERIFIED', '查明派工非唯一，拒绝收养账面');
+    }
+    const isResearch = linkage.category === 'research-source';
+    const eventType = isResearch ? RESEARCH_EVENT_TYPES.sourceDispatched : EXPERIMENT_EVENT_TYPES.runDispatched;
+    recordTaskEvent(db, linkage.taskId, eventType, 'recovery', {
+      ...(isResearch ? { sourceId: linkage.runWorkerId } : { runId: linkage.runWorkerId }),
+      dispatchId: found.dispatchId,
+      attempt: linkage.runAttempt,
+      state: found.state,
+      adopted: true,
+      recoveredOperationId: op.operationId,
+    });
+    return {
+      taskId: linkage.taskId,
+      ...(isResearch ? { sourceId: linkage.runWorkerId } : { runId: linkage.runWorkerId }),
+      dispatchId: found.dispatchId,
+      state: found.state,
+      adopted: true,
+      nextStep: '账面已收养；若工作流已 PARKED，先 resume 再继续（后续重派走新 attempt）',
+    };
+  }
+
+  /**
+   * 派发步骤查明 ABSENT：外部启动未生效——落步骤失败事件（计入该来源/运行的
+   * 尝试计数，重派自动递增账本键），不动认领（派发步骤与任务认领是两条账）。
+   */
+  function markRunWorkFailed(
+    op: OperationRow,
+    linkage: OperationLinkage,
+    verification: VerificationRecord,
+    session: string,
+  ): Record<string, unknown> {
+    if (linkage.taskId === null || linkage.runWorkerId === undefined || linkage.runAttempt === undefined) {
+      throw new GovError('E_RECOVERY_STATE_INVALID', `派发步骤操作缺任务/来源运行/尝试关联: ${op.requestId}`);
+    }
+    const isResearch = linkage.category === 'research-source';
+    const eventType = isResearch ? RESEARCH_EVENT_TYPES.sourceFailed : EXPERIMENT_EVENT_TYPES.runFailed;
+    recordTaskEvent(db, linkage.taskId, eventType, session, {
+      ...(isResearch ? { sourceId: linkage.runWorkerId } : { runId: linkage.runWorkerId }),
+      attempt: linkage.runAttempt,
+      code: 'E_RECOVERY_MARKED_FAILED',
+      message: `查明 ABSENT：外部启动未生效(${verification.reason})`,
+      recoveredOperationId: op.operationId,
+    });
+    return {
+      taskId: linkage.taskId,
+      ...(isResearch ? { sourceId: linkage.runWorkerId } : { runId: linkage.runWorkerId }),
+      disposition: 'failed-retryable',
+      retry: '该来源/运行换新 attempt 重派（dispatchSource/dispatchRun 按事件自动递增计数）',
+    };
+  }
+
   // -- mark-failed-retryable 的下游（分类必须已判 ABSENT） ---------------------
 
   async function markFailedDownstream(
@@ -1485,6 +1658,9 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         disposition: 'merge_uncertain_cleared',
         retry: '换新 requestId 重走 completeTask（confirmMerge 自动递增 attempt 键）',
       };
+    }
+    if (linkage.category === 'research-source' || linkage.category === 'experiment-run') {
+      return markRunWorkFailed(op, linkage, verification, session);
     }
     if (linkage.category === 'envelope') {
       throw new GovError(

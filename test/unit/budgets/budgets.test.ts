@@ -5,6 +5,7 @@
  */
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import { GovError } from '../../../src/domain/errors.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import type { FakeHost } from '../claims/testing.ts';
 import { createFakeHost, declareSampleTask, sampleSpec } from '../claims/testing.ts';
@@ -61,6 +62,7 @@ async function makeHost(
       maxSourceDispatches: limits.maxSourceDispatches ?? 8,
       maxRunDispatches: limits.maxRunDispatches ?? 8,
       runTimeoutSeconds: limits.runTimeoutSeconds ?? 600,
+      maxConcurrentRuns: limits.maxConcurrentRuns,
     },
   };
 }
@@ -216,4 +218,62 @@ test('isBudgetExceeded 纯查询：不写任何事件；任务不存在拒绝', 
   const after = Number(h.db.prepare('SELECT COUNT(*) AS c FROM events WHERE task_id = ?').get(h.taskId)?.c);
   assert.equal(after, before, '纯查询不落事件');
   assert.throws(() => svc.isBudgetExceeded('gt-missing'), /任务不存在/);
+});
+
+// ---------------------------------------------------------------------------
+// P2.2 接线登记项：并发运行门（maxConcurrentRuns）与 0×0 幻影理由（Minor 4）
+// ---------------------------------------------------------------------------
+
+test('maxConcurrentRuns 满载：beforeRun 抛 E_BUDGET_EXCEEDED 等待（不落停派不改状态）；重入已准入 run 不受门限', async () => {
+  const h = await makeHost(
+    { maxWallSeconds: 3600, maxEvidenceBytes: 1_048_576 },
+    { maxConcurrentRuns: 1 },
+  );
+  const svc = serviceOf(h);
+  await svc.beforeRun({ taskId: h.taskId, runId: 'run-1', session: 's' });
+  // 新 runId 满载：等待信号，不落 budget_parked、不改任务状态。
+  await assert.rejects(
+    svc.beforeRun({ taskId: h.taskId, runId: 'run-2', session: 's' }),
+    (err: unknown) => {
+      assert.ok(err instanceof GovError);
+      assert.equal(err.code, 'E_BUDGET_EXCEEDED');
+      assert.ok(err.message.includes('并发运行已达上限'));
+      return true;
+    },
+  );
+  assert.equal(budgetEventCount(h, BUDGET_EVENT_TYPES.parked), 0);
+  assert.equal(taskStatus(h), 'DECLARED');
+  // 已准入 run 的重入是回放：不占新槽位，不因满载被拒。
+  const replay = await svc.beforeRun({ taskId: h.taskId, runId: 'run-1', session: 's' });
+  assert.equal(replay.admitted, true);
+  if (replay.admitted && replay.kind === 'run') {
+    assert.equal(replay.replay, true);
+  }
+  // run-1 结束后槽位释放，run-2 可准入。
+  await svc.recordRunUsage({ taskId: h.taskId, runId: 'run-1', end: true, session: 's' });
+  const next = await svc.beforeRun({ taskId: h.taskId, runId: 'run-2', session: 's' });
+  assert.equal(next.admitted, true);
+});
+
+test('0 上限 × 0 计数不计理由（回执面不再恒 exceeded）；0 上限一旦出现该类派发仍计理由（fail-closed 保持）', async () => {
+  // research 形态：maxRunDispatches=0（无 run 派发的结构性缺省）。
+  const h = await makeHost({ maxWallSeconds: 3600, maxEvidenceBytes: 1_048_576 }, { maxRunDispatches: 0 });
+  const svc = serviceOf(h);
+  await svc.beforeSource({ taskId: h.taskId, sourceId: 'src-1', session: 's' });
+  const healthy = svc.isBudgetExceeded(h.taskId);
+  assert.equal(healthy.exceeded, false, '健康任务回执面不得恒 exceeded');
+  assert.deepEqual([...healthy.reasons], [], '不得带幻影 run_dispatch_limit');
+  // 一旦出现 run 准入（未经接线方消费的越界派发）：仍计理由，fail-closed 不变。
+  await svc.beforeRun({ taskId: h.taskId, runId: 'run-sneak', session: 's' });
+  const sneaked = svc.isBudgetExceeded(h.taskId);
+  assert.equal(sneaked.exceeded, true);
+  assert.deepEqual([...sneaked.reasons], ['run_dispatch_limit']);
+
+  // experiment 形态：maxSourceDispatches=0（无 source 派生的结构性缺省）。
+  const h2 = await makeHost({ maxWallSeconds: 3600, maxEvidenceBytes: 1_048_576 }, { maxSourceDispatches: 0 });
+  const svc2 = serviceOf(h2);
+  await svc2.beforeRun({ taskId: h2.taskId, runId: 'run-1', session: 's' });
+  const healthy2 = svc2.isBudgetExceeded(h2.taskId);
+  assert.equal(healthy2.exceeded, false, '健康实验任务回执面不得恒 exceeded');
+  assert.deepEqual([...healthy2.reasons], [], '不得带幻影 source_dispatch_limit');
 });

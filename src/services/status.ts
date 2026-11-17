@@ -26,6 +26,8 @@ import {
   type TaskEvent,
   type TaskStatus,
 } from '../state/task-machine.ts';
+import { readTaskWorkType } from './tasks.ts';
+import { readWorkflowStatus } from './workflow-state.ts';
 
 export const NOTIFICATION_EVENT_TYPES = {
   exception: 'notification_exception',
@@ -103,7 +105,49 @@ export function nextStepForTask(db: DatabaseSync, taskId: string): string {
   if (blocked !== null && blocked !== undefined && String(blocked).length > 0) {
     return nextStepForBlockedReason(String(blocked));
   }
+  const workflowStep = nextStepForWorkflowTask(db, taskId);
+  if (workflowStep !== null) {
+    return workflowStep;
+  }
   return nextStepForStatus(String(row.status) as TaskStatus);
+}
+
+/**
+ * run 任务（research/experiment）的下一步按工作流状态呈现（P1.2 疑虑 1）：
+ * 任务行没有 ACTIVE→COMPLETED 边，工作流终态后 tasks.status 停留 ACTIVE——
+ * 工程状态文案（"submit 送审"）对 run 任务既是误导也不可达。engineering 任务
+ * 返回 null（沿用工程状态映射，逐字不变）。
+ */
+function nextStepForWorkflowTask(db: DatabaseSync, taskId: string): string | null {
+  const workType = readTaskWorkType(db, taskId);
+  if (workType === 'engineering') {
+    return null;
+  }
+  const { status } = readWorkflowStatus(db, taskId);
+  const byStatus: Readonly<
+    Record<'research' | 'experiment', Readonly<Record<string, string>>>
+  > = {
+    research: {
+      DECLARED: '等待协调会话 claim 启动研究流程（进入采集）',
+      COLLECTING: '研究采集中：派发来源并记录来源事实',
+      ANALYZING: '研究分析中：记录分析笔记与报告',
+      DECISION_REVIEW: '研究决策评审：记录决定证据后接受或退回',
+      DONE: '研究流程已完成（工作流终态 DONE）',
+      PARKED: '研究预算停车：人工核对保留的证据后 resume 重入，或 cancel 收口',
+      CANCELLED: '研究流程已取消（终态）',
+    },
+    experiment: {
+      DECLARED: '等待协调会话 claim 启动实验流程（进入设计评审）',
+      DESIGN_REVIEW: '实验设计评审中：锁定实验设计（基线/变量矩阵/指标/样本策略/停止规则）后进入运行',
+      RUNNING: '实验运行中：按锁定设计的臂派发运行并记录运行回执',
+      BENCHMARKING: '实验评测中：由独立 judge 记录评分证据（分母/缺答/降级/失败样本齐全）',
+      REPORT_REVIEW: '实验报告评审：记录采用决定后接受、退回或预算内重跑',
+      DECIDED: '实验已裁定（工作流终态 DECIDED）；采用结论由编排层新建工程任务承接，本流程不自动合并',
+      PARKED: '实验预算停车：人工核对保留的证据后 resume 重入，或 cancel 收口',
+      CANCELLED: '实验流程已取消（终态）',
+    },
+  };
+  return byStatus[workType][status] ?? null;
 }
 
 // ---------------------------------------------------------------------------
@@ -314,6 +358,15 @@ export interface TaskSummary {
   readonly nextStep: string;
   /** 最近的状态变化 + 异常通知（各取最近 10 条，按 seq 降序）。 */
   readonly notifications: readonly StatusNotification[];
+  /** research/experiment 任务的工作流状态视图；engineering 为 null。 */
+  readonly workflow: { readonly workType: 'research' | 'experiment'; readonly status: string } | null;
+  /**
+   * 呈现状态（P1.2 疑虑 1）：run 任务的工作流业务态优先于任务行——任务行没有
+   * ACTIVE→COMPLETED 边，DONE/DECIDED/CANCELLED/PARKED 后 tasks.status 停留
+   * ACTIVE 是账面事实（task.status 原样保留），呈现层以工作流态为准；
+   * engineering 与工作流进行态沿用任务行状态。
+   */
+  readonly presentedStatus: string;
 }
 
 export interface PushSummary {
@@ -390,11 +443,23 @@ export function createStatusService(deps: StatusServiceDeps) {
     const changes = deriveStatusChangeNotifications(db, taskId).slice(-10).reverse();
     const exceptions = listExceptionNotifications(db, taskId);
     const merged = [...changes, ...exceptions].sort((a, b) => b.seq - a.seq);
+    const workType = readTaskWorkType(db, taskId);
+    let workflow: TaskSummary['workflow'] = null;
+    let presentedStatus = task.status;
+    if (workType === 'research' || workType === 'experiment') {
+      const status = readWorkflowStatus(db, taskId).status;
+      workflow = { workType, status };
+      if (['DONE', 'DECIDED', 'CANCELLED', 'PARKED'].includes(status)) {
+        presentedStatus = status;
+      }
+    }
     return {
       task,
       currentClaim,
       nextStep: nextStepForTask(db, taskId),
       notifications: merged,
+      workflow,
+      presentedStatus,
     };
   }
 

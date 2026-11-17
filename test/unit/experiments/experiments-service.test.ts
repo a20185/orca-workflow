@@ -1,0 +1,746 @@
+/**
+ * P2.2 实验流程服务单测：declare/claim 实验入口、设计锁定纪律（声明后冻结、
+ * 一次只改一个主要变量）、运行派发的 beforeRun 预算入口（次数/并发/墙钟/字节）、
+ * 检查点/超时停止路径、PARKED 收口、六态迁移与「不经合并直接 DECIDED」的
+ * 完整链路。假 Orca 端口逐段脚本化（ready/receipt-failed/hang），不触真实模型。
+ */
+import { strict as assert } from 'node:assert';
+import fs from 'node:fs';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { GovError } from '../../../src/domain/errors.ts';
+import { experimentCountLimits } from '../../../src/services/experiments.ts';
+import { readWorkflowStatus } from '../../../src/services/workflow-state.ts';
+import {
+  createExperimentHost,
+  experimentSpec,
+  setupDesignReviewTask,
+  setupRunningTask,
+  validDesign,
+  type ExperimentHost,
+} from './testing.ts';
+import { expectGovError } from '../claims/testing.ts';
+
+const hosts: ExperimentHost[] = [];
+
+function host(): ExperimentHost {
+  const h = createExperimentHost();
+  hosts.push(h);
+  return h;
+}
+
+function workflowStatus(h: ExperimentHost, taskId: string): string {
+  return readWorkflowStatus(h.db, taskId).status;
+}
+
+function events(h: ExperimentHost, taskId: string, type: string): Record<string, unknown>[] {
+  return h.db
+    .prepare('SELECT payload_json FROM events WHERE task_id = ? AND type = ? ORDER BY seq ASC')
+    .all(taskId, type)
+    .map((row) => JSON.parse(String(row.payload_json)) as Record<string, unknown>);
+}
+
+
+/** 同步 GovError 断言（lockDesign/beginRuns 等同步入口；expectGovError 只吃 Promise）。 */
+function expectGovThrow(fn: () => unknown, code: string, messageNeedle?: string): GovError {
+  let threw: unknown;
+  try {
+    fn();
+  } catch (err) {
+    threw = err;
+  }
+  if (!(threw instanceof GovError)) {
+    throw new Error(`预期 GovError(${code})，实际: ${String(threw)}`);
+  }
+  if (threw.code !== code) {
+    throw new Error(`预期错误码 ${code}，实际 ${threw.code}: ${threw.message}`);
+  }
+  if (messageNeedle !== undefined && !threw.message.includes(messageNeedle)) {
+    throw new Error(`错误 message 不含 "${messageNeedle}": ${threw.message}`);
+  }
+  return threw;
+}
+
+after(async () => {
+  for (const h of hosts) {
+    h.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 入口：declare/claim 的实验处理路径
+// ---------------------------------------------------------------------------
+
+test('declareExperiment + claimExperiment：认领先驱动工作流 start，进入 DESIGN_REVIEW', async () => {
+  const h = host();
+  const { taskId, claimId } = await setupDesignReviewTask(h);
+  assert.ok(claimId.startsWith('gcl_'));
+  assert.equal(workflowStatus(h, taskId), 'DESIGN_REVIEW');
+  assert.equal(events(h, taskId, 'wf_start').length, 1);
+  // runRoot/artifactRoot 已建并登记清理台账（run-root=destroy、artifact-root=retain）。
+  assert.ok(fs.existsSync(path.join(h.root, 'run')));
+  assert.ok(fs.existsSync(h.artifactRoot));
+  const kinds = h.db
+    .prepare('SELECT kind FROM cleanup_items WHERE task_id = ? ORDER BY kind')
+    .all(taskId)
+    .map((row) => String(row.kind))
+    .sort();
+  assert.deepEqual(kinds, ['artifact-root', 'run-root']);
+});
+
+test('claimExperiment 的 start 前置：认领确定失败后重试不被工作流状态卡死', async () => {
+  const h = host();
+  const spec = experimentSpec(h.root, { artifactRoot: h.artifactRoot, taskId: 'gt-experiment-retry' });
+  const service = h.service();
+  await service.declareExperiment({ spec, session: 'cap-d' });
+  // 首次认领：worker 启动确定失败（回滚删认领行）；start 已先行翻转。
+  h.orca.script.push({ kind: 'receipt-failed', failedStage: 'worktree_create' });
+  await expectGovError(service.claimExperiment('cap-c', { taskId: 'gt-experiment-retry' }), 'E_CLAIM_PREP_FAILED');
+  assert.equal(workflowStatus(h, 'gt-experiment-retry'), 'DESIGN_REVIEW');
+  // 重试（默认 ready）：跳过 start（状态已非 DECLARED），认领成功；wf_start 仍只一条。
+  const second = await service.claimExperiment('cap-c', { taskId: 'gt-experiment-retry' });
+  assert.equal(second.status, 'DISPATCHED');
+  assert.equal(events(h, 'gt-experiment-retry', 'wf_start').length, 1);
+});
+
+test('declareExperiment 拒绝非 experiment 任务书', async () => {
+  const h = host();
+  const { sampleSpec } = await import('../claims/testing.ts');
+  const engineering = {
+    ...sampleSpec({ taskId: 'gt-experiment-eng' }),
+    schemaVersion: 2,
+    workType: 'engineering',
+    complexity: 'simple',
+    stageChannels: {},
+    riskLevel: 'low',
+  };
+  await expectGovError(
+    h.service().declareExperiment({ spec: engineering, session: 'cap-d' }),
+    'E_REQUEST_INVALID',
+    '实验声明入口只接受 experiment',
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 设计锁定：声明后冻结；一次只改一个主要变量
+// ---------------------------------------------------------------------------
+
+test('experimentCountLimits：上限来自任务书（maxRuns/maxRunSeconds/maxConcurrentRuns），source 侧零值失败关闭', () => {
+  const spec = experimentSpec('x', { maxRuns: 5, maxConcurrentRuns: 2, maxRunSeconds: 900 }) as {
+    budget: { maxRuns: number; maxConcurrentRuns: number; maxRunSeconds: number };
+  };
+  assert.deepEqual(experimentCountLimits(spec as never), {
+    maxSourceDispatches: 0,
+    maxRunDispatches: 5,
+    runTimeoutSeconds: 900,
+    maxConcurrentRuns: 2,
+  });
+});
+
+test('lockDesign：合法设计落锁定事件与交付物；beginRuns 后可进入 RUNNING', async () => {
+  const h = host();
+  const { taskId } = await setupDesignReviewTask(h);
+  const receipt = await h.service().lockDesign('cap-c', taskId, validDesign());
+  assert.equal(receipt.replay, false);
+  assert.ok(fs.existsSync(receipt.artifactPath));
+  assert.ok(receipt.artifactPath.startsWith(h.artifactRoot));
+  const locked = events(h, taskId, 'experiment_design_locked');
+  assert.equal(locked.length, 1);
+  const design = locked[0]?.['design'] as Record<string, unknown>;
+  assert.equal(design['baseline'], '现行 v1 提示词组装');
+  assert.deepEqual(design['metrics'], ['任务成功率', 'schema 合法率']);
+  const advanced = await h.service().beginRuns('cap-c', taskId);
+  assert.equal(advanced.to, 'RUNNING');
+});
+
+test('lockDesign 校验：非唯一基线臂/臂名重复/形状非法拒绝', async () => {
+  const h = host();
+  const { taskId } = await setupDesignReviewTask(h, { taskId: 'gt-experiment-design-bad' });
+  const twoBaselines = {
+    ...validDesign(),
+    arms: [
+      { armId: 'b1', isBaseline: true, value: 'x' },
+      { armId: 'b2', isBaseline: true, value: 'y' },
+    ],
+  };
+  expectGovThrow(() => h.service().lockDesign('cap-c', taskId, twoBaselines), 'E_REQUEST_INVALID', '恰好含一个基线臂');
+  const duplicateArms = {
+    ...validDesign(),
+    arms: [
+      { armId: 'same', isBaseline: true, value: 'x' },
+      { armId: 'same', isBaseline: false, value: 'y' },
+    ],
+  };
+  expectGovThrow(() => h.service().lockDesign('cap-c', taskId, duplicateArms), 'E_REQUEST_INVALID', 'armId 重复');
+  expectGovThrow(
+    () => h.service().lockDesign('cap-c', taskId, { ...validDesign(), sampleStrategy: '' }),
+    'E_REQUEST_INVALID',
+    '实验设计输入校验失败',
+  );
+  assert.equal(events(h, taskId, 'experiment_design_locked').length, 0, '失败路径零残留');
+});
+
+test('设计一经锁定不得修改：同设计幂等重放，异设计拒绝，RUNNING 起再锁定拒绝', async () => {
+  const h = host();
+  const { taskId } = await setupDesignReviewTask(h, { taskId: 'gt-experiment-freeze' });
+  const service = h.service();
+  await service.lockDesign('cap-c', taskId, validDesign());
+  const replay = await service.lockDesign('cap-c', taskId, validDesign());
+  assert.equal(replay.replay, true);
+  const changed = {
+    ...validDesign(),
+    arms: [
+      { armId: 'baseline', isBaseline: true, value: '现行 v1 组装' },
+      { armId: 'variant-b', isBaseline: false, value: 'v3 组装' },
+    ],
+  };
+  expectGovThrow(() => service.lockDesign('cap-c', taskId, changed), 'E_REQUEST_INVALID', '不得修改');
+  await service.beginRuns('cap-c', taskId);
+  expectGovThrow(
+    () => service.lockDesign('cap-c', taskId, validDesign()),
+    'E_REQUEST_INVALID',
+    '不可用(允许 DESIGN_REVIEW)',
+  );
+});
+
+test('beginRuns 未锁定设计拒绝（缺变量矩阵/停止规则的运行无法对照）', async () => {
+  const h = host();
+  const { taskId } = await setupDesignReviewTask(h, { taskId: 'gt-experiment-nodesign' });
+  expectGovThrow(() => h.service().beginRuns('cap-c', taskId), 'E_REQUEST_INVALID', '实验设计未锁定');
+  assert.equal(workflowStatus(h, taskId), 'DESIGN_REVIEW');
+});
+
+// ---------------------------------------------------------------------------
+// 运行派发：预算入口与账本语义
+// ---------------------------------------------------------------------------
+
+test('dispatchRun：经 beforeRun 准入，worker 以 runRoot 子目录启动，回执与事件落账（含臂归属）', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-dispatch' });
+  const result = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-alpha', armId: 'baseline' });
+  if (result.status !== 'DISPATCHED') {
+    assert.fail(`应 DISPATCHED: ${result.status}`);
+  }
+  assert.ok(result.admission.admitted);
+  assert.equal(result.admission.replay, false);
+  const start = h.orca.workerStartCalls.at(-1);
+  assert.ok(start);
+  assert.equal(start.worktree, `path:${path.join(h.root, 'run', 'runs', 'run-alpha')}`);
+  assert.equal(start.agent, 'opencode');
+  assert.ok(fs.existsSync(path.join(h.root, 'run', 'runs', 'run-alpha')));
+  const op = h.db
+    .prepare('SELECT status FROM operations WHERE request_id = ?')
+    .get(`experiment:${taskId}:run:run-alpha:1`);
+  assert.equal(String(op?.status), 'CONFIRMED');
+  const dispatched = events(h, taskId, 'experiment_run_dispatched');
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0]?.['armId'], 'baseline');
+  assert.equal(dispatched[0]?.['runId'], 'run-alpha');
+});
+
+test('dispatchRun：臂不在锁定设计内拒绝（运行中不得修改实验设计）', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-armgate' });
+  await expectGovError(
+    h.service().dispatchRun('cap-c', { taskId, runId: 'run-x', armId: 'arm-not-in-design' }),
+    'E_REQUEST_INVALID',
+    '不在锁定设计内',
+  );
+});
+
+test('dispatchRun：runner 阶段通道经 settings 注入（P1.3 运行通道消费面）', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, {
+    taskId: 'gt-experiment-chan',
+    stageChannels: { runner: 'chan-run' },
+  });
+  const result = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-chan', armId: 'baseline' });
+  if (result.status !== 'DISPATCHED') {
+    assert.fail(`应 DISPATCHED: ${result.status}`);
+  }
+  const start = h.orca.workerStartCalls.at(-1);
+  assert.ok(start?.agent?.startsWith('claude --settings '));
+  assert.ok(start?.agent?.endsWith('chan-run.settings.json'));
+  const dispatched = events(h, taskId, 'experiment_run_dispatched')[0];
+  assert.equal(dispatched?.['channelId'], 'chan-run');
+});
+
+test('运行数达 maxRuns 后派发 → PARKED：保留证据、usage 可审（run 侧的 Minor 1 接线）', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-cap', maxRuns: 1 });
+  const first = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-1', armId: 'baseline' });
+  assert.equal(first.status, 'DISPATCHED');
+  const second = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-2', armId: 'variant-a' });
+  assert.equal(second.status, 'PARKED');
+  assert.equal(workflowStatus(h, taskId), 'PARKED');
+  assert.ok(events(h, taskId, 'wf_budget_exhausted').length >= 1);
+  assert.ok(events(h, taskId, 'budget_parked').length >= 1);
+  if (second.status === 'PARKED' && 'admission' in second && !second.admission.admitted) {
+    assert.equal(second.admission.usage.runDispatches, 1, 'usage.runDispatches>0 表明「曾有准入」');
+    assert.equal(second.admission.reason, 'run_dispatch_limit');
+  } else {
+    assert.fail('parked 结果缺 admission 面');
+  }
+  // 已完成证据保留：此前派发事实仍在账上。
+  assert.equal(events(h, taskId, 'experiment_run_dispatched').length, 1);
+});
+
+test('已准入运行超限后的重复准入返回 parked（非 admitted-replay）', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-replay', maxRuns: 1 });
+  const first = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-1', armId: 'baseline' });
+  assert.equal(first.status, 'DISPATCHED');
+  const replay = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-1', armId: 'baseline' });
+  assert.equal(replay.status, 'PARKED');
+  if (replay.status === 'PARKED' && 'admission' in replay && !replay.admission.admitted) {
+    assert.equal(replay.admission.usage.runDispatches, 1);
+  } else {
+    assert.fail('重派应 parked');
+  }
+});
+
+test('maxConcurrentRuns 满载：E_BUDGET_EXCEEDED 等待信号（不改状态不停车），运行结束后可派', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-conc', maxConcurrentRuns: 1 });
+  const service = h.service();
+  const first = await service.dispatchRun('cap-c', { taskId, runId: 'run-1', armId: 'baseline' });
+  assert.equal(first.status, 'DISPATCHED');
+  await expectGovError(
+    service.dispatchRun('cap-c', { taskId, runId: 'run-2', armId: 'variant-a' }),
+    'E_BUDGET_EXCEEDED',
+    '并发运行已达上限',
+  );
+  assert.equal(workflowStatus(h, taskId), 'RUNNING', '等待信号不改工作流状态');
+  assert.equal(events(h, taskId, 'budget_parked').length, 0, '并发满载不落停派事件');
+  // run-1 落回执（end）后槽位释放：run-2 正常准入。
+  await service.completeRun('cap-e', {
+    taskId,
+    runId: 'run-1',
+    summary: '基线运行完成',
+    outcome: 'completed',
+    bytes: 100,
+  });
+  const second = await service.dispatchRun('cap-c', { taskId, runId: 'run-2', armId: 'variant-a' });
+  assert.equal(second.status, 'DISPATCHED');
+});
+
+test('任务墙钟超限 → 派发被拒并按 PARKED 收口（reason=task_wall_seconds）', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, {
+    taskId: 'gt-experiment-wall',
+    maxWallSeconds: 60,
+    maxRuns: 5,
+  });
+  const first = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-1', armId: 'baseline' });
+  assert.equal(first.status, 'DISPATCHED');
+  h.clock.nowMs += 61_000;
+  const second = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-2', armId: 'variant-a' });
+  assert.equal(second.status, 'PARKED');
+  if (second.status === 'PARKED' && 'admission' in second && !second.admission.admitted) {
+    assert.equal(second.admission.reason, 'task_wall_seconds');
+    assert.ok(second.admission.usage.wallSecondsUsed >= 60);
+  } else {
+    assert.fail('墙钟超限应 parked');
+  }
+  assert.equal(workflowStatus(h, taskId), 'PARKED');
+});
+
+// ---------------------------------------------------------------------------
+// 卡住/超时：停在检查点或超时处，保留证据，PARKED 收口
+// ---------------------------------------------------------------------------
+
+test('运行启动挂起 → withStepTimeout 判不确定：账本 UNCERTAIN + PARKED，不无限等待', async () => {
+  const h = createExperimentHost({ stepTimeoutMs: 40 });
+  hosts.push(h);
+  // 剧本按调用序号消耗：script[0] 是认领 worker（ready），script[1] 是运行派发（挂起）。
+  h.orca.script.push({ kind: 'ready' }, { kind: 'hang' });
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-hang' });
+  const began = Date.now();
+  const result = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-hang', armId: 'baseline' });
+  const elapsed = Date.now() - began;
+  assert.ok(elapsed < 5_000, `不应无限等待(${elapsed}ms)`);
+  assert.equal(result.status, 'PARKED');
+  if (result.status === 'PARKED' && 'reason' in result) {
+    assert.equal(result.reason, 'run_start_timeout');
+  } else {
+    assert.fail('挂起应按 run_start_timeout 收口');
+  }
+  const op = h.db
+    .prepare('SELECT status, error_code FROM operations WHERE request_id = ?')
+    .get(`experiment:${taskId}:run:run-hang:1`);
+  assert.equal(String(op?.status), 'UNCERTAIN');
+  assert.equal(String(op?.error_code), 'E_CLAIM_UNCERTAIN');
+  assert.equal(workflowStatus(h, taskId), 'PARKED');
+  assert.equal(events(h, taskId, 'experiment_run_stopped')[0]?.['reason'], 'run_start_timeout');
+});
+
+test('运行启动确定失败 → FAILED 不 park，换 attempt 可重派（stopped 尝试计入重试键）', async () => {
+  const h = host();
+  h.orca.script.push({ kind: 'ready' }, { kind: 'receipt-failed', failedStage: 'agent_readiness' });
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-fail' });
+  const failed = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-f', armId: 'baseline' });
+  assert.equal(failed.status, 'FAILED');
+  if (failed.status === 'FAILED') {
+    assert.equal(failed.code, 'E_ORCA_CALL_FAILED');
+  }
+  assert.equal(workflowStatus(h, taskId), 'RUNNING');
+  const op = h.db
+    .prepare('SELECT status FROM operations WHERE request_id = ?')
+    .get(`experiment:${taskId}:run:run-f:1`);
+  assert.equal(String(op?.status), 'FAILED');
+  assert.equal(events(h, taskId, 'experiment_run_failed').length, 1);
+  // 重派：新 attempt 账本键，默认 ready 成功。
+  const retry = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-f', armId: 'baseline' });
+  assert.equal(retry.status, 'DISPATCHED');
+  const op2 = h.db
+    .prepare('SELECT status FROM operations WHERE request_id = ?')
+    .get(`experiment:${taskId}:run:run-f:2`);
+  assert.equal(String(op2?.status), 'CONFIRMED');
+});
+
+test('挂起（UNCERTAIN）尝试计入重试键：resume 后同 runId 重派不撞账本行', async () => {
+  const h = createExperimentHost({ stepTimeoutMs: 40 });
+  hosts.push(h);
+  h.orca.script.push({ kind: 'ready' }, { kind: 'hang' }, { kind: 'ready' });
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-uncertain-retry' });
+  const service = h.service();
+  const first = await service.dispatchRun('cap-c', { taskId, runId: 'run-u', armId: 'baseline' });
+  if (first.status !== 'PARKED' || !('reason' in first)) {
+    assert.fail(`首次派发应按超时停车: ${JSON.stringify(first)}`);
+  }
+  await service.resumeExperiment('cap-op', taskId);
+  await service.beginRuns('cap-op', taskId);
+  const retry = await service.dispatchRun('cap-c', { taskId, runId: 'run-u', armId: 'baseline' });
+  if (retry.status !== 'DISPATCHED') {
+    assert.fail(`重派应成功: ${JSON.stringify(retry)}`);
+  }
+  const op1 = h.db
+    .prepare('SELECT status FROM operations WHERE request_id = ?')
+    .get(`experiment:${taskId}:run:run-u:1`);
+  const op2 = h.db
+    .prepare('SELECT status FROM operations WHERE request_id = ?')
+    .get(`experiment:${taskId}:run:run-u:2`);
+  assert.equal(String(op1?.status), 'UNCERTAIN');
+  assert.equal(String(op2?.status), 'CONFIRMED');
+});
+
+test('stopRun：卡住运行按 dispatch 停止 + PARKED；workerStop 失败不阻断收口', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-stop' });
+  const dispatched = await h.service().dispatchRun('cap-c', { taskId, runId: 'run-stall', armId: 'baseline' });
+  assert.equal(dispatched.status, 'DISPATCHED');
+  h.orca.failNextWorkerStop = new GovError('E_ORCA_CALL_FAILED', '停止失败（尽力而为）');
+  const stopped = await h.service().stopRun('cap-op', {
+    taskId,
+    runId: 'run-stall',
+    reason: 'run_stalled',
+    note: '终端无输出 30 分钟',
+  });
+  assert.equal(stopped.status, 'PARKED');
+  if (dispatched.status === 'DISPATCHED') {
+    assert.deepEqual(h.orca.workerStopCalls, [dispatched.dispatchId]);
+  }
+  const stoppedEvent = events(h, taskId, 'experiment_run_stopped')[0];
+  assert.equal(stoppedEvent?.['reason'], 'run_stalled');
+  assert.ok(typeof stoppedEvent?.['stopError'] === 'string');
+  assert.equal(workflowStatus(h, taskId), 'PARKED');
+});
+
+test('stopRun 按 runId 定位：多运行在飞时停非最新运行也真实调 workerStop（I3 教训）', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-multistop', maxConcurrentRuns: 2 });
+  const service = h.service();
+  const a = await service.dispatchRun('cap-c', { taskId, runId: 'run-a', armId: 'baseline' });
+  const b = await service.dispatchRun('cap-c', { taskId, runId: 'run-b', armId: 'variant-a' });
+  if (a.status !== 'DISPATCHED' || b.status !== 'DISPATCHED') {
+    assert.fail('两运行应都在飞');
+  }
+  const stopped = await service.stopRun('cap-op', { taskId, runId: 'run-a', reason: 'run_stalled' });
+  assert.equal(stopped.status, 'PARKED');
+  assert.equal(stopped.dispatchId, a.dispatchId);
+  assert.deepEqual(h.orca.workerStopCalls, [a.dispatchId]);
+});
+
+// ---------------------------------------------------------------------------
+// 进度检查点、字节预算与运行回执
+// ---------------------------------------------------------------------------
+
+test('recordRunProgress：每次调用即检查点，字节超限即停并 PARKED', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, {
+    taskId: 'gt-experiment-bytes',
+    maxEvidenceBytes: 2_000,
+  });
+  await h.service().dispatchRun('cap-c', { taskId, runId: 'run-big', armId: 'baseline' });
+  const cp1 = await h.service().recordRunProgress('cap-e', { taskId, runId: 'run-big', bytes: 1_500 });
+  assert.equal(cp1.status, 'CHECKPOINT');
+  const cp2 = await h.service().recordRunProgress('cap-e', { taskId, runId: 'run-big', bytes: 900 });
+  assert.equal(cp2.status, 'PARKED');
+  assert.equal(cp2.usage.bytesUsed, 2_400);
+  assert.equal(cp2.usage.bytesLimit, 2_000);
+  assert.equal(cp2.usage.reasons.includes('evidence_bytes'), true);
+  const checkpoints = h.db
+    .prepare("SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = 'budget_run_usage'")
+    .get(taskId);
+  assert.equal(Number(checkpoints?.c), 2, '两次检查点各落一条 append-only 用量事件');
+  assert.equal(workflowStatus(h, taskId), 'PARKED');
+});
+
+test('单次运行截止（maxRunSeconds）越过：进度检查点按 run_timeout 收口', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, {
+    taskId: 'gt-experiment-rundeadline',
+    maxRunSeconds: 60,
+  });
+  await h.service().dispatchRun('cap-c', { taskId, runId: 'run-d', armId: 'baseline' });
+  h.clock.nowMs += 61_000;
+  const cp = await h.service().recordRunProgress('cap-e', { taskId, runId: 'run-d', bytes: 10 });
+  assert.equal(cp.status, 'PARKED');
+  assert.equal(cp.usage.reasons.includes('run_timeout'), true);
+  assert.ok(cp.usage.timedOutRuns.includes('run-d'));
+  assert.equal(workflowStatus(h, taskId), 'PARKED');
+});
+
+test('completeRun：载荷形状先行（非法 summary 零账残留）、未准入拒绝零残留', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-shape' });
+  const service = h.service();
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-s', armId: 'baseline' });
+  // 空 summary：任何账落库前拒绝（无孤儿用量事件）。
+  await expectGovError(
+    service.completeRun('cap-e', { taskId, runId: 'run-s', summary: '', outcome: 'completed', bytes: 10 }),
+    'E_REQUEST_INVALID',
+  );
+  assert.equal(
+    Number(h.db.prepare("SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = 'budget_run_usage'").get(taskId)?.c),
+    0,
+    '形状失败不留用量事件',
+  );
+  // 未准入 runId：准入校验拒绝且零残留。
+  await expectGovError(
+    service.completeRun('cap-e', {
+      taskId,
+      runId: 'run-never-dispatched',
+      summary: '未准入',
+      outcome: 'completed',
+      bytes: 10,
+    }),
+    'E_REQUEST_INVALID',
+    '未经 beforeRun 准入',
+  );
+  assert.equal(
+    Number(h.db.prepare('SELECT COUNT(*) AS c FROM workflow_evidence WHERE task_id = ?').get(taskId)?.c),
+    0,
+    '失败路径不得残留证据行',
+  );
+});
+
+test('completeRun 正常路径：run-receipt 证据落账（含失败结局），结束运行不再计超时', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, {
+    taskId: 'gt-experiment-complete',
+    maxRunSeconds: 60,
+  });
+  const service = h.service();
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-ok', armId: 'baseline' });
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-bad', armId: 'variant-a' });
+  const ok = await service.completeRun('cap-e', {
+    taskId,
+    runId: 'run-ok',
+    summary: '基线臂 40 例全部出结果',
+    outcome: 'completed',
+    exitCode: 0,
+    bytes: 120,
+  });
+  assert.equal(ok.status, 'RECORDED');
+  assert.equal(ok.usage.bytesUsed, 120);
+  // 失败结局照常落 run-receipt（阴性/失败样本不静默丢弃）。
+  const bad = await service.completeRun('cap-e', {
+    taskId,
+    runId: 'run-bad',
+    summary: '变体臂第 22 例起截断',
+    outcome: 'failed',
+    exitCode: 1,
+    bytes: 80,
+  });
+  assert.equal(bad.status, 'RECORDED');
+  const kinds = h.db
+    .prepare('SELECT kind, payload_json FROM workflow_evidence WHERE task_id = ? ORDER BY rowid')
+    .all(taskId)
+    .map((row) => JSON.parse(String(row.payload_json)) as Record<string, unknown>);
+  assert.deepEqual(kinds.map((record) => record['outcome']), ['completed', 'failed']);
+  // 已结束的运行越过截止不再计超时：时钟越过 run-ok 的 60s 截止后，对其
+  // 记进度检查点不触发 run_timeout 停车（end 已结算截止）。
+  h.clock.nowMs += 61_000;
+  const lateCp = await service.recordRunProgress('cap-e', { taskId, runId: 'run-ok', bytes: 5 });
+  assert.equal(lateCp.status, 'CHECKPOINT');
+  assert.equal(workflowStatus(h, taskId), 'RUNNING');
+});
+
+test('PARKED 后 resume 回 DESIGN_REVIEW：设计仍锁定，advance 可再入 RUNNING；迟到运行完成在 PARKED 仍留证据', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-resume', maxRuns: 1 });
+  const service = h.service();
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-only', armId: 'baseline' });
+  const over = await service.dispatchRun('cap-c', { taskId, runId: 'run-next', armId: 'variant-a' });
+  assert.equal(over.status, 'PARKED');
+  // 迟到完成：PARKED 状态仍记录运行回执（保留已完成证据优先）。
+  const late = await service.completeRun('cap-e', {
+    taskId,
+    runId: 'run-only',
+    summary: '迟到完成的运行回执',
+    outcome: 'completed',
+    bytes: 50,
+  });
+  assert.equal(late.status, 'RECORDED');
+  const resumed = await service.resumeExperiment('cap-op', taskId);
+  assert.equal(resumed.to, 'DESIGN_REVIEW');
+  // 设计锁定跨 resume 存续：重入运行不需（也不得）重新锁定。
+  const again = await service.beginRuns('cap-op', taskId);
+  assert.equal(again.to, 'RUNNING');
+});
+
+// ---------------------------------------------------------------------------
+// 状态机：六态迁移、终审四 verdict、终态不经 MERGED
+// ---------------------------------------------------------------------------
+
+test('完整主线：设计→双臂运行→评测→报告→决定→DECIDED，不经合并不自动转工程', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-full' });
+  const service = h.service();
+  for (const [runId, armId] of [
+    ['run-b', 'baseline'],
+    ['run-v', 'variant-a'],
+  ] as const) {
+    await service.dispatchRun('cap-c', { taskId, runId, armId });
+    await service.completeRun('cap-e', {
+      taskId,
+      runId,
+      summary: `${armId} 臂运行回执`,
+      outcome: 'completed',
+      bytes: 100,
+    });
+  }
+  await service.beginEvaluation('cap-e', taskId);
+  assert.equal(workflowStatus(h, taskId), 'BENCHMARKING');
+
+  // 评测（假 judge）：输入只见设计 + 运行投影；评分落 metric 证据。
+  const judged = await service.evaluateRuns('cap-judge', { taskId });
+  assert.equal(judged.runsEvaluated, 2);
+  assert.equal(judged.metricEvidenceIds.length, 2);
+  const judgeInputs = h.judge.inputs[0];
+  assert.ok(judgeInputs);
+  const design = judgeInputs.design as { metrics: readonly string[]; arms: readonly { armId: string }[] };
+  assert.deepEqual(design.metrics, ['任务成功率', 'schema 合法率']);
+  const runs = judgeInputs.runs as readonly { runId: string; armId: string | null }[];
+  assert.deepEqual(
+    runs.map((run) => [run.runId, run.armId]).sort(),
+    [['run-b', 'baseline'], ['run-v', 'variant-a']],
+  );
+
+  const report = await service.recordReport('cap-e', taskId, {
+    markdown: '# 实验分析报告\n\n结论：变体臂在 schema 合法率上无增益。\n',
+  });
+  assert.ok(fs.existsSync(path.join(h.artifactRoot, 'experiment', 'report.md')));
+  assert.ok(report.contentHash.length === 64);
+
+  await service.submitForReportReview('cap-e', taskId);
+  assert.equal(workflowStatus(h, taskId), 'REPORT_REVIEW');
+
+  // 无决定证据时终审接受被 NOT_READY 拒绝（实验门槛＝run-receipt+metric+decision）。
+  await expectGovError(
+    (async () => service.concludeReportReview('cap-r', { taskId, verdict: 'accept' }))(),
+    'E_REQUEST_INVALID',
+    'NOT_READY',
+  );
+
+  const decision = await service.recordDecision('cap-e', taskId, {
+    outcome: 'reject',
+    rationale: '变体臂无增益，保留现行组装（阴性结论留档）',
+    decidedBy: 'review-board',
+  });
+  assert.equal(decision.outcome, 'reject');
+
+  const accepted = await service.concludeReportReview('cap-r', { taskId, verdict: 'accept' });
+  assert.equal(accepted.to, 'DECIDED');
+  assert.equal(workflowStatus(h, taskId), 'DECIDED');
+  // 终态不经 MERGED：无合并行、任务不在 MERGED，终态意图已发。
+  const merges = h.db.prepare('SELECT COUNT(*) AS c FROM merges').get();
+  assert.equal(Number(merges?.c), 0);
+  const taskStatus = String(h.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskId)?.status);
+  assert.notEqual(taskStatus, 'MERGED');
+  assert.ok(events(h, taskId, 'cleanup_intent').length >= 1);
+  // 证据面：两个 run-receipt + 两条 metric + 一条 decision。
+  const kinds = h.db
+    .prepare('SELECT kind FROM workflow_evidence WHERE task_id = ? ORDER BY rowid')
+    .all(taskId)
+    .map((row) => String(row.kind));
+  assert.deepEqual(kinds, ['run-receipt', 'run-receipt', 'metric', 'metric', 'decision']);
+});
+
+test('终审退回：review_reject 回 DESIGN_REVIEW，设计锁定存续可直接重入运行', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-verdicts' });
+  const service = h.service();
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-b', armId: 'baseline' });
+  await service.completeRun('cap-e', { taskId, runId: 'run-b', summary: '回执', outcome: 'completed', bytes: 10 });
+  await service.beginEvaluation('cap-e', taskId);
+  await service.evaluateRuns('cap-judge', { taskId });
+  await service.recordDecision('cap-e', taskId, { outcome: 'shelve', rationale: '证据不足，搁置待补' });
+  await service.submitForReportReview('cap-e', taskId);
+  const rejected = await service.concludeReportReview('cap-r', { taskId, verdict: 'reject' });
+  assert.equal(rejected.to, 'DESIGN_REVIEW');
+  // 设计锁定存续：直接 advance 重入运行（同一锁定设计换新运行续跑）。
+  const rerunFromDesign = await service.beginRuns('cap-c', taskId);
+  assert.equal(rerunFromDesign.to, 'RUNNING');
+});
+
+test('终审 rerun/park 边：REPORT_REVIEW --rerun--> RUNNING、--park--> PARKED', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-rerun' });
+  const service = h.service();
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-b', armId: 'baseline' });
+  await service.completeRun('cap-e', { taskId, runId: 'run-b', summary: '回执', outcome: 'completed', bytes: 10 });
+  await service.beginEvaluation('cap-e', taskId);
+  await service.evaluateRuns('cap-judge', { taskId });
+  await service.submitForReportReview('cap-e', taskId);
+  const rerun = await service.concludeReportReview('cap-r', { taskId, verdict: 'rerun' });
+  assert.equal(rerun.to, 'RUNNING');
+  // 重跑后再次送审，验证 park 挂起边。
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-b2', armId: 'variant-a' });
+  await service.completeRun('cap-e', { taskId, runId: 'run-b2', summary: '重跑回执', outcome: 'completed', bytes: 10 });
+  await service.beginEvaluation('cap-e', taskId);
+  await service.evaluateRuns('cap-judge', { taskId });
+  await service.submitForReportReview('cap-e', taskId);
+  const parked = await service.concludeReportReview('cap-r', { taskId, verdict: 'park' });
+  assert.equal(parked.to, 'PARKED');
+});
+
+test('cancelExperiment 双层收口：工作流 CANCELLED + 任务行 CANCELLED', async () => {
+  const h = host();
+  const { taskId } = await setupDesignReviewTask(h, { taskId: 'gt-experiment-cancel' });
+  const cancelled = await h.service().cancelExperiment('cap-op', taskId);
+  assert.equal(cancelled.to, 'CANCELLED');
+  assert.equal(workflowStatus(h, taskId), 'CANCELLED');
+  const taskStatus = String(h.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskId)?.status);
+  assert.equal(taskStatus, 'CANCELLED');
+});
+
+test('非法迁移拒绝：DESIGN_REVIEW 下派发运行、终态后 resume', async () => {
+  const h = host();
+  const { taskId } = await setupDesignReviewTask(h, { taskId: 'gt-experiment-illegal' });
+  const service = h.service();
+  await service.lockDesign('cap-c', taskId, validDesign());
+  await expectGovError(
+    service.dispatchRun('cap-c', { taskId, runId: 'run-early', armId: 'baseline' }),
+    'E_REQUEST_INVALID',
+    '实验运行派发',
+  );
+  await service.beginRuns('cap-c', taskId);
+  await service.cancelExperiment('cap-op', taskId);
+  assert.throws(() => service.resumeExperiment('cap-op', taskId), (err: unknown) => {
+    assert.ok(err instanceof GovError);
+    assert.equal(err.code, 'E_TRANSITION_INVALID');
+    return true;
+  });
+});

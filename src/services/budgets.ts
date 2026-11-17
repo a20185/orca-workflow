@@ -116,11 +116,16 @@ export type BudgetParkedReason =
   | 'run_dispatch_limit'
   | 'run_timeout';
 
-/** 派生次数与 run 超时上限不在冻结的任务书 schema 内（P2 接入时按角色定值）。 */
+/**
+ * 派生次数与 run 超时上限不在冻结的任务书 schema 内（P2 接入时按角色定值）。
+ * maxConcurrentRuns（P2.2 实验侧消费）：在飞运行数的并发上限；达到时 beforeRun
+ * 抛 E_BUDGET_EXCEEDED 作为「等待」信号（同跨任务并发口径），不落停派、不改状态。
+ */
 export interface BudgetCountLimits {
   readonly maxSourceDispatches: number;
   readonly maxRunDispatches: number;
   readonly runTimeoutSeconds: number;
+  readonly maxConcurrentRuns?: number | undefined;
 }
 
 export interface BudgetUsage {
@@ -386,10 +391,20 @@ export function createBudgetsService(deps: BudgetsServiceDeps): BudgetsService {
     if (bytesUsed >= budgetFace.maxEvidenceBytes) {
       reasons.push('evidence_bytes');
     }
-    if (sources.size >= deps.limits.maxSourceDispatches) {
+    // 0 上限 × 0 计数＝该类派发在本任务结构性缺席（research 无 run / experiment
+    // 无 source），不计理由——否则健康任务的回执面 usage.exceeded 恒真、reasons
+    // 恒带幻影维度（P2.1 评审 Minor 4，P2.2 接线时登记修复）。0 上限一旦出现
+    // 该类派发仍计理由：fail-closed 语义不变（未经接线方消费的越界派发即超限）。
+    if (
+      (deps.limits.maxSourceDispatches > 0 || sources.size > 0) &&
+      sources.size >= deps.limits.maxSourceDispatches
+    ) {
       reasons.push('source_dispatch_limit');
     }
-    if (runs.size >= deps.limits.maxRunDispatches) {
+    if (
+      (deps.limits.maxRunDispatches > 0 || runs.size > 0) &&
+      runs.size >= deps.limits.maxRunDispatches
+    ) {
       reasons.push('run_dispatch_limit');
     }
     if (timedOutRuns.length > 0) {
@@ -525,6 +540,18 @@ export function createBudgetsService(deps: BudgetsServiceDeps): BudgetsService {
         startedAt,
         deadlineAt: new Date(priorDeadline).toISOString(),
       };
+    }
+    // 并发运行门（新 runId 才检查；已准入 run 的重入是回放，不占新槽位）：
+    // 满载是暂时性调度事实而非预算耗尽——抛 E_BUDGET_EXCEEDED 等待信号（同
+    // assertTaskClaimAdmission 口径），不落 budget_parked、不改任何治理状态。
+    if (
+      deps.limits.maxConcurrentRuns !== undefined &&
+      snapshot.activeRuns.length >= deps.limits.maxConcurrentRuns
+    ) {
+      throw new GovError(
+        'E_BUDGET_EXCEEDED',
+        `并发运行已达上限 ${deps.limits.maxConcurrentRuns}(在飞 ${snapshot.activeRuns.length}: ${snapshot.activeRuns.join(', ') || '无'})，等待在飞运行结束(记 run 回执)后重试派发；不改状态、不自动重试`,
+      );
     }
     const deadlineMs = at.getTime() + deps.limits.runTimeoutSeconds * 1000;
     recordBudgetEvent(db, input.taskId, BUDGET_EVENT_TYPES.runAdmitted, input.session, {

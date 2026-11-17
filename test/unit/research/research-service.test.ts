@@ -566,3 +566,35 @@ test('I3：stopSource 按 sourceId 定位——多来源在飞时停非最新来
   assert.equal(stopped.dispatchId, a.dispatchId);
   assert.deepEqual(h.orca.workerStopCalls, [a.dispatchId]);
 });
+
+test('P2.1 修复轮 Minor 残余：已准入来源 + 非法载荷 → usage 事件零残留（形状先于落账）', async () => {
+  const h = host();
+  const { taskId } = await setupCollectingTask(h, { taskId: 'gt-research-shape' });
+  await h.service().dispatchSource('cap-c', { taskId, sourceId: 'src-shape' });
+  // 空 summary：证据 schema 在任何账落库前拒绝——不留无证据对应的用量事件。
+  await expectGovError(
+    h.service().completeSource('cap-e', {
+      taskId,
+      sourceId: 'src-shape',
+      summary: '',
+      bytes: 10,
+    }),
+    'E_REQUEST_INVALID',
+  );
+  const usageEvents = h.db
+    .prepare("SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = 'budget_source_usage'")
+    .get(taskId);
+  assert.equal(Number(usageEvents?.c), 0, '形状失败不留孤儿用量事件');
+  const evidenceRows = h.db
+    .prepare('SELECT COUNT(*) AS c FROM workflow_evidence WHERE task_id = ?')
+    .get(taskId);
+  assert.equal(Number(evidenceRows?.c), 0, '形状失败不留证据行');
+  // 合法载荷随后照常落账（拒绝不消耗准入）。
+  const done = await h.service().completeSource('cap-e', {
+    taskId,
+    sourceId: 'src-shape',
+    summary: '合法事实记录',
+    bytes: 10,
+  });
+  assert.equal(done.status, 'RECORDED');
+});

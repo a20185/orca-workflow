@@ -38,6 +38,7 @@ import {
   type ResearchSpec,
 } from '../domain/workflow-spec.ts';
 import { beginOperation, canonicalRequestHash, finalizeOperation } from '../operations.ts';
+import { parseWorkflowEvidence } from '../domain/evidence.ts';
 import type { ActionContext, ActionHandler } from '../api.ts';
 import { declareTask, loadDeclaredSpecAny, readTaskWorkType } from './tasks.ts';
 import { createClaimService, type ClaimInput, type ClaimResult } from './claims.ts';
@@ -191,10 +192,10 @@ function requireWorkflowStatus(db: DatabaseSync, taskId: string, allowed: readon
 
 /**
  * 该来源的既往派发尝试数：成功（dispatched）、确定失败（failed）与超时/
- * 停止（stopped，含 UNCERTAIN 结局）都算——每次尝试以其一收尾，重试必须拿到
- * 新账本键；漏计 stopped 会使重派撞上既有 UNCERTAIN 操作行（replay 拒绝），
- * 该来源被永久卡死。崩溃窗口（账本已 begin、事件未落）不计入，仍走
- * operation-resume 人工恢复面。
+ * 停止（stopped，含 UNCERTAIN 结局）都算——尝试数取这些事件携带的 attempt
+ * 最大值而非行数：同一次尝试可能落多条收尾事件（挂起 stopped + 恢复面收养的
+ * adopted dispatched），按行计数会重复计账使重派跳号。崩溃窗口（账本已 begin、
+ * 事件未落）不计入，仍走 operation-resume 人工恢复面。
  */
 function countSourceAttempts(db: DatabaseSync, taskId: string, sourceId: string): number {
   const types = [
@@ -207,18 +208,18 @@ function countSourceAttempts(db: DatabaseSync, taskId: string, sourceId: string)
       `SELECT payload_json FROM events WHERE task_id = ? AND type IN (${types.map(() => '?').join(',')}) ORDER BY seq ASC`,
     )
     .all(taskId, ...types);
-  let mine = 0;
+  let maxAttempt = 0;
   for (const eventRow of rows) {
     try {
-      const payload = JSON.parse(String(eventRow.payload_json)) as { sourceId?: unknown };
-      if (payload.sourceId === sourceId) {
-        mine += 1;
+      const payload = JSON.parse(String(eventRow.payload_json)) as { sourceId?: unknown; attempt?: unknown };
+      if (payload.sourceId === sourceId && typeof payload.attempt === 'number') {
+        maxAttempt = Math.max(maxAttempt, payload.attempt);
       }
     } catch {
       // 损坏行不计入：尝试数以可解析账本为准。
     }
   }
-  return mine;
+  return maxAttempt;
 }
 
 // ---------------------------------------------------------------------------
@@ -439,6 +440,7 @@ export function createResearchService(deps: ResearchServiceDeps): ResearchServic
         ledger.uncertain(opId, message);
         recordEvent(db, input.taskId, RESEARCH_EVENT_TYPES.sourceStopped, session, {
           sourceId: input.sourceId,
+          attempt,
           dispatchId: null,
           reason: 'source_timeout',
           stage: 'research_source_start',
@@ -514,6 +516,16 @@ export function createResearchService(deps: ResearchServiceDeps): ResearchServic
     if (!Number.isInteger(input.bytes) || input.bytes < 0) {
       throw new GovError('E_REQUEST_INVALID', `bytes 必须是非负整数: ${String(input.bytes)}`);
     }
+    // 载荷形状先行（P2.1 评审修复轮的 Minor 残余）：先把待落证据按冻结 schema
+    // 完整 parse 一遍——空 summary/非法 contentHash 等形状错误在任何账（用量
+    // 事件、证据行）落库之前拒绝，不留无证据对应的孤儿用量事件。
+    parseWorkflowEvidence({
+      kind: 'source',
+      summary: input.summary,
+      ...(input.uri !== undefined ? { uri: input.uri } : {}),
+      ...(input.contentHash !== undefined ? { contentHash: input.contentHash } : {}),
+      sourceBytes: input.bytes,
+    });
     const spec = loadResearchSpec(db, input.taskId, deps.config);
     const budgets = budgetsFor(spec);
     // 准入校验先行（评审 I2）：recordSourceUsage 对未准入 sourceId 抛

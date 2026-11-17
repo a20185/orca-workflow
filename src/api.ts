@@ -12,6 +12,9 @@
  * ——researchDeps 注入时到达研究服务（services/research.ts），缺省时抛
  * E_ACTION_UNIMPLEMENTED 明确失败关闭（research 任务绝不静默走工程路径）。
  *
+ * P2.2 实验路由：experiment 任务在同样三个动作上判型分派到实验服务
+ * （services/experiments.ts），失败关闭语义同研究侧。
+ *
  * 本模块与 server.ts / auth.ts / operations.ts 在整条调用链上禁止
  * import node:child_process：payload 的任何字段只作为数据查库或校验，
  * 绝不拼接为 shell 命令或文件路径执行。
@@ -58,6 +61,12 @@ import {
   createResearchDeclareHandler,
   type ResearchHandlersDeps,
 } from './services/research.ts';
+import {
+  createExperimentCancelHandler,
+  createExperimentClaimHandler,
+  createExperimentDeclareHandler,
+  type ExperimentHandlersDeps,
+} from './services/experiments.ts';
 import { readTaskWorkType } from './services/tasks.ts';
 import type { WorkType } from './domain/workflow-spec.ts';
 
@@ -263,6 +272,13 @@ export interface CoreHandlerDeps {
    */
   readonly researchDeps?: ResearchHandlersDeps | undefined;
   /**
+   * P2.2 实验流程端口依赖：注入后 experiment 任务的 declare/claim/cancel 经
+   * 路由包装到达实验服务（services/experiments.ts）；缺省时明确失败关闭
+   * （E_ACTION_UNIMPLEMENTED），绝不静默落入工程路径。judge 可选注入——缺省
+   * 时 evaluateRuns 在服务内明确未实现（评测通道属试点装配面）。
+   */
+  readonly experimentDeps?: ExperimentHandlersDeps | undefined;
+  /**
    * T6.2 跨任务并发准入（§11.2 两任务一评审）：claim/review 已由服务层
    * （claimDeps/reviewDeps.concurrency）强制；split 会在服务内部为子任务建
    * 认领（children.ts 不在 T6.2 改动面），因此在 handler 层包同一任务准入。
@@ -288,20 +304,20 @@ function withSplitTaskAdmission(limits: ConcurrencyLimits | undefined, handler: 
 }
 
 // ---------------------------------------------------------------------------
-// P2.1 研究路由：research 任务在 declare/claim/cancel 上到达研究服务；
-// researchDeps 缺省时明确失败关闭，不误走工程路径。
+// P2.1/P2.2 流程路由：research/experiment 任务在 declare/claim/cancel 上到达
+// 各自流程服务；deps 缺省时明确失败关闭，不误走工程路径。
 // ---------------------------------------------------------------------------
 
-function unregisteredResearchHandler(action: string): ActionHandler {
+function unregisteredWorkflowHandler(flowName: string, action: string): ActionHandler {
   return async () => {
     throw new GovError(
       'E_ACTION_UNIMPLEMENTED',
-      `研究流程服务未装配(researchDeps 缺省)，research 任务的 ${action} 明确未实现——不落入工程路径`,
+      `${flowName}流程服务未装配，${flowName === '研究' ? 'research' : 'experiment'} 任务的 ${action} 明确未实现——不落入工程路径`,
     );
   };
 }
 
-/** declare 载荷即任务书本体：浅读 schemaVersion/workType 判 research（判错交给 parse 层）。 */
+/** declare 载荷即任务书本体：浅读 schemaVersion/workType 判型（判错交给 parse 层）。 */
 function declarePayloadWorkType(payload: unknown): WorkType | undefined {
   const record = payload as { schemaVersion?: unknown; workType?: unknown } | null | undefined;
   if (record === null || typeof record !== 'object') {
@@ -316,32 +332,63 @@ function declarePayloadWorkType(payload: unknown): WorkType | undefined {
   return record.schemaVersion === 1 ? 'engineering' : undefined;
 }
 
-function routeDeclareBySpec(base: ActionHandler, research: ActionHandler | undefined): ActionHandler {
-  return async (ctx: ActionContext) =>
-    declarePayloadWorkType(ctx.payload) === 'research'
-      ? (research ?? unregisteredResearchHandler('declare'))(ctx)
-      : base(ctx);
+function routeDeclareBySpec(
+  base: ActionHandler,
+  research: ActionHandler | undefined,
+  experiment: ActionHandler | undefined,
+): ActionHandler {
+  return async (ctx: ActionContext) => {
+    const workType = declarePayloadWorkType(ctx.payload);
+    if (workType === 'research') {
+      return (research ?? unregisteredWorkflowHandler('研究', 'declare'))(ctx);
+    }
+    if (workType === 'experiment') {
+      return (experiment ?? unregisteredWorkflowHandler('实验', 'declare'))(ctx);
+    }
+    return base(ctx);
+  };
 }
 
-function routeClaimByTask(base: ActionHandler, research: ActionHandler | undefined): ActionHandler {
+function routeClaimByTask(
+  base: ActionHandler,
+  research: ActionHandler | undefined,
+  experiment: ActionHandler | undefined,
+): ActionHandler {
   return async (ctx: ActionContext) => {
     const taskId = (ctx.payload as { taskId?: unknown } | null)?.taskId;
-    if (typeof taskId === 'string' && taskId.length > 0 && readTaskWorkType(ctx.db, taskId) === 'research') {
-      return (research ?? unregisteredResearchHandler('claim'))(ctx);
+    if (typeof taskId === 'string' && taskId.length > 0) {
+      const workType = readTaskWorkType(ctx.db, taskId);
+      if (workType === 'research') {
+        return (research ?? unregisteredWorkflowHandler('研究', 'claim'))(ctx);
+      }
+      if (workType === 'experiment') {
+        return (experiment ?? unregisteredWorkflowHandler('实验', 'claim'))(ctx);
+      }
     }
     return base(ctx);
   };
 }
 
 /**
- * research 任务的 cancel 经工作流层驱动（applyWorkflowTransition 的 cancel 联动
- * 任务状态机，P1.2 疑虑 6 的双层取消窗口在此收口）；工程任务逐字保持原路径。
+ * research/experiment 任务的 cancel 经工作流层驱动（applyWorkflowTransition 的
+ * cancel 联动任务状态机，P1.2 疑虑 6 的双层取消窗口在此收口）；工程任务逐字
+ * 保持原路径。
  */
-function routeCancelByTask(base: ActionHandler, research: ActionHandler | undefined): ActionHandler {
+function routeCancelByTask(
+  base: ActionHandler,
+  research: ActionHandler | undefined,
+  experiment: ActionHandler | undefined,
+): ActionHandler {
   return async (ctx: ActionContext) => {
     const taskId = (ctx.payload as { taskId?: unknown } | null)?.taskId;
-    if (typeof taskId === 'string' && taskId.length > 0 && readTaskWorkType(ctx.db, taskId) === 'research') {
-      return (research ?? unregisteredResearchHandler('cancel'))(ctx);
+    if (typeof taskId === 'string' && taskId.length > 0) {
+      const workType = readTaskWorkType(ctx.db, taskId);
+      if (workType === 'research') {
+        return (research ?? unregisteredWorkflowHandler('研究', 'cancel'))(ctx);
+      }
+      if (workType === 'experiment') {
+        return (experiment ?? unregisteredWorkflowHandler('实验', 'cancel'))(ctx);
+      }
     }
     return base(ctx);
   };
@@ -356,11 +403,13 @@ export function registerCoreHandlers(registry: HandlerRegistry, deps: CoreHandle
   registry.registerHandler('guard-authorize', createGuardAuthorizeHandler());
   if (deps.claimDeps !== undefined) {
     const researchHandlers = deps.researchDeps;
+    const experimentHandlers = deps.experimentDeps;
     registry.registerHandler(
       'declare',
       routeDeclareBySpec(
         createDeclareHandler(deps.claimDeps),
         researchHandlers === undefined ? undefined : createResearchDeclareHandler(researchHandlers),
+        experimentHandlers === undefined ? undefined : createExperimentDeclareHandler(experimentHandlers),
       ),
     );
     registry.registerHandler(
@@ -368,6 +417,7 @@ export function registerCoreHandlers(registry: HandlerRegistry, deps: CoreHandle
       routeClaimByTask(
         createClaimHandler(deps.claimDeps),
         researchHandlers === undefined ? undefined : createResearchClaimHandler(researchHandlers),
+        experimentHandlers === undefined ? undefined : createExperimentClaimHandler(experimentHandlers),
       ),
     );
     registry.registerHandler('accept', createAcceptHandler(deps.claimDeps));
@@ -383,6 +433,7 @@ export function registerCoreHandlers(registry: HandlerRegistry, deps: CoreHandle
       routeCancelByTask(
         createCancelHandler({ config: deps.config, jj: rd.jj, ...timeoutOpts }),
         deps.researchDeps === undefined ? undefined : createResearchCancelHandler(deps.researchDeps),
+        deps.experimentDeps === undefined ? undefined : createExperimentCancelHandler(deps.experimentDeps),
       ),
     );
     registry.registerHandler('rebase', createRebaseHandler({ config: deps.config, jj: rd.jj, ...timeoutOpts }));

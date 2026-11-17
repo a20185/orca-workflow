@@ -1,0 +1,1100 @@
+/**
+ * 对照实验流程（P2.2）：experiment 任务的设计锁定/运行/评测/裁定循环服务。
+ *
+ * 运行边界（对应简报 Outputs/Accept rule）：
+ * - declare/claim 实验处理入口：declareExperiment 校验 experiment 任务书后走
+ *   既有 declareTask；claimExperiment 先驱动工作流 start（DECLARED→
+ *   DESIGN_REVIEW）再走既有认领（runRoot 路径）——start 前置的重试不卡死
+ *   语义与研究侧同型（P2.1 设计决策 2）。
+ * - 实验设计锁定：lockDesign 只在 DESIGN_REVIEW 受理一次（幂等重放仅限逐字
+ *   相同）；锁定内容＝任务书冻结面（基线 baseline、指标 metrics）＋变量矩阵
+ *   （primaryVariable + 臂取值）、固定输入、样本策略与停止规则。运行中（RUNNING
+ *   起）与终审退回后再锁定均拒绝——设计变更只能取消后以新任务声明。「一次只
+ *   改一个主要变量」由设计形状结构性承载：臂只携带 (armId, isBaseline, value)，
+ *   value 是 primaryVariable 的取值，固定输入是全设计共享的单列表——多变项
+ *   漂移在该形状下不可表达（服务层再校验唯一基线与臂名唯一）。
+ * - 运行派发必经 beforeRun 预算入口：BudgetCountLimits 由任务书解析后设置
+ *   （maxRuns→派发上限、maxRunSeconds→单次运行截止、maxConcurrentRuns→并发
+ *   等待门），不留默认值；超额回执按 usage 区分账本语义——已准入运行超限后
+ *   的重复准入同样返回 parked（P0.3 评审 Minor 1 的 run 侧接线），
+ *   usage.runDispatches>0 即「曾有准入」。并发满载是 E_BUDGET_EXCEEDED 等待
+ *   信号（不改状态），与预算耗尽的 PARKED 收口分开。
+ * - 停在检查点或超时：运行启动复用 withStepTimeout 与 operations 回执（幂等键
+ *   experiment:<taskId>:run:<runId>:<n>，UNCERTAIN 语义沿用 operation-show/
+ *   resume 恢复面——recovery.parseLinkage 的 experiment: 前缀接线与本任务同落）；
+ *   运行持续输出经 recordRunProgress 检查点逐步落账，超限即停；单个运行卡住经
+ *   stopRun/派发超时停止。三条路径都保留已完成证据（证据只增不改）并按
+ *   budget_exhausted→PARKED 收口，不无限等待下一次派发。
+ * - 评测与实现分离：evaluateRuns 只把冻结设计与运行回执的只读投影交给注入的
+ *   JudgePort（评测通道 stageChannels['judge'] 与执行通道相同即拒）；评分以
+ *   metric 证据只增落账、可重算复核（judge.ts 契约面）。
+ * - 工作流迁移只经 applyWorkflowTransition（P1.2 六态机唯一真源）；实验终态
+ *   DECIDED 不走 MERGED、不调 confirmMerge；采用（adopt）后转工程由编排层以
+ *   新工程任务承接（本服务不自动创建）；阴性结论（reject）与失败/中止运行
+ *   回执照常落证据，不静默丢弃。
+ *
+ * 本模块与 services/ 全目录同规禁止 import node:child_process；外部动作只经
+ * 注入端口（OrcaMessagingPort.workerStop 等），单测以假端口逐段脚本化。
+ */
+import { createHash } from 'node:crypto';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
+import type { GovConfig } from '../config.ts';
+import { formatZodIssues, GovError } from '../domain/errors.ts';
+import { parseWorkflowEvidence } from '../domain/evidence.ts';
+import type { WorkerStartReceipt } from '../adapters/orca.ts';
+import {
+  asRunOrientedSpec,
+  parseTaskSpecAny,
+  workTypeOf,
+  type ExperimentSpec,
+} from '../domain/workflow-spec.ts';
+import { beginOperation, canonicalRequestHash, finalizeOperation } from '../operations.ts';
+import type { ActionContext, ActionHandler } from '../api.ts';
+import { declareTask, loadDeclaredSpecAny, readTaskWorkType } from './tasks.ts';
+import { createClaimService, type ClaimInput, type ClaimResult } from './claims.ts';
+import {
+  createBudgetsService,
+  type BudgetAdmission,
+  type BudgetCountLimits,
+  type BudgetUsage,
+} from './budgets.ts';
+import {
+  appendWorkflowEvidence,
+  applyWorkflowTransition,
+  readWorkflowStatus,
+  type WorkflowTransitionResult,
+} from './workflow-state.ts';
+import { resolveStageAgentLaunch } from './model-channels.ts';
+import { withStepTimeout } from './submissions.ts';
+import { recordTaskEvent, sha256Hex } from './submissions.ts';
+import {
+  isUncertainOutcome,
+  isWorkerStartReady,
+  type EnvPort,
+  type JjPort,
+  type OrcaMessagingPort,
+  type TrustProvision,
+} from './ports.ts';
+import type { ConcurrencyLimits } from './budgets.ts';
+import {
+  collectJudgeRuns,
+  JUDGE_ALLOWED_STATUSES,
+  recordJudgeResults,
+  validateJudgeOutput,
+  type JudgePort,
+} from './judge.ts';
+
+/** 实验生命周期审计事件（events 表自由 type；尝试计数真源）。 */
+export const EXPERIMENT_EVENT_TYPES = {
+  designLocked: 'experiment_design_locked',
+  runDispatched: 'experiment_run_dispatched',
+  runFailed: 'experiment_run_failed',
+  runStopped: 'experiment_run_stopped',
+  decisionRecorded: 'experiment_decision_recorded',
+  reportRecorded: 'experiment_report_recorded',
+} as const;
+
+/** 运行派发的阶段名（operations.current_step 与回执 stage）。 */
+const RUN_STAGE = 'run-start';
+
+/**
+ * 运行侧操作的停车理由：字节、任务墙钟与超时是运行侧事实。run_dispatch_limit
+ * 是派发准入的门槛（beforeRun 已裁决），完成记录不因「额度已满」被拒——已准入
+ * 运行的迟到产出仍要落账；source 侧理由与 experiment 任务无关
+ * （experimentCountLimits 的 source 上限是 0 值失败关闭，compute 的 0×0 维度
+ * 不计理由，此处再滤一层作双保险）。
+ */
+const RUN_SIDE_PARK_REASONS: ReadonlySet<string> = new Set(['evidence_bytes', 'task_wall_seconds', 'run_timeout']);
+
+function runSideParkReason(usage: BudgetUsage): string | null {
+  return usage.reasons.find((reason) => RUN_SIDE_PARK_REASONS.has(reason)) ?? null;
+}
+
+/**
+ * 实验任务的派生预算上限（约束 4：任务书解析后设置，不留默认值）：maxRuns 直接
+ * 成为运行派发上限，maxRunSeconds 成为单次运行截止（worker 令牌期限由 claims
+ * 按 P1.1 口径取 min(maxWallSeconds, 配置上限)），maxConcurrentRuns 成为并发
+ * 等待门；实验任务没有 source 派发，取 0（fail-closed——一旦出现 source 派发
+ * 即计理由拒绝，而不是静默放行某个缺省值）。
+ */
+export function experimentCountLimits(spec: ExperimentSpec): BudgetCountLimits {
+  return {
+    maxSourceDispatches: 0,
+    maxRunDispatches: spec.budget.maxRuns,
+    runTimeoutSeconds: spec.budget.maxRunSeconds,
+    maxConcurrentRuns: spec.budget.maxConcurrentRuns,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 实验设计（锁定后冻结）
+// ---------------------------------------------------------------------------
+
+/**
+ * 设计输入形状：臂只携带 primaryVariable 的取值——「一次只改一个主要变量」由
+ * 形状结构性承载（固定输入全设计共享，臂与臂之间只有 value 一个自由度）。
+ */
+export const experimentDesignInputSchema = z.strictObject({
+  primaryVariable: z.string().min(1),
+  fixedInputs: z.array(z.string().min(1)).min(1),
+  sampleStrategy: z.string().min(1),
+  stoppingRule: z.string().min(1),
+  arms: z
+    .array(
+      z.strictObject({
+        armId: z.string().min(1),
+        isBaseline: z.boolean(),
+        value: z.string().min(1),
+      }),
+    )
+    .min(2),
+});
+
+export type ExperimentDesignInput = z.infer<typeof experimentDesignInputSchema>;
+
+/** 锁定后的设计（任务书冻结面 + 设计输入的合成快照；锁定事件是真源）。 */
+export interface LockedExperimentDesign {
+  readonly baseline: string;
+  readonly metrics: readonly string[];
+  readonly primaryVariable: string;
+  readonly fixedInputs: readonly string[];
+  readonly sampleStrategy: string;
+  readonly stoppingRule: string;
+  readonly arms: readonly {
+    readonly armId: string;
+    readonly isBaseline: boolean;
+    readonly value: string;
+  }[];
+}
+
+export interface DesignLockReceipt {
+  readonly taskId: string;
+  readonly design: LockedExperimentDesign;
+  readonly artifactPath: string;
+  readonly replay: boolean;
+}
+
+const lockedDesignSchema = z.strictObject({
+  baseline: z.string().min(1),
+  metrics: z.array(z.string().min(1)).min(1),
+  primaryVariable: z.string().min(1),
+  fixedInputs: z.array(z.string().min(1)).min(1),
+  sampleStrategy: z.string().min(1),
+  stoppingRule: z.string().min(1),
+  arms: z
+    .array(
+      z.strictObject({
+        armId: z.string().min(1),
+        isBaseline: z.boolean(),
+        value: z.string().min(1),
+      }),
+    )
+    .min(2),
+});
+
+function validateDesignArms(design: ExperimentDesignInput): void {
+  const baselines = design.arms.filter((arm) => arm.isBaseline);
+  if (baselines.length !== 1) {
+    throw new GovError(
+      'E_REQUEST_INVALID',
+      `设计必须恰好含一个基线臂(现行 ${baselines.length} 个): ${baselines.map((a) => a.armId).join(',') || '无'}`,
+    );
+  }
+  const seen = new Set<string>();
+  for (const arm of design.arms) {
+    if (seen.has(arm.armId)) {
+      throw new GovError('E_REQUEST_INVALID', `设计臂 armId 重复: ${arm.armId}`);
+    }
+    seen.add(arm.armId);
+  }
+}
+
+function lockEventPayload(db: DatabaseSync, taskId: string): { design: unknown } | null {
+  const row = db
+    .prepare('SELECT payload_json FROM events WHERE task_id = ? AND type = ? ORDER BY seq DESC LIMIT 1')
+    .get(taskId, EXPERIMENT_EVENT_TYPES.designLocked);
+  if (row === undefined) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(String(row.payload_json)) as { design?: unknown };
+    return payload.design === undefined ? null : { design: payload.design };
+  } catch {
+    return null;
+  }
+}
+
+/** 锁定设计读取（未锁定抛 E_REQUEST_INVALID；载荷漂移按未锁定拒绝）。 */
+export function loadExperimentDesign(db: DatabaseSync, taskId: string): LockedExperimentDesign {
+  const payload = lockEventPayload(db, taskId);
+  if (payload === null) {
+    throw new GovError('E_REQUEST_INVALID', `实验设计未锁定(先在 DESIGN_REVIEW 锁定设计): ${taskId}`);
+  }
+  const parsed = lockedDesignSchema.safeParse(payload.design);
+  if (!parsed.success) {
+    throw new GovError('E_REQUEST_INVALID', `锁定设计载荷漂移(以声明新任务收口): ${formatZodIssues(parsed.error)}`);
+  }
+  return parsed.data;
+}
+
+// ---------------------------------------------------------------------------
+// 步骤回执账本（复用 operations 回执，键形 experiment:<taskId>:run:<id>:<n>）
+// ---------------------------------------------------------------------------
+
+interface RunLedger {
+  begin(refs: Record<string, unknown>): string;
+  confirm(operationId: string, refs: Record<string, unknown>): void;
+  fail(operationId: string, code: string, message: string): void;
+  uncertain(operationId: string, message: string): void;
+}
+
+function createRunLedger(db: DatabaseSync, taskId: string, runId: string, attempt: number): RunLedger {
+  const requestId = `experiment:${taskId}:run:${runId}:${attempt}`;
+  return {
+    begin(refs) {
+      const requestHash = canonicalRequestHash(requestId, 'experiment-run', refs);
+      const result = beginOperation(db, { requestId, requestHash, kind: 'experiment-run' });
+      if (result.type !== 'start') {
+        throw new GovError('E_REQUEST_INVALID', `步骤账本 ${requestId} 非新开(${result.type})`);
+      }
+      db.prepare('UPDATE operations SET current_step = ? WHERE operation_id = ?').run(RUN_STAGE, result.operationId);
+      return result.operationId;
+    },
+    confirm(operationId, refs) {
+      finalizeOperation(db, operationId, 'CONFIRMED', {
+        httpStatus: 200,
+        body: { ok: true, stage: RUN_STAGE, refs },
+      });
+    },
+    fail(operationId, code, message) {
+      finalizeOperation(
+        db,
+        operationId,
+        'FAILED',
+        { httpStatus: 400, body: { ok: false, error: { code, message } } },
+        code,
+      );
+    },
+    uncertain(operationId, message) {
+      finalizeOperation(
+        db,
+        operationId,
+        'UNCERTAIN',
+        { httpStatus: 504, body: { ok: false, error: { code: 'E_CLAIM_UNCERTAIN', message } } },
+        'E_CLAIM_UNCERTAIN',
+      );
+    },
+  };
+}
+
+function recordEvent(
+  db: DatabaseSync,
+  taskId: string,
+  type: string,
+  actor: string,
+  payload: Record<string, unknown>,
+): void {
+  const json = JSON.stringify(payload);
+  db.prepare(
+    'INSERT INTO events (task_id, type, actor, payload_json, payload_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  ).run(taskId, type, actor, json, createHash('sha256').update(json, 'utf8').digest('hex'), new Date().toISOString());
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function requireExperimentTask(db: DatabaseSync, taskId: string): void {
+  if (readTaskWorkType(db, taskId) !== 'experiment') {
+    throw new GovError('E_REQUEST_INVALID', `实验流程只适用 experiment 任务: ${taskId}`);
+  }
+}
+
+function loadExperimentSpec(db: DatabaseSync, taskId: string, config: GovConfig): ExperimentSpec {
+  const specAny = loadDeclaredSpecAny(db, taskId, config);
+  if (workTypeOf(specAny) !== 'experiment') {
+    throw new GovError('E_REQUEST_INVALID', `实验流程只适用 experiment 任务书: ${taskId}`);
+  }
+  return asRunOrientedSpec(specAny) as ExperimentSpec;
+}
+
+function requireWorkflowStatus(db: DatabaseSync, taskId: string, allowed: readonly string[], what: string): string {
+  const { status } = readWorkflowStatus(db, taskId);
+  if (!allowed.includes(status)) {
+    throw new GovError(
+      'E_REQUEST_INVALID',
+      `${what} 在工作流状态 ${status} 不可用(允许 ${allowed.join('/')}): ${taskId}`,
+    );
+  }
+  return status;
+}
+
+/**
+ * 该运行的既往派发尝试数：成功（dispatched）、确定失败（failed）与超时/
+ * 停止（stopped，含 UNCERTAIN 结局）都算——尝试数取这些事件携带的 attempt
+ * 最大值而非行数：同一次尝试可能落多条收尾事件（挂起 stopped + 恢复面收养
+ * 的 adopted dispatched），按行计数会重复计账使重派跳号（P2.1 评审 I1 的
+ * 口径在此基础上的修正）。崩溃窗口（账本已 begin、事件未落）不计入，仍走
+ * operation-resume 人工恢复面。
+ */
+function countRunAttempts(db: DatabaseSync, taskId: string, runId: string): number {
+  const types = [
+    EXPERIMENT_EVENT_TYPES.runDispatched,
+    EXPERIMENT_EVENT_TYPES.runFailed,
+    EXPERIMENT_EVENT_TYPES.runStopped,
+  ];
+  const rows = db
+    .prepare(
+      `SELECT payload_json FROM events WHERE task_id = ? AND type IN (${types.map(() => '?').join(',')}) ORDER BY seq ASC`,
+    )
+    .all(taskId, ...types);
+  let maxAttempt = 0;
+  for (const eventRow of rows) {
+    try {
+      const payload = JSON.parse(String(eventRow.payload_json)) as { runId?: unknown; attempt?: unknown };
+      if (payload.runId === runId && typeof payload.attempt === 'number') {
+        maxAttempt = Math.max(maxAttempt, payload.attempt);
+      }
+    } catch {
+      // 损坏行不计入：尝试数以可解析账本为准。
+    }
+  }
+  return maxAttempt;
+}
+
+// ---------------------------------------------------------------------------
+// 服务
+// ---------------------------------------------------------------------------
+
+export interface ExperimentHandlersDeps {
+  readonly config: GovConfig;
+  /** workerStop（运行停止）在消息扩展端口上；生产适配器结构性满足。 */
+  readonly orca: OrcaMessagingPort;
+  readonly jj: JjPort;
+  readonly env: EnvPort;
+  /** 独立评测端口（评测与实现分离）：缺省时 evaluateRuns 明确失败关闭。 */
+  readonly judge?: JudgePort | undefined;
+  readonly trustProvision?: TrustProvision | undefined;
+  readonly stepTimeoutMs?: number | undefined;
+  readonly concurrency?: ConcurrencyLimits | undefined;
+  readonly workerTokenTtlCapSeconds?: number | undefined;
+}
+
+export interface ExperimentServiceDeps extends ExperimentHandlersDeps {
+  readonly db: DatabaseSync;
+  /** 时钟注入（单测控制任务墙钟/运行截止）；缺省真实时间。 */
+  readonly now?: (() => Date) | undefined;
+}
+
+export type RunDispatchResult =
+  | {
+      readonly status: 'DISPATCHED';
+      readonly runId: string;
+      readonly armId: string;
+      readonly dispatchId: string;
+      readonly terminalHandle: string | null;
+      readonly admission: BudgetAdmission;
+    }
+  | {
+      /** 预算拒绝（含已准入运行超限后的重复准入）：工作流已按 budget_exhausted 收口 PARKED。 */
+      readonly status: 'PARKED';
+      readonly runId: string;
+      readonly admission: BudgetAdmission;
+      readonly transition: WorkflowTransitionResult;
+    }
+  | {
+      /** 派发超时（外部结果不确定）：账本 UNCERTAIN，工作流已 PARKED，不无限等待。 */
+      readonly status: 'PARKED';
+      readonly runId: string;
+      readonly reason: 'run_start_timeout';
+      readonly message: string;
+      readonly transition: WorkflowTransitionResult;
+    }
+  | {
+      /** 确定失败（可换 attempt 重派，不 park）。 */
+      readonly status: 'FAILED';
+      readonly runId: string;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export interface ExperimentService {
+  declareExperiment(input: { readonly spec: unknown; readonly session: string }): Promise<{ readonly taskId: string; readonly specHash: string; readonly orcaTaskId: string; readonly workType: 'experiment' }>;
+  claimExperiment(coordinatorSession: string, input: ClaimInput): Promise<ClaimResult & { readonly workflow: { readonly status: string } }>;
+  lockDesign(session: string, taskId: string, input: unknown): DesignLockReceipt;
+  beginRuns(session: string, taskId: string): WorkflowTransitionResult;
+  dispatchRun(session: string, input: { readonly taskId: string; readonly runId: string; readonly armId: string }): Promise<RunDispatchResult>;
+  recordRunProgress(session: string, input: { readonly taskId: string; readonly runId: string; readonly bytes: number }): Promise<{ readonly status: 'CHECKPOINT' | 'PARKED'; readonly usage: BudgetUsage }>;
+  completeRun(session: string, input: {
+    readonly taskId: string;
+    readonly runId: string;
+    readonly summary: string;
+    readonly outcome: 'completed' | 'failed' | 'aborted';
+    readonly exitCode?: number | undefined;
+    readonly contentHash?: string | undefined;
+    readonly bytes: number;
+  }): Promise<{ readonly status: 'RECORDED' | 'PARKED'; readonly evidenceId: string; readonly usage: BudgetUsage }>;
+  stopRun(session: string, input: { readonly taskId: string; readonly runId: string; readonly reason: 'run_timeout' | 'run_stalled'; readonly note?: string | undefined }): Promise<{ readonly status: 'PARKED'; readonly dispatchId: string | null; readonly transition: WorkflowTransitionResult }>;
+  beginEvaluation(session: string, taskId: string): WorkflowTransitionResult;
+  evaluateRuns(session: string, input: { readonly taskId: string }): Promise<import('./judge.ts').JudgeRecordReceipt>;
+  recordReport(session: string, taskId: string, input: { readonly markdown: string }): { readonly taskId: string; readonly artifactPath: string; readonly bytes: number; readonly contentHash: string };
+  submitForReportReview(session: string, taskId: string): WorkflowTransitionResult;
+  recordDecision(session: string, taskId: string, input: { readonly outcome: string; readonly rationale: string; readonly decidedBy?: string | undefined }): { readonly taskId: string; readonly outcome: 'adopt' | 'reject' | 'shelve'; readonly evidenceId: string };
+  concludeReportReview(session: string, input: { readonly taskId: string; readonly verdict: 'accept' | 'reject' | 'rerun' | 'park' }): WorkflowTransitionResult;
+  cancelExperiment(session: string, taskId: string): WorkflowTransitionResult;
+  resumeExperiment(session: string, taskId: string): WorkflowTransitionResult;
+}
+
+/** 实验决定三值：adopt=采用（编排层新建工程任务承接）；阴性结论与搁置照留。 */
+export const EXPERIMENT_DECISION_OUTCOMES = ['adopt', 'reject', 'shelve'] as const;
+export type ExperimentDecisionOutcome = (typeof EXPERIMENT_DECISION_OUTCOMES)[number];
+
+export function createExperimentService(deps: ExperimentServiceDeps): ExperimentService {
+  const db = deps.db;
+  const stepTimeoutMs = deps.stepTimeoutMs ?? 25_000;
+
+  function budgetsFor(spec: ExperimentSpec): ReturnType<typeof createBudgetsService> {
+    return createBudgetsService({
+      db,
+      config: deps.config,
+      limits: experimentCountLimits(spec),
+      ...(deps.now !== undefined ? { now: deps.now } : {}),
+    });
+  }
+
+  /** 预算收口：进行态走 budget_exhausted→PARKED；已在 PARKED 则幂等跳过。 */
+  function parkForBudget(
+    session: string,
+    taskId: string,
+    detail: Record<string, unknown>,
+  ): WorkflowTransitionResult {
+    const { status } = readWorkflowStatus(db, taskId);
+    if (status === 'PARKED') {
+      return { workType: 'experiment', from: 'PARKED', to: 'PARKED', eventSeq: -1 };
+    }
+    return applyWorkflowTransition(db, taskId, 'budget_exhausted', { actor: session, payload: detail });
+  }
+
+  async function declareExperiment(input: { readonly spec: unknown; readonly session: string }) {
+    const spec = parseTaskSpecAny(input.spec, deps.config);
+    if (workTypeOf(spec) !== 'experiment') {
+      throw new GovError('E_REQUEST_INVALID', `实验声明入口只接受 experiment 任务书: ${spec.taskId}`);
+    }
+    const result = await declareTask(
+      { db, config: deps.config, orca: deps.orca },
+      { spec: input.spec, session: input.session },
+    );
+    return { ...result, workType: 'experiment' as const };
+  }
+
+  async function claimExperiment(coordinatorSession: string, input: ClaimInput) {
+    requireExperimentTask(db, input.taskId);
+    // start 先于认领（研究侧同型）：认领确定失败后重试不被已翻转的工作流状态
+    // 卡死；工作流先行进入 DESIGN_REVIEW 表达「设计评审已随认领开始」。
+    if (readWorkflowStatus(db, input.taskId).status === 'DECLARED') {
+      applyWorkflowTransition(db, input.taskId, 'start', { actor: coordinatorSession });
+    }
+    const claimService = createClaimService({
+      db,
+      config: deps.config,
+      orca: deps.orca,
+      jj: deps.jj,
+      env: deps.env,
+      ...(deps.trustProvision !== undefined ? { trustProvision: deps.trustProvision } : {}),
+      ...(deps.concurrency !== undefined ? { concurrency: deps.concurrency } : {}),
+      ...(deps.workerTokenTtlCapSeconds !== undefined
+        ? { workerTokenTtlCapSeconds: deps.workerTokenTtlCapSeconds }
+        : {}),
+    });
+    const result = await claimService.claim(coordinatorSession, input);
+    if (result.workType !== 'experiment') {
+      throw new GovError('E_REQUEST_INVALID', `认领结果不是 experiment 分支(内部不变量破坏): ${input.taskId}`);
+    }
+    return { ...result, workflow: { status: readWorkflowStatus(db, input.taskId).status } };
+  }
+
+  function lockDesign(session: string, taskId: string, input: unknown): DesignLockReceipt {
+    requireExperimentTask(db, taskId);
+    requireWorkflowStatus(db, taskId, ['DESIGN_REVIEW'], '实验设计锁定');
+    const spec = loadExperimentSpec(db, taskId, deps.config);
+    const parsed = experimentDesignInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new GovError('E_REQUEST_INVALID', `实验设计输入校验失败: ${formatZodIssues(parsed.error)}`);
+    }
+    validateDesignArms(parsed.data);
+    const design: LockedExperimentDesign = {
+      baseline: spec.baseline,
+      metrics: spec.metrics,
+      primaryVariable: parsed.data.primaryVariable,
+      fixedInputs: parsed.data.fixedInputs,
+      sampleStrategy: parsed.data.sampleStrategy,
+      stoppingRule: parsed.data.stoppingRule,
+      arms: parsed.data.arms,
+    };
+    const prior = lockEventPayload(db, taskId);
+    if (prior !== null) {
+      const priorDesign = JSON.stringify(prior.design);
+      const currentDesign = JSON.stringify(design);
+      if (priorDesign === currentDesign) {
+        return {
+          taskId,
+          design,
+          artifactPath: join(spec.artifactRoot, 'experiment', 'design.json'),
+          replay: true,
+        };
+      }
+      throw new GovError(
+        'E_REQUEST_INVALID',
+        `实验设计已锁定，不得修改(声明后冻结：基线/变量矩阵/指标/样本策略/停止规则)；如需变更设计，取消本任务后以新任务声明: ${taskId}`,
+      );
+    }
+    const designDir = join(spec.artifactRoot, 'experiment');
+    mkdirSync(designDir, { recursive: true });
+    const artifactPath = join(designDir, 'design.json');
+    writeFileSync(artifactPath, JSON.stringify(design, null, 2), 'utf8');
+    recordEvent(db, taskId, EXPERIMENT_EVENT_TYPES.designLocked, session, { design });
+    return { taskId, design, artifactPath, replay: false };
+  }
+
+  function beginRuns(session: string, taskId: string): WorkflowTransitionResult {
+    requireExperimentTask(db, taskId);
+    // 运行前置门槛：设计未锁定不得进入运行（缺变量矩阵/停止规则的运行无法对照）。
+    loadExperimentDesign(db, taskId);
+    return applyWorkflowTransition(db, taskId, 'advance', { actor: session });
+  }
+
+  async function dispatchRun(
+    session: string,
+    input: { readonly taskId: string; readonly runId: string; readonly armId: string },
+  ): Promise<RunDispatchResult> {
+    requireExperimentTask(db, input.taskId);
+    if (input.runId.length === 0) {
+      throw new GovError('E_REQUEST_INVALID', '缺少必填参数: runId');
+    }
+    if (input.armId.length === 0) {
+      throw new GovError('E_REQUEST_INVALID', '缺少必填参数: armId');
+    }
+    requireWorkflowStatus(db, input.taskId, ['RUNNING'], '实验运行派发');
+    // 运行臂必须在锁定设计内：臂外派发＝运行中修改实验设计，拒绝。
+    const design = loadExperimentDesign(db, input.taskId);
+    const arm = design.arms.find((candidate) => candidate.armId === input.armId);
+    if (arm === undefined) {
+      throw new GovError(
+        'E_REQUEST_INVALID',
+        `运行臂不在锁定设计内(设计臂 ${design.arms.map((a) => a.armId).join('/')}): ${input.armId}`,
+      );
+    }
+    const spec = loadExperimentSpec(db, input.taskId, deps.config);
+    const budgets = budgetsFor(spec);
+    // 并发满载（maxConcurrentRuns）在 beforeRun 内抛 E_BUDGET_EXCEEDED 等待信号：
+    // 不改状态、不 park，原样上抛交编排层在飞运行结束后重试（与跨任务并发同口径）。
+    const admission = await budgets.beforeRun({ taskId: input.taskId, runId: input.runId, session });
+    if (!admission.admitted) {
+      // 超额收口（含「已准入运行超限后的重复准入」——admission.usage.runDispatches
+      // > 0 表示该账本曾有准入；不得误读为「从未准入」）。
+      const transition = parkForBudget(session, input.taskId, {
+        kind: 'run',
+        runId: input.runId,
+        armId: input.armId,
+        reason: admission.reason,
+        usage: {
+          runDispatches: admission.usage.runDispatches,
+          bytesUsed: admission.usage.bytesUsed,
+          wallSecondsUsed: admission.usage.wallSecondsUsed,
+        },
+      });
+      return { status: 'PARKED', runId: input.runId, admission, transition };
+    }
+
+    const task = db.prepare('SELECT orca_task_id FROM tasks WHERE task_id = ?').get(input.taskId);
+    const orcaTaskId = task === undefined ? null : task.orca_task_id;
+    if (orcaTaskId === null) {
+      throw new GovError('E_REQUEST_INVALID', `任务尚未完成 Orca 登记(先重试 declare): ${input.taskId}`);
+    }
+
+    // 运行工作目录在 runRoot 之下（过程数据；收尾随 run-root 销毁/归档）。
+    const runDir = join(spec.runRoot, 'runs', input.runId);
+    mkdirSync(runDir, { recursive: true });
+    const worktree = `path:${runDir}`;
+    // 运行阶段通道：stageChannels['runner'] 存在则经 settings 注入（P1.3 面），
+    // 缺省沿用 agentPolicy 的 harness 本名（不发明默认路由）。
+    const launch = resolveStageAgentLaunch(deps.config, spec.agentPolicy.executor, spec.stageChannels['runner']);
+    const agent = launch.agent;
+
+    const attempt = countRunAttempts(db, input.taskId, input.runId) + 1;
+    const ledger = createRunLedger(db, input.taskId, input.runId, attempt);
+    const opId = ledger.begin({
+      task: String(orcaTaskId),
+      worktree,
+      agent,
+      ...(launch.receipt !== undefined ? { channel: launch.receipt } : {}),
+      runId: input.runId,
+      armId: input.armId,
+      attempt,
+    });
+
+    let receipt: WorkerStartReceipt;
+    try {
+      const started = await withStepTimeout(
+        deps.orca.workerStart({
+          task: String(orcaTaskId),
+          worktree,
+          agent,
+          // Run 钉扎（P1.3 面）：配置声明了 orcaRunId 即显式携带。
+          ...(deps.config.orcaRunId !== undefined ? { run: deps.config.orcaRunId } : {}),
+        }),
+        stepTimeoutMs,
+        'experiment_run_start',
+      );
+      receipt = started.raw;
+    } catch (err) {
+      const message = errorMessage(err);
+      if (isUncertainOutcome(err)) {
+        // 卡住/超时：停在检查点——账本 UNCERTAIN（operation-resume 是唯一恢复面），
+        // 已完成证据保留，工作流按 budget_exhausted→PARKED 收口，不无限等待。
+        ledger.uncertain(opId, message);
+        recordEvent(db, input.taskId, EXPERIMENT_EVENT_TYPES.runStopped, session, {
+          runId: input.runId,
+          attempt,
+          dispatchId: null,
+          reason: 'run_start_timeout',
+          stage: 'experiment_run_start',
+          message,
+        });
+        const transition = parkForBudget(session, input.taskId, {
+          kind: 'run',
+          runId: input.runId,
+          reason: 'run_start_timeout',
+          message,
+        });
+        return { status: 'PARKED', runId: input.runId, reason: 'run_start_timeout', message, transition };
+      }
+      ledger.fail(opId, err instanceof GovError ? err.code : 'E_ORCA_CALL_FAILED', message);
+      recordEvent(db, input.taskId, EXPERIMENT_EVENT_TYPES.runFailed, session, {
+        runId: input.runId,
+        attempt,
+        armId: input.armId,
+        code: err instanceof GovError ? err.code : 'E_ORCA_CALL_FAILED',
+        message,
+      });
+      return {
+        status: 'FAILED',
+        runId: input.runId,
+        code: err instanceof GovError ? err.code : 'E_ORCA_CALL_FAILED',
+        message,
+      };
+    }
+
+    if (!isWorkerStartReady(receipt)) {
+      const stageNote = `state=${receipt.state}${receipt.failedStage !== undefined ? ` failedStage=${receipt.failedStage}` : ''}`;
+      ledger.fail(opId, 'E_ORCA_CALL_FAILED', `运行 worker 启动失败(${stageNote})`);
+      recordEvent(db, input.taskId, EXPERIMENT_EVENT_TYPES.runFailed, session, {
+        runId: input.runId,
+        attempt,
+        armId: input.armId,
+        code: 'E_ORCA_CALL_FAILED',
+        state: receipt.state,
+        failedStage: receipt.failedStage ?? null,
+      });
+      return { status: 'FAILED', runId: input.runId, code: 'E_ORCA_CALL_FAILED', message: stageNote };
+    }
+
+    ledger.confirm(opId, { dispatchId: receipt.dispatchId, state: receipt.state, runId: input.runId });
+    recordEvent(db, input.taskId, EXPERIMENT_EVENT_TYPES.runDispatched, session, {
+      runId: input.runId,
+      armId: input.armId,
+      dispatchId: receipt.dispatchId,
+      attempt,
+      worktree,
+      agent,
+      ...(launch.receipt !== undefined ? { channelId: launch.receipt.channelId, settingsPath: launch.receipt.settingsPath } : {}),
+    });
+    return {
+      status: 'DISPATCHED',
+      runId: input.runId,
+      armId: input.armId,
+      dispatchId: receipt.dispatchId,
+      terminalHandle: receipt.terminalHandle ?? null,
+      admission,
+    };
+  }
+
+  async function recordRunProgress(
+    session: string,
+    input: { readonly taskId: string; readonly runId: string; readonly bytes: number },
+  ): Promise<{ readonly status: 'CHECKPOINT' | 'PARKED'; readonly usage: BudgetUsage }> {
+    requireExperimentTask(db, input.taskId);
+    requireWorkflowStatus(db, input.taskId, ['RUNNING', 'PARKED'], '运行进度检查点');
+    const spec = loadExperimentSpec(db, input.taskId, deps.config);
+    const budgets = budgetsFor(spec);
+    // 每次调用即一个进度检查点（append-only 用量事件，含累计字节数）；
+    // 持续输出的运行在此处被截停：超限即收口 PARKED，已完成证据保留。
+    await budgets.recordRunUsage({
+      taskId: input.taskId,
+      runId: input.runId,
+      bytes: input.bytes,
+      session,
+    });
+    const usage = budgets.isBudgetExceeded(input.taskId);
+    const parkReason = runSideParkReason(usage);
+    if (parkReason !== null) {
+      parkForBudget(session, input.taskId, {
+        kind: 'run',
+        runId: input.runId,
+        reason: parkReason,
+        usage: { runDispatches: usage.runDispatches, bytesUsed: usage.bytesUsed, wallSecondsUsed: usage.wallSecondsUsed },
+      });
+      return { status: 'PARKED', usage };
+    }
+    return { status: 'CHECKPOINT', usage };
+  }
+
+  async function completeRun(
+    session: string,
+    input: {
+      readonly taskId: string;
+      readonly runId: string;
+      readonly summary: string;
+      readonly outcome: 'completed' | 'failed' | 'aborted';
+      readonly exitCode?: number | undefined;
+      readonly contentHash?: string | undefined;
+      readonly bytes: number;
+    },
+  ): Promise<{ readonly status: 'RECORDED' | 'PARKED'; readonly evidenceId: string; readonly usage: BudgetUsage }> {
+    requireExperimentTask(db, input.taskId);
+    requireWorkflowStatus(db, input.taskId, ['RUNNING', 'PARKED'], '运行完成记录');
+    if (!Number.isInteger(input.bytes) || input.bytes < 0) {
+      throw new GovError('E_REQUEST_INVALID', `bytes 必须是非负整数: ${String(input.bytes)}`);
+    }
+    // 载荷形状先行：任何账（用量事件、运行结束回执、证据行）落库之前按冻结
+    // schema 完整 parse——形状错误不留孤儿用量事件（P2.1 修复轮 Minor 残余的
+    // 口径，实验侧从零起就按此序）。
+    parseWorkflowEvidence({
+      kind: 'run-receipt',
+      summary: input.summary,
+      runId: input.runId,
+      outcome: input.outcome,
+      ...(input.exitCode !== undefined ? { exitCode: input.exitCode } : {}),
+      ...(input.contentHash !== undefined ? { contentHash: input.contentHash } : {}),
+    });
+    const spec = loadExperimentSpec(db, input.taskId, deps.config);
+    const budgets = budgetsFor(spec);
+    // 准入校验先行 + end=true：未准入 runId 拒且不落账；运行结束回执使截止
+    // 不再参与超时判定（迟到产出照收）。
+    await budgets.recordRunUsage({
+      taskId: input.taskId,
+      runId: input.runId,
+      bytes: input.bytes,
+      end: true,
+      session,
+    });
+    const evidence = appendWorkflowEvidence(
+      db,
+      input.taskId,
+      {
+        kind: 'run-receipt',
+        summary: input.summary,
+        runId: input.runId,
+        outcome: input.outcome,
+        ...(input.exitCode !== undefined ? { exitCode: input.exitCode } : {}),
+        ...(input.contentHash !== undefined ? { contentHash: input.contentHash } : {}),
+      },
+      session,
+    );
+    const usage = budgets.isBudgetExceeded(input.taskId);
+    const parkReason = runSideParkReason(usage);
+    if (parkReason !== null) {
+      parkForBudget(session, input.taskId, {
+        kind: 'run',
+        runId: input.runId,
+        reason: parkReason,
+        usage: { runDispatches: usage.runDispatches, bytesUsed: usage.bytesUsed, wallSecondsUsed: usage.wallSecondsUsed },
+      });
+      return { status: 'PARKED', evidenceId: evidence.evidenceId, usage };
+    }
+    return { status: 'RECORDED', evidenceId: evidence.evidenceId, usage };
+  }
+
+  async function stopRun(
+    session: string,
+    input: { readonly taskId: string; readonly runId: string; readonly reason: 'run_timeout' | 'run_stalled'; readonly note?: string | undefined },
+  ): Promise<{ readonly status: 'PARKED'; readonly dispatchId: string | null; readonly transition: WorkflowTransitionResult }> {
+    requireExperimentTask(db, input.taskId);
+    requireWorkflowStatus(db, input.taskId, ['RUNNING'], '运行停止');
+    // 按 runId 定位该运行最近一次成功派发的 dispatchId（P2.1 评审 I3 教训）：
+    // 多运行在飞时全局最近一条 dispatched 属于别的运行——不筛选会把 workerStop
+    // 静默跳过、回执 dispatchId:null 失真。
+    const rows = db
+      .prepare(
+        `SELECT payload_json FROM events WHERE task_id = ? AND type = ? ORDER BY seq ASC`,
+      )
+      .all(input.taskId, EXPERIMENT_EVENT_TYPES.runDispatched);
+    let dispatchId: string | null = null;
+    for (const eventRow of rows) {
+      try {
+        const payload = JSON.parse(String(eventRow.payload_json)) as { runId?: unknown; dispatchId?: unknown };
+        if (payload.runId === input.runId && typeof payload.dispatchId === 'string') {
+          dispatchId = payload.dispatchId;
+        }
+      } catch {
+        // 损坏行跳过：以可解析账本里该运行最近一次派发为准。
+      }
+    }
+    let stopError: string | null = null;
+    if (dispatchId !== null) {
+      // 尽力取消：外部停止失败不阻断收口（停止事实以事件+UNCERTAIN/FAILED 回执为准）。
+      try {
+        await withStepTimeout(deps.orca.workerStop(dispatchId), stepTimeoutMs, 'experiment_run_stop');
+      } catch (err) {
+        stopError = errorMessage(err);
+      }
+    }
+    recordEvent(db, input.taskId, EXPERIMENT_EVENT_TYPES.runStopped, session, {
+      runId: input.runId,
+      dispatchId,
+      reason: input.reason,
+      ...(input.note !== undefined ? { note: input.note } : {}),
+      ...(stopError !== null ? { stopError } : {}),
+    });
+    const transition = parkForBudget(session, input.taskId, {
+      kind: 'run',
+      runId: input.runId,
+      reason: input.reason,
+      ...(stopError !== null ? { stopError } : {}),
+    });
+    return { status: 'PARKED', dispatchId, transition };
+  }
+
+  function beginEvaluation(session: string, taskId: string): WorkflowTransitionResult {
+    requireExperimentTask(db, taskId);
+    return applyWorkflowTransition(db, taskId, 'advance', { actor: session });
+  }
+
+  async function evaluateRuns(
+    session: string,
+    input: { readonly taskId: string },
+  ): Promise<import('./judge.ts').JudgeRecordReceipt> {
+    if (deps.judge === undefined) {
+      throw new GovError(
+        'E_ACTION_UNIMPLEMENTED',
+        '评测通道未装配(judge 缺省)，evaluateRuns 明确未实现——生产试点接线时由装配注入独立 JudgePort',
+      );
+    }
+    requireExperimentTask(db, input.taskId);
+    requireWorkflowStatus(db, input.taskId, [...JUDGE_ALLOWED_STATUSES], '独立评测');
+    const spec = loadExperimentSpec(db, input.taskId, deps.config);
+    // 评测与实现分离的通道面：runner 与 judge 不得共用同一通道（都未配置时各自
+    // 沿用 harness 缺省，分离仍由端口输入的只读投影结构性保证）。
+    const runnerChannel = spec.stageChannels['runner'];
+    const judgeChannel = spec.stageChannels['judge'];
+    if (runnerChannel !== undefined && runnerChannel === judgeChannel) {
+      throw new GovError(
+        'E_REQUEST_INVALID',
+        `评测通道与执行通道相同(${judgeChannel})，违反评测与实现分离: ${input.taskId}`,
+      );
+    }
+    const design = loadExperimentDesign(db, input.taskId);
+    const runs = collectJudgeRuns(db, input.taskId);
+    if (runs.length === 0) {
+      throw new GovError(
+        'E_REQUEST_INVALID',
+        `无现行运行回执可评(先记录 run-receipt 证据): ${input.taskId}`,
+      );
+    }
+    // judge 只见冻结设计与运行回执的只读投影——实现通道的会话/认领/worker
+    // 状态不进入评测输入（分离是结构性的）。
+    const raw = await deps.judge.evaluate({ design, runs });
+    const knownRunIds = new Set(runs.map((run) => run.runId));
+    const output = validateJudgeOutput(design, raw, knownRunIds);
+    return recordJudgeResults(db, {
+      taskId: input.taskId,
+      session,
+      design,
+      output,
+      runsEvaluated: runs.length,
+      ...(judgeChannel !== undefined ? { judgeChannel } : {}),
+    });
+  }
+
+  function recordReport(
+    session: string,
+    taskId: string,
+    input: { readonly markdown: string },
+  ): { readonly taskId: string; readonly artifactPath: string; readonly bytes: number; readonly contentHash: string } {
+    requireExperimentTask(db, taskId);
+    requireWorkflowStatus(db, taskId, ['BENCHMARKING', 'REPORT_REVIEW'], '分析报告记录');
+    if (input.markdown.trim().length === 0) {
+      throw new GovError('E_REQUEST_INVALID', '分析报告正文不得为空');
+    }
+    const spec = loadExperimentSpec(db, taskId, deps.config);
+    const reportDir = join(spec.artifactRoot, 'experiment');
+    mkdirSync(reportDir, { recursive: true });
+    const artifactPath = join(reportDir, 'report.md');
+    writeFileSync(artifactPath, input.markdown, 'utf8');
+    const bytes = Buffer.byteLength(input.markdown, 'utf8');
+    const contentHash = sha256Hex(input.markdown);
+    recordEvent(db, taskId, EXPERIMENT_EVENT_TYPES.reportRecorded, session, {
+      artifactPath,
+      bytes,
+      contentHash,
+    });
+    return { taskId, artifactPath, bytes, contentHash };
+  }
+
+  function submitForReportReview(session: string, taskId: string): WorkflowTransitionResult {
+    requireExperimentTask(db, taskId);
+    return applyWorkflowTransition(db, taskId, 'advance', { actor: session });
+  }
+
+  function recordDecision(
+    session: string,
+    taskId: string,
+    input: { readonly outcome: string; readonly rationale: string; readonly decidedBy?: string | undefined },
+  ): { readonly taskId: string; readonly outcome: ExperimentDecisionOutcome; readonly evidenceId: string } {
+    requireExperimentTask(db, taskId);
+    requireWorkflowStatus(db, taskId, ['BENCHMARKING', 'REPORT_REVIEW'], '实验决定记录');
+    if (!(EXPERIMENT_DECISION_OUTCOMES as readonly string[]).includes(input.outcome)) {
+      throw new GovError(
+        'E_REQUEST_INVALID',
+        `实验决定 outcome 必须是 ${EXPERIMENT_DECISION_OUTCOMES.join('/')}: ${input.outcome}`,
+      );
+    }
+    if (input.rationale.trim().length === 0) {
+      throw new GovError('E_REQUEST_INVALID', '实验决定必须携带理由(rationale)');
+    }
+    const outcome = input.outcome as ExperimentDecisionOutcome;
+    const row = appendWorkflowEvidence(
+      db,
+      taskId,
+      {
+        kind: 'decision',
+        summary: `${outcome}: ${input.rationale}`,
+        ...(input.decidedBy !== undefined ? { decidedBy: input.decidedBy } : {}),
+      },
+      session,
+    );
+    recordEvent(db, taskId, EXPERIMENT_EVENT_TYPES.decisionRecorded, session, {
+      outcome,
+      rationale: input.rationale,
+      evidenceId: row.evidenceId,
+      ...(input.decidedBy !== undefined ? { decidedBy: input.decidedBy } : {}),
+      // 采用后转工程的承接方式（P1.2 裁定）：编排层读事件派生新工程任务；
+      // 阴性结论（reject）与搁置（shelve）照常留档，不静默丢弃。
+      ...(outcome === 'adopt' ? { nextStep: '由编排层新建工程任务承接（本流程不自动合并、不自动创建）' } : {}),
+    });
+    return { taskId, outcome, evidenceId: row.evidenceId };
+  }
+
+  function concludeReportReview(
+    session: string,
+    input: { readonly taskId: string; readonly verdict: 'accept' | 'reject' | 'rerun' | 'park' },
+  ): WorkflowTransitionResult {
+    requireExperimentTask(db, input.taskId);
+    // 接受门槛（现行 run-receipt+metric+decision 证据）在 applyWorkflowTransition
+    // 内裁决（P1.2 NOT_READY + 操作员豁免）；退回设计、预算内重跑与挂起走各自
+    // 合法边。实验终态不经 MERGED、不调 confirmMerge。
+    const eventByVerdict = {
+      accept: 'review_accept',
+      reject: 'review_reject',
+      rerun: 'rerun',
+      park: 'park',
+    } as const;
+    return applyWorkflowTransition(db, input.taskId, eventByVerdict[input.verdict], {
+      actor: session,
+    });
+  }
+
+  function cancelExperiment(session: string, taskId: string): WorkflowTransitionResult {
+    requireExperimentTask(db, taskId);
+    // 工作流 cancel 联动任务状态机（P1.2 收口双层取消窗口）。
+    return applyWorkflowTransition(db, taskId, 'cancel', { actor: session });
+  }
+
+  function resumeExperiment(session: string, taskId: string): WorkflowTransitionResult {
+    requireExperimentTask(db, taskId);
+    return applyWorkflowTransition(db, taskId, 'resume', { actor: session });
+  }
+
+  return {
+    declareExperiment,
+    claimExperiment,
+    lockDesign,
+    beginRuns,
+    dispatchRun,
+    recordRunProgress,
+    completeRun,
+    stopRun,
+    beginEvaluation,
+    evaluateRuns,
+    recordReport,
+    submitForReportReview,
+    recordDecision,
+    concludeReportReview,
+    cancelExperiment,
+    resumeExperiment,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// api.ts 接线（实验 declare/claim/cancel 的处理入口；鉴权/幂等由信封处理）
+// ---------------------------------------------------------------------------
+
+const experimentClaimPayloadSchema = z.strictObject({
+  taskId: z.string().min(1),
+  retryOf: z.string().min(1).optional(),
+});
+
+const experimentCancelPayloadSchema = z.strictObject({
+  taskId: z.string().min(1),
+});
+
+function buildService(deps: ExperimentHandlersDeps, ctx: ActionContext): ExperimentService {
+  return createExperimentService({
+    db: ctx.db,
+    config: deps.config,
+    orca: deps.orca,
+    jj: deps.jj,
+    env: deps.env,
+    ...(deps.judge !== undefined ? { judge: deps.judge } : {}),
+    ...(deps.trustProvision !== undefined ? { trustProvision: deps.trustProvision } : {}),
+    ...(deps.stepTimeoutMs !== undefined ? { stepTimeoutMs: deps.stepTimeoutMs } : {}),
+    ...(deps.concurrency !== undefined ? { concurrency: deps.concurrency } : {}),
+    ...(deps.workerTokenTtlCapSeconds !== undefined
+      ? { workerTokenTtlCapSeconds: deps.workerTokenTtlCapSeconds }
+      : {}),
+  });
+}
+
+export function createExperimentDeclareHandler(deps: ExperimentHandlersDeps): ActionHandler {
+  return async (ctx: ActionContext) =>
+    buildService(deps, ctx).declareExperiment({
+      spec: ctx.payload,
+      session: ctx.token.capabilityId,
+    });
+}
+
+export function createExperimentClaimHandler(deps: ExperimentHandlersDeps): ActionHandler {
+  return async (ctx: ActionContext) => {
+    const parsed = experimentClaimPayloadSchema.safeParse(ctx.payload);
+    if (!parsed.success) {
+      throw new GovError('E_REQUEST_INVALID', `payload 校验失败(claim): ${formatZodIssues(parsed.error)}`);
+    }
+    return buildService(deps, ctx).claimExperiment(ctx.token.capabilityId, {
+      taskId: parsed.data.taskId,
+      ...(parsed.data.retryOf !== undefined ? { retryOf: parsed.data.retryOf } : {}),
+    });
+  };
+}
+
+export function createExperimentCancelHandler(deps: ExperimentHandlersDeps): ActionHandler {
+  return async (ctx: ActionContext) => {
+    const parsed = experimentCancelPayloadSchema.safeParse(ctx.payload);
+    if (!parsed.success) {
+      throw new GovError('E_REQUEST_INVALID', `payload 校验失败(cancel): ${formatZodIssues(parsed.error)}`);
+    }
+    return buildService(deps, ctx).cancelExperiment(ctx.token.capabilityId, parsed.data.taskId);
+  };
+}

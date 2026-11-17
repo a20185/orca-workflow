@@ -98,6 +98,9 @@ function assembleProductionCoreDeps(config: GovConfig, configPath: string): Core
     // P2.1 研究流程装配：research 任务的 declare/claim/cancel 经 api.ts 路由到达
     // 研究服务（同一组适配器；不新增第二套服务层）。
     researchDeps: { config, orca, jj, env, trustProvision, concurrency: PRODUCTION_CONCURRENCY_LIMITS },
+    // P2.2 实验流程装配：experiment 任务同三动作路由到实验服务（同一组适配器；
+    // judge 不注入——生产评测通道属试点装配面，缺省时 evaluateRuns 明确未实现）。
+    experimentDeps: { config, orca, jj, env, trustProvision, concurrency: PRODUCTION_CONCURRENCY_LIMITS },
     concurrency: PRODUCTION_CONCURRENCY_LIMITS,
   };
 }
