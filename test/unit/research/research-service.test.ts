@@ -499,3 +499,70 @@ test('PARKED 后 resume 回 COLLECTING；迟到来源完成在 PARKED 仍留证�
   const resumed = await service.resumeResearch('cap-op', taskId);
   assert.equal(resumed.to, 'COLLECTING');
 });
+
+// ---------------------------------------------------------------------------
+// 评审修复回归（I1/I2/I3）
+// ---------------------------------------------------------------------------
+
+test('I1：挂起（UNCERTAIN）尝试计入重试键——resume 后同 sourceId 重派不撞账本行', async () => {
+  const h = createResearchHost({ stepTimeoutMs: 40 });
+  hosts.push(h);
+  // 剧本按调用序号消耗：认领 ready、首次派发挂起、重派 ready。
+  h.orca.script.push({ kind: 'ready' }, { kind: 'hang' }, { kind: 'ready' });
+  const { taskId } = await setupCollectingTask(h, { taskId: 'gt-research-uncertain-retry' });
+  const service = h.service();
+  const first = await service.dispatchSource('cap-c', { taskId, sourceId: 'src-u' });
+  if (first.status !== 'PARKED' || !('reason' in first)) {
+    assert.fail(`首次派发应按超时停车: ${JSON.stringify(first)}`);
+  }
+  assert.equal(first.reason, 'source_timeout');
+  await service.resumeResearch('cap-op', taskId);
+  // 未计 stopped 尝试时，重派会算出 attempt=1 撞上既有 UNCERTAIN 行（replay 拒绝）。
+  const retry = await service.dispatchSource('cap-c', { taskId, sourceId: 'src-u' });
+  if (retry.status !== 'DISPATCHED') {
+    assert.fail(`重派应成功: ${JSON.stringify(retry)}`);
+  }
+  const op1 = h.db
+    .prepare('SELECT status FROM operations WHERE request_id = ?')
+    .get(`research:${taskId}:source:src-u:1`);
+  const op2 = h.db
+    .prepare('SELECT status FROM operations WHERE request_id = ?')
+    .get(`research:${taskId}:source:src-u:2`);
+  assert.equal(String(op1?.status), 'UNCERTAIN');
+  assert.equal(String(op2?.status), 'CONFIRMED');
+});
+
+test('I2：completeSource 先准入后落证据——未准入来源被拒且不留幽灵证据行', async () => {
+  const h = host();
+  const { taskId } = await setupCollectingTask(h, { taskId: 'gt-research-ghost' });
+  await expectGovError(
+    h.service().completeSource('cap-e', {
+      taskId,
+      sourceId: 'src-never-dispatched',
+      summary: '未经准入的完成',
+      bytes: 10,
+    }),
+    'E_REQUEST_INVALID',
+    '未经 beforeSource 准入',
+  );
+  const rows = h.db
+    .prepare('SELECT COUNT(*) AS c FROM workflow_evidence WHERE task_id = ?')
+    .get(taskId);
+  assert.equal(Number(rows?.c), 0, '失败路径不得残留证据行');
+});
+
+test('I3：stopSource 按 sourceId 定位——多来源在飞时停非最新来源也真实调 workerStop', async () => {
+  const h = host();
+  const { taskId } = await setupCollectingTask(h, { taskId: 'gt-research-multi', maxSources: 3 });
+  const service = h.service();
+  const a = await service.dispatchSource('cap-c', { taskId, sourceId: 'src-a' });
+  const b = await service.dispatchSource('cap-c', { taskId, sourceId: 'src-b' });
+  if (a.status !== 'DISPATCHED' || b.status !== 'DISPATCHED') {
+    assert.fail('两来源应都在飞');
+  }
+  // 全局最近一条 dispatched 属于 src-b：按 sourceId 定位才能停到 src-a。
+  const stopped = await service.stopSource('cap-op', { taskId, sourceId: 'src-a', reason: 'source_stalled' });
+  assert.equal(stopped.status, 'PARKED');
+  assert.equal(stopped.dispatchId, a.dispatchId);
+  assert.deepEqual(h.orca.workerStopCalls, [a.dispatchId]);
+});

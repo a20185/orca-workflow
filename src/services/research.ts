@@ -189,20 +189,24 @@ function requireWorkflowStatus(db: DatabaseSync, taskId: string, allowed: readon
   return status;
 }
 
-/** 该来源的既往派发尝试数（成功与确定失败都算，重试得新账本键）。 */
+/**
+ * 该来源的既往派发尝试数：成功（dispatched）、确定失败（failed）与超时/
+ * 停止（stopped，含 UNCERTAIN 结局）都算——每次尝试以其一收尾，重试必须拿到
+ * 新账本键；漏计 stopped 会使重派撞上既有 UNCERTAIN 操作行（replay 拒绝），
+ * 该来源被永久卡死。崩溃窗口（账本已 begin、事件未落）不计入，仍走
+ * operation-resume 人工恢复面。
+ */
 function countSourceAttempts(db: DatabaseSync, taskId: string, sourceId: string): number {
-  const row = db
-    .prepare('SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type IN (?, ?)')
-    .get(taskId, RESEARCH_EVENT_TYPES.sourceDispatched, RESEARCH_EVENT_TYPES.sourceFailed);
-  const total = Number(row?.c ?? 0);
-  if (total === 0) {
-    return 0;
-  }
+  const types = [
+    RESEARCH_EVENT_TYPES.sourceDispatched,
+    RESEARCH_EVENT_TYPES.sourceFailed,
+    RESEARCH_EVENT_TYPES.sourceStopped,
+  ];
   const rows = db
     .prepare(
-      `SELECT payload_json FROM events WHERE task_id = ? AND type IN (?, ?) ORDER BY seq ASC`,
+      `SELECT payload_json FROM events WHERE task_id = ? AND type IN (${types.map(() => '?').join(',')}) ORDER BY seq ASC`,
     )
-    .all(taskId, RESEARCH_EVENT_TYPES.sourceDispatched, RESEARCH_EVENT_TYPES.sourceFailed);
+    .all(taskId, ...types);
   let mine = 0;
   for (const eventRow of rows) {
     try {
@@ -511,7 +515,16 @@ export function createResearchService(deps: ResearchServiceDeps): ResearchServic
       throw new GovError('E_REQUEST_INVALID', `bytes 必须是非负整数: ${String(input.bytes)}`);
     }
     const spec = loadResearchSpec(db, input.taskId, deps.config);
-    // 证据先行：即使下面预算超限收口，已完成来源的事实记录也保留（只增不改）。
+    const budgets = budgetsFor(spec);
+    // 准入校验先行（评审 I2）：recordSourceUsage 对未准入 sourceId 抛
+    // E_REQUEST_INVALID 且不落任何账——先于证据落库，未准入来源不得在证据面
+    // 留下无门记录；随后证据仍先于停车判定落库（预算超限收口时事实保留）。
+    await budgets.recordSourceUsage({
+      taskId: input.taskId,
+      sourceId: input.sourceId,
+      bytes: input.bytes,
+      session,
+    });
     const evidence = appendResearchSource(
       db,
       input.taskId,
@@ -523,13 +536,6 @@ export function createResearchService(deps: ResearchServiceDeps): ResearchServic
       },
       session,
     );
-    const budgets = budgetsFor(spec);
-    await budgets.recordSourceUsage({
-      taskId: input.taskId,
-      sourceId: input.sourceId,
-      bytes: input.bytes,
-      session,
-    });
     const usage = budgets.isBudgetExceeded(input.taskId);
     const parkReason = sourceSideParkReason(usage);
     if (parkReason !== null) {
@@ -580,23 +586,26 @@ export function createResearchService(deps: ResearchServiceDeps): ResearchServic
   ): Promise<{ readonly status: 'PARKED'; readonly dispatchId: string | null; readonly transition: WorkflowTransitionResult }> {
     requireResearchTask(db, input.taskId);
     requireWorkflowStatus(db, input.taskId, ['COLLECTING'], '来源停止');
-    const row = db
+    // 按 sourceId 定位该来源最近一次成功派发的 dispatchId（评审 I3）：
+    // 多来源在飞时全局最近一条 dispatched 属于别的来源——不筛选会把 workerStop
+    // 静默跳过、回执 dispatchId:null 失真。
+    const rows = db
       .prepare(
-        `SELECT payload_json FROM events WHERE task_id = ? AND type = ? ORDER BY seq DESC LIMIT 1`,
+        `SELECT payload_json FROM events WHERE task_id = ? AND type = ? ORDER BY seq ASC`,
       )
-      .get(input.taskId, RESEARCH_EVENT_TYPES.sourceDispatched);
+      .all(input.taskId, RESEARCH_EVENT_TYPES.sourceDispatched);
     let dispatchId: string | null = null;
-    let stopError: string | null = null;
-    if (row !== undefined) {
+    for (const eventRow of rows) {
       try {
-        const payload = JSON.parse(String(row.payload_json)) as { sourceId?: unknown; dispatchId?: unknown };
+        const payload = JSON.parse(String(eventRow.payload_json)) as { sourceId?: unknown; dispatchId?: unknown };
         if (payload.sourceId === input.sourceId && typeof payload.dispatchId === 'string') {
           dispatchId = payload.dispatchId;
         }
       } catch {
-        // 损坏行视作无派发事实：只能无 dispatch 收口。
+        // 损坏行跳过：以可解析账本里该来源最近一次派发为准。
       }
     }
+    let stopError: string | null = null;
     if (dispatchId !== null) {
       // 尽力取消：外部停止失败不阻断收口（停止事实以事件+UNCERTAIN/FAILED 回执为准）。
       try {
