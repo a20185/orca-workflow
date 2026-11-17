@@ -205,6 +205,8 @@ export class FakeReviewJj implements JjVersionPort {
   readonly workspaceForgetCalls: string[] = [];
   readonly rebaseCalls: Array<{ readonly rev: string; readonly newBase: string }> = [];
   readonly diffPathsCalls: Array<{ readonly rev: string; readonly ownedPaths: readonly string[] }> = [];
+  /** 发现 M：评审工作区创建后的 @ 钉扎（editRev）调用记录。 */
+  readonly editRevCalls: Array<{ readonly dir: string; readonly rev: string }> = [];
   readonly createdDirs: string[] = [];
   /** 工作区 realpath → 创建时 base（snapshot 未推进时返回它）。 */
   readonly baseByDir = new Map<string, string>();
@@ -245,6 +247,16 @@ export class FakeReviewJj implements JjVersionPort {
   async workspaceForget(name: string): Promise<{ ok: true; name: string; path?: undefined; opIds: string[] }> {
     this.workspaceForgetCalls.push(name);
     return { ok: true, name, opIds: ['op-forget-1'] };
+  }
+
+  async editRev(input: {
+    readonly dir: string;
+    readonly rev: string;
+  }): Promise<{ ok: true; commitId: string; opIds: string[] }> {
+    this.editRevCalls.push({ dir: input.dir, rev: input.rev });
+    // 假端口口径：@ 钉到 rev（未推进 head 时 snapshot 稳定返回 rev）。
+    this.headByDir.set(input.dir, input.rev);
+    return { ok: true, commitId: input.rev, opIds: ['op-edit-1'] };
   }
 
   async snapshot(dir?: string): Promise<{ ok: true; commitId: string; treeId: string; opIds: string[] }> {

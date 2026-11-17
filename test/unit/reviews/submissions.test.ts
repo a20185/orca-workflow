@@ -20,6 +20,7 @@ import {
   createReviewHost,
   defaultManifest,
   expectGovError,
+  makeReviewService,
   makeSubmissionService,
   sampleReviewSpec,
   setupActiveTask,
@@ -278,6 +279,91 @@ test('submit 回执幂等重放（同 requestId）：信封第二次调用原样
     assert.equal(ops?.kind, 'submit');
     const submissions = h.db.prepare('SELECT COUNT(*) AS c FROM submissions').get();
     assert.equal(Number(submissions?.c), 1, '重放不得产生第二行提交');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('发现 P：CHANGES_REQUESTED 下重交同 commit——重放补跑 submit 迁移，回执与终态一致，评审回路可再入', async () => {
+  const h = createReviewHost();
+  try {
+    const task = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-unit-replay-reject' }));
+    const service = makeSubmissionService(h);
+    const first = await service.submit({
+      taskId: task.taskId,
+      claimId: task.claimId,
+      tokenClaimId: task.claimId,
+      session: SESSION,
+      evidenceManifest: defaultManifest(),
+    });
+    if (!isSubmitAccepted(first)) {
+      throw new Error(`submit 应被受理: ${JSON.stringify(first)}`);
+    }
+    // 首轮评审退回（P0.4 rev3f/rev4 场景）：任务 → CHANGES_REQUESTED。
+    const reviews = makeReviewService(h);
+    const session = await reviews.onMergeReady({ taskId: task.taskId, session: 'gov-poll' });
+    await reviews.reviewAccept({
+      taskId: task.taskId,
+      reviewId: session.reviewId,
+      tokenReviewId: session.reviewId,
+      session: session.reviewerCapabilityId ?? 'reviewer',
+    });
+    await reviews.reviewSubmit({
+      taskId: task.taskId,
+      reviewId: session.reviewId,
+      tokenReviewId: session.reviewId,
+      session: session.reviewerCapabilityId ?? 'reviewer',
+      payload: {
+        verdict: 'changes_requested',
+        reasonClass: 'code',
+        findings: [{ severity: 'medium', note: '首轮回退', disposition: 'OPEN' }],
+        evidence: [{ criterionId: 'cmd-1', exitCode: 1 }],
+        reportRef: 'gov-test://reject-1',
+      },
+    });
+    assert.equal(taskStatus(h, task.taskId), 'CHANGES_REQUESTED');
+
+    // 同 claim 同 commit 重交（修复前：不迁移且虚报 REVIEW_REQUESTED，随后
+    // onMergeReady 被「状态仍 CHANGES_REQUESTED」拒绝，三连死同墙）。
+    const replay = await service.submit({
+      taskId: task.taskId,
+      claimId: task.claimId,
+      tokenClaimId: task.claimId,
+      session: SESSION,
+      evidenceManifest: defaultManifest(),
+    });
+    if (!isSubmitAccepted(replay)) {
+      throw new Error(`重交应幂等受理: ${JSON.stringify(replay)}`);
+    }
+    assert.equal(replay.idempotentReplay, true);
+    assert.equal(replay.submissionId, first.submissionId);
+    assert.equal(replay.taskStatus, 'REVIEW_REQUESTED');
+    assert.equal(taskStatus(h, task.taskId), 'REVIEW_REQUESTED', '重放补跑迁移，回执与 DB 终态一致');
+
+    // 回路再入验证：建评审不再被状态门拒绝。
+    const round2 = await reviews.onMergeReady({ taskId: task.taskId, session: 'gov-poll' });
+    assert.ok(round2.reviewId.length > 0);
+    assert.equal(round2.idempotentReplay, false, '新一轮评审真实建立');
+
+    // 对照：已在 IN_REVIEW 时重交同 commit——迁移不适用，回执如实报 DB 实况。
+    await reviews.reviewAccept({
+      taskId: task.taskId,
+      reviewId: round2.reviewId,
+      tokenReviewId: round2.reviewId,
+      session: round2.reviewerCapabilityId ?? 'reviewer',
+    });
+    const inReview = await service.submit({
+      taskId: task.taskId,
+      claimId: task.claimId,
+      tokenClaimId: task.claimId,
+      session: SESSION,
+      evidenceManifest: defaultManifest(),
+    });
+    if (!isSubmitAccepted(inReview)) {
+      throw new Error(`IN_REVIEW 重交应幂等回执: ${JSON.stringify(inReview)}`);
+    }
+    assert.equal(inReview.taskStatus, 'IN_REVIEW', '迁移不适用时不再虚报 REVIEW_REQUESTED');
+    assert.equal(taskStatus(h, task.taskId), 'IN_REVIEW');
   } finally {
     h.dispose();
   }

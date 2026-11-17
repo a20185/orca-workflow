@@ -744,3 +744,81 @@ test('非法迁移拒绝：DESIGN_REVIEW 下派发运行、终态后 resume', as
     return true;
   });
 });
+
+test('Minor B：completeRun 终局幂等门——同 runId 重复完成重放旧回执，不双计字节、不追加 run-receipt', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-complete-replay' });
+  const service = h.service();
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-once', armId: 'baseline' });
+  const first = await service.completeRun('cap-e', {
+    taskId,
+    runId: 'run-once',
+    summary: '基线臂完成',
+    outcome: 'completed',
+    exitCode: 0,
+    bytes: 100,
+  });
+  assert.equal(first.replay, false);
+  assert.equal(first.usage.bytesUsed, 100);
+
+  // 相同结局的重复完成：重放旧回执，字节不双计、证据行不追加（judge 分母不受污染）。
+  const replay = await service.completeRun('cap-e', {
+    taskId,
+    runId: 'run-once',
+    summary: '基线臂完成（重发）',
+    outcome: 'completed',
+    exitCode: 0,
+    bytes: 100,
+  });
+  assert.equal(replay.replay, true);
+  assert.equal(replay.evidenceId, first.evidenceId);
+  assert.equal(replay.usage.bytesUsed, 100, '重复完成不双计字节');
+  assert.equal(
+    Number(
+      h.db
+        .prepare("SELECT COUNT(*) AS c FROM workflow_evidence WHERE task_id = ? AND kind = 'run-receipt'")
+        .get(taskId)?.c,
+    ),
+    1,
+    'run-receipt 只有一行',
+  );
+
+  // 结局冲突（completed → failed）的重复完成按契约漂移拒绝；修正走证据修正链。
+  await expectGovError(
+    service.completeRun('cap-e', {
+      taskId,
+      runId: 'run-once',
+      summary: '翻案',
+      outcome: 'failed',
+      exitCode: 1,
+      bytes: 100,
+    }),
+    'E_REQUEST_INVALID',
+    '冲突',
+  );
+});
+
+test('Minor C：stopRun 受理 PARKED——预算停车后仍可停掉在飞 worker，收口幂等', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, {
+    taskId: 'gt-experiment-stop-parked',
+    maxEvidenceBytes: 1_024,
+  });
+  const service = h.service();
+  const dispatched = await service.dispatchRun('cap-c', { taskId, runId: 'run-park', armId: 'baseline' });
+  if (dispatched.status !== 'DISPATCHED') {
+    assert.fail('运行应已派发');
+  }
+  // 字节超限把工作流推进 PARKED（运行侧事实），worker 仍在飞。
+  const cp = await service.recordRunProgress('cap-e', { taskId, runId: 'run-park', bytes: 2_000 });
+  assert.equal(cp.status, 'PARKED');
+  assert.equal(workflowStatus(h, taskId), 'PARKED');
+
+  const stopped = await service.stopRun('cap-op', { taskId, runId: 'run-park', reason: 'run_timeout' });
+  assert.equal(stopped.status, 'PARKED');
+  assert.equal(stopped.dispatchId, dispatched.dispatchId);
+  assert.deepEqual(h.orca.workerStopCalls, [dispatched.dispatchId], 'PARKED 下停止真实触达 workerStop');
+  const stoppedEvents = events(h, taskId, 'experiment_run_stopped');
+  assert.equal(stoppedEvents[stoppedEvents.length - 1]?.['reason'], 'run_timeout');
+  assert.equal(workflowStatus(h, taskId), 'PARKED', '已在 PARKED 时收口幂等（不重复迁移）');
+});

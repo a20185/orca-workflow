@@ -352,6 +352,29 @@ test('异常退出映射：非法 revset → E_JJ_CALL_FAILED 带截断原文', 
   assert.match(err.detail.output ?? '', /doesn't exist|Error/);
 });
 
+test('editRev 钉扎（发现 M）：workspace add -r 的 @ 是子提交，钉回后未改动稳定、写入即分叉', async () => {
+  const rev = (await adapter.bookmarkCurrent('base')).commitId;
+  const wsDir = join(tmpRoot, 'ws-editrev');
+  await adapter.workspaceAdd({ name: 'ws-editrev', path: wsDir, rev });
+
+  // 结构性前提（P0.4 发现 M）：workspace add -r 之后 @ ≠ 受审提交——新工作
+  // 副本是受审提交的子提交（空提交），结审 tree 门（snapshot==commitId）从
+  // 创建起不可能成立。
+  const child = await adapter.snapshot(wsDir);
+  assert.notEqual(child.commitId, rev, 'workspace add -r 的 @ 应是受审提交的子提交');
+
+  // 钉回：@ == rev；未改动时重复 snapshot 稳定等值（结审过门前提）。
+  const pinned = await adapter.editRev({ dir: wsDir, rev });
+  assert.equal(pinned.commitId, rev);
+  const stable = await adapter.snapshot(wsDir);
+  assert.equal(stable.commitId, rev, '钉扎后未改动 snapshot 稳定等于受审提交');
+
+  // 写入后：jj 自动快照把改动并入 @，commitId 偏离受审提交（结审拦截语义）。
+  fs.writeFileSync(join(wsDir, 'pkg', 'stray.txt'), 'reviewer tamper\n');
+  const diverged = await adapter.snapshot(wsDir);
+  assert.notEqual(diverged.commitId, rev, '写入后 snapshot 必须偏离受审提交');
+});
+
 test('doctor 复检：全部变更后仍自检通过', async () => {
   const receipt = await adapter.doctor();
   assert.equal(receipt.ok, true);

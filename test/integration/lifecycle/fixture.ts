@@ -215,6 +215,15 @@ export class CountingJj implements JjMergePort {
     return this.real.workspaceForget(name);
   }
 
+  async editRev(input: {
+    readonly dir: string;
+    readonly rev: string;
+  }): Promise<{ ok: true; commitId: string; opIds: string[] }> {
+    // 发现 M 的 src 侧修复：评审服务在 workspaceAdd 后自行钉 @；夹具早前的
+    // armEditOnNextRevAdd 钩子保留（先钉一次后本调用幂等无操作）。
+    return this.real.editRev(input);
+  }
+
   async snapshot(dir?: string | undefined): Promise<{ ok: true; commitId: string; treeId: string; opIds: string[] }> {
     const key = dir ?? '(root)';
     if (this.divergeBeforeSnapshotAt !== null && key === this.divergeBeforeSnapshotAt) {

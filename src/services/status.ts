@@ -83,7 +83,9 @@ function nextStepForStatus(status: TaskStatus): string {
     case 'APPROVED':
       return '等待编排层执行快进合并确认（merge_confirmed）';
     case 'MERGED':
-      return '等待写入者退出、归档与清理完成后收尾 COMPLETED';
+      // P2.3 部署人工决定点：合并回执（deployment_decision_pending 事件）后
+      // 不自动部署——状态摘要在此提示人工决定分支与部署去向。
+      return '等待写入者退出、归档与清理完成后收尾 COMPLETED；部署是人工决定点（系统不自动 push 或部署）';
     case 'COMPLETED':
       return '任务已完成（终态）';
     case 'FAILED':

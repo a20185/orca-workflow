@@ -6,8 +6,12 @@
  * 关键不变量：
  * - 身份三拒：候选评审者命中声明者 / 本任务任何历史认领者（含当前认领者）即换人；
  * - 每次评审都是新 Session（新 reviewId + 新工作区 + 新评审者令牌）；
+ * - 评审工作区创建后立即把 @ 钉回受审提交（jj edit -r，P0.4 发现 M 的修复）
+ *   ——jj workspace add -r 的 @ 是受审提交的子提交，不钉回则结审 tree 门从
+ *   创建起结构性不成立；
  * - 结审 tree 检查：评审工作副本提交必须仍等于受审提交，评审者改被审版本即作废重建；
- * - 版本、tree、证据、范围或预算任一不符都不能判 approved；
+ * - 版本、tree、证据、范围或预算任一不符都不能判 approved（changes_requested
+ *   只核载荷完整性——失败证据正是退回理由，P0.4 concern①）；
  * - 评审资源销毁只发 cleanup_intent 事件，执行归 T3.3。
  *
  * 适配记录（相对简报字面）：
@@ -243,6 +247,7 @@ export interface ReviewServiceDeps {
   readonly db: DatabaseSync;
   readonly config: GovConfig;
   readonly orca: OrcaMessagingPort;
+  /** JjVersionPort（P2.3 起含 editRev）：评审工作区创建后必须把 @ 钉回受审提交（发现 M）。 */
   readonly jj: JjVersionPort;
   readonly env: EnvLifecyclePort;
   readonly stepTimeoutMs?: number | undefined;
@@ -464,6 +469,15 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         'review_workspace_add',
       );
       hostPath = realpathSync(added.path);
+      // 发现 M：jj workspace add -r 的 @ 是受审提交的子提交，结审 tree 门
+      // （snapshot == commitId）从创建起结构性不成立。创建后立即把 @ 钉回受审
+      // 提交（P0.4 驱动侧同法验证）：评审者未改动时 snapshot 稳定等于受审提交；
+      // 任何写入都并入 @ 使其偏离，结审照拦——篡改检测语义完整。
+      await withStepTimeout(
+        deps.jj.editRev({ dir: hostPath, rev: submission.commitId }),
+        stepTimeoutMs,
+        'review_workspace_pin',
+      );
       db.prepare(
         'INSERT INTO workspaces (workspace_id, jj_workspace_name, host_path, base_commit_id) VALUES (?, ?, ?, ?)',
       ).run(workspaceId, jjName, hostPath, submission.commitId);
@@ -774,23 +788,32 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   }
 
   /**
-   * 逐条证据核验：每条验收标准都有对应证据行且满足类型要求——command 型
-   * exitCode==0；artifact 型哈希与提交侧开发证据清单一致；manual 型必须引用
-   * 归属本任务该 criterion 的宿主 manual-approve 回执（伪造/跨任务/跨 criterion
-   * 均 E_MANUAL_RECEIPT_INVALID），其余不符 E_REQUEST_INVALID。
+   * 逐条证据核验：approved 时每条验收标准都有对应证据行且满足类型要求——
+   * command 型 exitCode==0；artifact 型哈希与提交侧开发证据清单一致；manual 型
+   * 必须引用归属本任务该 criterion 的宿主 manual-approve 回执（伪造/跨任务/跨
+   * criterion 均 E_MANUAL_RECEIPT_INVALID），其余不符 E_REQUEST_INVALID。
+   *
+   * changes_requested 只做载荷完整性核验（criterionId 必须真实归属本任务）：
+   * 失败的命令、不一致的哈希正是退回的理由，必须能作为证据提交——合格性
+   * 校验只约束 approved（P0.4 试点 concern① 野生实证：rev3f s2 第 1 轮退回
+   * 被「cmd-1 exitCode 非 0」在入口封死，回路不可达）。
    */
   function validateEvidence(
     taskId: string,
     spec: TaskSpec,
     submission: SubmissionRow,
     items: readonly EvidenceItem[],
+    verdict: 'approved' | 'changes_requested',
   ): void {
-    const byCriterion = new Map(items.map((item) => [item.criterionId, item]));
     for (const item of items) {
       if (!spec.acceptanceCriteria.some((c) => c.criterionId === item.criterionId)) {
         throw new GovError('E_REQUEST_INVALID', `证据引用未知 criterionId: ${item.criterionId}`);
       }
     }
+    if (verdict !== 'approved') {
+      return;
+    }
+    const byCriterion = new Map(items.map((item) => [item.criterionId, item]));
     const manifestByCriterion = new Map(
       submissionManifest(db, taskId, submission.submissionId).map((item) => [item.criterionId, item]),
     );
@@ -1030,9 +1053,10 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       );
     }
 
-    // 逐条证据核验（manual 伪造/跨引用在此拒绝）。
+    // 逐条证据核验（approved 全量合格性；changes_requested 仅完整性——见
+    // validateEvidence 注释）。
     const spec = loadDeclaredSpec(db, input.taskId, deps.config);
-    validateEvidence(input.taskId, spec, submission, payload.evidence);
+    validateEvidence(input.taskId, spec, submission, payload.evidence, payload.verdict);
 
     // 结论落库：评审行、findings、evidence 三者一事务（迁移紧随其后，见文件头顺序注记）。
     withTransaction(db, (tx) => {

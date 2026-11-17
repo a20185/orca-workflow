@@ -738,6 +738,31 @@ export function createJjAdapter(options: JjAdapterOptions) {
     },
 
     /**
+     * 工作副本钉扎（JjEditPort，P0.4 发现 M）：`jj edit -r` 把指定工作目录的
+     * @ 钉到 rev。评审工作区创建后 @ 是受审提交的子提交，本动词把它钉回受审
+     * 提交——此后任何工作副本写入都会并入 @ 使其偏离 rev，结审 tree 门可检。
+     * @ 已在 rev 时幂等无操作。
+     */
+    async editRev(input: {
+      readonly dir: string;
+      readonly rev: string;
+    }): Promise<{ ok: true; commitId: string; opIds: string[] }> {
+      requireNonEmpty(input.dir, 'dir');
+      requireCommitId(input.rev, 'rev');
+      await runJj(['edit', '-r', input.rev], { cwd: input.dir });
+      const after = await singleCommitId('@', 'editRev', input.dir);
+      if (after !== input.rev) {
+        throw new JjAdapterError('E_JJ_SCHEMA', `jj edit 后工作副本未钉到目标(${after} ≠ ${input.rev})`, {
+          verb: 'edit',
+          current: after,
+          expected: input.rev,
+        });
+      }
+      const opIds = await opLogReceiptAt(3, input.dir);
+      return { ok: true, commitId: after, opIds };
+    },
+
+    /**
      * T4.2/T6.2 父工作副本快进（JjChildAdvancePort）：工作副本仍在
      * expectedCurrent 时以 `jj edit -r` 前进到 rev；已不在锁定版本则
      * E_JJ_TARGET_MOVED 拒绝覆盖（不快照、不创建新提交——父环境此时处于

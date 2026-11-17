@@ -241,8 +241,9 @@ export interface SubmitAccepted {
   readonly claimId: string;
   readonly commitId: string;
   readonly treeId: string;
-  readonly taskStatus: 'REVIEW_REQUESTED';
-  /** 同 claim 同 commit 重复提交：返回原回执且不再迁移。 */
+  /** DB 实况状态：迁移可补跑时是 REVIEW_REQUESTED；迁移不适用时如实回报当前态。 */
+  readonly taskStatus: string;
+  /** 同 claim 同 commit 重复提交：返回原回执（状态机允许时补跑迁移，见 submit 幂等门）。 */
   readonly idempotentReplay: boolean;
 }
 
@@ -345,18 +346,37 @@ export function createSubmissionService(deps: SubmissionServiceDeps): Submission
       'submit_snapshot',
     );
 
-    // 幂等门（先于状态门）：同 claim 同 commit 的重复提交原样返回首次回执。
+    // 幂等门（先于状态门）：同 claim 同 commit 的重复提交返回既有回执。发现 P
+    // （P0.4 账本实证 rev4b/c/d）：CHANGES_REQUESTED 下重交同 commit 时，submit
+    // 迁移本身合法，但重放分支既不迁移又虚报 REVIEW_REQUESTED——后续建评审被
+    // 状态门拒绝，退回→返工→同版本重送回路在入口三连死。重放先查当前状态：
+    // 状态机允许 submit 则照常迁移；不适用（已在评审/终态）时回执如实报 DB 实况。
     const existing = db
       .prepare('SELECT submission_id, tree_id, created_at FROM submissions WHERE claim_id = ? AND commit_id = ?')
       .get(input.claimId, snap.commitId);
     if (existing !== undefined) {
+      const submissionId = String(existing.submission_id);
+      const current = String(task.status);
+      if (current === 'ACTIVE' || current === 'CHANGES_REQUESTED') {
+        applyTaskTransition(db, input.taskId, 'submit', {
+          actor: input.session,
+          payload: {
+            submissionId,
+            claimId: input.claimId,
+            commitId: snap.commitId,
+            treeId: existing.tree_id === null ? snap.treeId : String(existing.tree_id),
+            evidenceManifest: input.evidenceManifest,
+            idempotentReplay: true,
+          },
+        });
+      }
       return {
         taskId: input.taskId,
-        submissionId: String(existing.submission_id),
+        submissionId,
         claimId: input.claimId,
         commitId: snap.commitId,
         treeId: existing.tree_id === null ? snap.treeId : String(existing.tree_id),
-        taskStatus: 'REVIEW_REQUESTED',
+        taskStatus: current === 'ACTIVE' || current === 'CHANGES_REQUESTED' ? 'REVIEW_REQUESTED' : current,
         idempotentReplay: true,
       };
     }

@@ -60,6 +60,7 @@ import {
 import { loadDeclaredSpec, loadDeclaredSpecAny, readTaskWorkType } from './tasks.ts';
 import { assertTaskClaimAdmission, type ConcurrencyLimits } from './budgets.ts';
 import { recordExceptionNotification } from './status.ts';
+import { assertSpecGateForAccept } from './review-gates.ts';
 import type { ActionContext, ActionHandler } from '../api.ts';
 
 /** 同任务 worker 启动尝试上限（T2.1 实测口径）。 */
@@ -809,6 +810,10 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         artifactRoot: spec.artifactRoot,
       };
     }
+    // P2.3 规格门（仅 v2 engineering medium/high）：规格评审 READY 或操作员豁免
+    // 缺一不可——NOT_READY/缺失且未豁免时在写权限切换与账本开单之前拒绝；
+    // low/v1 逐字保持原 accept/写权限路径（不要求实现前规格回执）。
+    assertSpecGateForAccept(db, input.taskId, deps.config);
     if (claim.workspace_id === null) {
       throw new GovError('E_CLAIM_STATE_INVALID', `认领未绑定工作区: ${input.claimId}`);
     }

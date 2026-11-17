@@ -144,6 +144,29 @@ test('v2 任务书经生产装配 declare 路由：research/experiment/engineeri
     agentPolicy: { executor: 'opencode', reviewer: 'claude' },
     budget: { maxReviewRounds: 2, maxWallSeconds: 600, maxEvidenceBytes: 102_400 },
   };
+  const v2Experiment: Record<string, unknown> = {
+    schemaVersion: 2,
+    taskId: 'gt-probe-v2x',
+    problem: '实验探针',
+    inScope: ['模型路由'],
+    outOfScope: ['实现'],
+    nonGoals: ['不写代码'],
+    workType: 'experiment',
+    complexity: 'simple',
+    stageChannels: {},
+    baseline: 'main 当前实现',
+    metrics: ['通过数'],
+    runRoot: '/tmp/gov-probe-v2x-run',
+    artifactRoot: '/srv/delivery/gov-probe-v2x',
+    agentPolicy: { executor: 'opencode', reviewer: 'claude' },
+    budget: {
+      maxRuns: 4,
+      maxConcurrentRuns: 2,
+      maxRunSeconds: 600,
+      maxWallSeconds: 600,
+      maxEvidenceBytes: 102_400,
+    },
+  };
 
   // 该宿主配置未登记任何通道：任何 stageChannels 引用都应 E_CHANNEL_NOT_CONFIGURED。
   const probes: ReadonlyArray<{ readonly name: string; readonly spec: Record<string, unknown>; readonly code: string }> = [
@@ -154,6 +177,11 @@ test('v2 任务书经生产装配 declare 路由：research/experiment/engineeri
       code: 'E_CHANNEL_NOT_CONFIGURED',
     },
     { name: 'engineering 未知 riskLevel', spec: v2Engineering, code: 'E_RISK_LEVEL_INVALID' },
+    {
+      name: 'experiment 引用未配置通道',
+      spec: { ...v2Experiment, stageChannels: { runner: 'chan-none' } },
+      code: 'E_CHANNEL_NOT_CONFIGURED',
+    },
   ];
   for (const probe of probes) {
     // declare 的 payload 即任务书本体（createDeclareHandler 直接以 payload 为 spec）。

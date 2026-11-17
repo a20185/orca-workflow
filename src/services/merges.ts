@@ -40,6 +40,7 @@ import {
   withStepTimeout,
 } from './submissions.ts';
 import { loadDeclaredSpec } from './tasks.ts';
+import { assertFinalReviewForMerge, recordDeploymentDecision } from './review-gates.ts';
 import {
   archiveTask,
   consumeCleanupIntents,
@@ -375,6 +376,10 @@ export function createMergeService(deps: MergeServiceDeps) {
         `任务状态 ${status} 不可确认合并(须 APPROVED): ${input.taskId}`,
       );
     }
+    // P2.3 独立总审门（仅 v2 engineering high）：规格评审→实现评审→独立总审
+    // 三段链未完成（总审缺失/NOT_READY/绑定提交漂移）即拒绝——在任何外部动作
+    // （复核目标、移动 bookmark）之前。medium/low 与 v1 不设总审门。
+    assertFinalReviewForMerge(db, input.taskId, deps.config);
 
     // 评审基线：最近一次 rebase 的新基，无 rebase 记录时即任务书 base。
     const expected = lastKnownTargetCommit(db, input.taskId, spec.baseCommitId);
@@ -531,6 +536,16 @@ export function createMergeService(deps: MergeServiceDeps) {
       applyTaskTransition(db, input.taskId, 'merge_confirmed', {
         actor: input.session,
         payload: { mergeId, submissionId: submission.submissionId, bookmark, from, to: submission.commitId, opIds },
+      });
+
+      // P2.3 部署人工决定点：合并回执已确认即记录待决事件——部署不自动发生，
+      // 分支与部署去向由人决定（状态摘要同步提示，见 status.ts 的 MERGED 文案）。
+      recordDeploymentDecision(db, {
+        taskId: input.taskId,
+        actor: input.session,
+        mergeId,
+        bookmark,
+        commitId: submission.commitId,
       });
 
       // 第 4/5 步：合并后恢复（含 worker 已消失路径的派工结算）。

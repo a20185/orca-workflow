@@ -131,6 +131,10 @@ class ChildJj extends FakeJj implements JjMergePort, JjChildAdvancePort, JjFacts
     return { ok: true, result: true };
   }
 
+  async editRev(input: { readonly rev: string }): Promise<{ ok: true; commitId: string; opIds: string[] }> {
+    return { ok: true, commitId: input.rev, opIds: ['op-edit'] };
+  }
+
   async advanceWorkingCopy(input: { readonly dir: string; readonly rev: string; readonly expectedCurrent: string }): Promise<{ ok: true; commitId: string; opIds: string[] }> {
     if (this.failAdvance) {
       throw new GovError('E_JJ_CALL_FAILED', '注入的快进失败');

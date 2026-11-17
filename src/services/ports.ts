@@ -152,6 +152,7 @@ void _envAdapterIsPortable;
 /**
  * jj 版本操作端口（T2.2 适配器子集）：提交锚定与路径核验（snapshot/diffPaths/
  * conflictList/bookmarkCurrent）与 rebase。签名与真实适配器逐字同形。
+ * P2.3 起追加 editRev（评审工作区 @ 钉扎，P0.4 发现 M 的修复面）。
  */
 export interface JjVersionPort extends JjPort {
   snapshot(dir?: string | undefined): Promise<{
@@ -170,6 +171,16 @@ export interface JjVersionPort extends JjPort {
     readonly rev: string;
     readonly newBase: string;
   }): Promise<{ ok: true; newCommitId: string; conflicts: string[]; opIds: string[] }>;
+  /**
+   * 工作副本钉扎（P0.4 发现 M / P2.3）：把指定工作目录的 @ 钉到 rev（实现用
+   * `jj edit -r`）。评审工作区由 `jj workspace add -r <受审提交>` 创建，jj 语义
+   * 下新工作副本 @ 是受审提交的子提交——不钉回则结审 tree 门
+   * （snapshot == commitId）从创建起结构性不成立。
+   */
+  editRev(input: {
+    readonly dir: string;
+    readonly rev: string;
+  }): Promise<{ ok: true; commitId: string; opIds: string[] }>;
 }
 
 /** 环境生命周期扩展端口：开发环境暂停（进评审）/恢复（退回继续开发）。 */

@@ -64,6 +64,7 @@ import {
 import {
   appendWorkflowEvidence,
   applyWorkflowTransition,
+  listWorkflowEvidence,
   readWorkflowStatus,
   type WorkflowTransitionResult,
 } from './workflow-state.ts';
@@ -436,7 +437,7 @@ export interface ExperimentService {
     readonly exitCode?: number | undefined;
     readonly contentHash?: string | undefined;
     readonly bytes: number;
-  }): Promise<{ readonly status: 'RECORDED' | 'PARKED'; readonly evidenceId: string; readonly usage: BudgetUsage }>;
+  }): Promise<{ readonly status: 'RECORDED' | 'PARKED'; readonly evidenceId: string; readonly usage: BudgetUsage; readonly replay: boolean }>;
   stopRun(session: string, input: { readonly taskId: string; readonly runId: string; readonly reason: 'run_timeout' | 'run_stalled'; readonly note?: string | undefined }): Promise<{ readonly status: 'PARKED'; readonly dispatchId: string | null; readonly transition: WorkflowTransitionResult }>;
   beginEvaluation(session: string, taskId: string): WorkflowTransitionResult;
   evaluateRuns(session: string, input: { readonly taskId: string }): Promise<import('./judge.ts').JudgeRecordReceipt>;
@@ -763,7 +764,7 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
       readonly contentHash?: string | undefined;
       readonly bytes: number;
     },
-  ): Promise<{ readonly status: 'RECORDED' | 'PARKED'; readonly evidenceId: string; readonly usage: BudgetUsage }> {
+  ): Promise<{ readonly status: 'RECORDED' | 'PARKED'; readonly evidenceId: string; readonly usage: BudgetUsage; readonly replay: boolean }> {
     requireExperimentTask(db, input.taskId);
     requireWorkflowStatus(db, input.taskId, ['RUNNING', 'PARKED'], '运行完成记录');
     if (!Number.isInteger(input.bytes) || input.bytes < 0) {
@@ -782,6 +783,43 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
     });
     const spec = loadExperimentSpec(db, input.taskId, deps.config);
     const budgets = budgetsFor(spec);
+    // 终局幂等门（P2.2 评审 Minor B）：同一 runId 已有现行 run-receipt 时重放
+    // 旧回执——不再落用量事件（重复完成不得双计字节）、不再追加证据行（不得
+    // 污染 judge 的 run 分母）。结局字段（outcome/exitCode/contentHash）与既有
+    // 回执冲突的重复完成按契约漂移拒绝；修正走证据 correctsEvidenceId 链。
+    const prior = listWorkflowEvidence(db, input.taskId).current.find(
+      (row) => row.kind === 'run-receipt' && (row.record as { runId?: unknown }).runId === input.runId,
+    );
+    if (prior !== undefined) {
+      const priorRecord = prior.record as {
+        readonly outcome: string;
+        readonly exitCode?: number | undefined;
+        readonly contentHash?: string | undefined;
+      };
+      if (
+        priorRecord.outcome !== input.outcome ||
+        priorRecord.exitCode !== input.exitCode ||
+        priorRecord.contentHash !== input.contentHash
+      ) {
+        throw new GovError(
+          'E_REQUEST_INVALID',
+          `run ${input.runId} 已有结局回执(outcome=${priorRecord.outcome})，与之冲突的重复完成拒绝（修正走证据修正链): ${input.taskId}`,
+        );
+      }
+      const replayUsage = budgets.isBudgetExceeded(input.taskId);
+      const replayPark = runSideParkReason(replayUsage);
+      if (replayPark !== null) {
+        parkForBudget(session, input.taskId, {
+          kind: 'run',
+          runId: input.runId,
+          reason: replayPark,
+          replay: true,
+          usage: { runDispatches: replayUsage.runDispatches, bytesUsed: replayUsage.bytesUsed, wallSecondsUsed: replayUsage.wallSecondsUsed },
+        });
+        return { status: 'PARKED', evidenceId: prior.evidenceId, usage: replayUsage, replay: true };
+      }
+      return { status: 'RECORDED', evidenceId: prior.evidenceId, usage: replayUsage, replay: true };
+    }
     // 准入校验先行 + end=true：未准入 runId 拒且不落账；运行结束回执使截止
     // 不再参与超时判定（迟到产出照收）。
     await budgets.recordRunUsage({
@@ -813,9 +851,9 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
         reason: parkReason,
         usage: { runDispatches: usage.runDispatches, bytesUsed: usage.bytesUsed, wallSecondsUsed: usage.wallSecondsUsed },
       });
-      return { status: 'PARKED', evidenceId: evidence.evidenceId, usage };
+      return { status: 'PARKED', evidenceId: evidence.evidenceId, usage, replay: false };
     }
-    return { status: 'RECORDED', evidenceId: evidence.evidenceId, usage };
+    return { status: 'RECORDED', evidenceId: evidence.evidenceId, usage, replay: false };
   }
 
   async function stopRun(
@@ -823,7 +861,10 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
     input: { readonly taskId: string; readonly runId: string; readonly reason: 'run_timeout' | 'run_stalled'; readonly note?: string | undefined },
   ): Promise<{ readonly status: 'PARKED'; readonly dispatchId: string | null; readonly transition: WorkflowTransitionResult }> {
     requireExperimentTask(db, input.taskId);
-    requireWorkflowStatus(db, input.taskId, ['RUNNING'], '运行停止');
+    // 受理 RUNNING 与 PARKED（P2.2 评审 Minor C 裁定：扩受理而非三步恢复）——
+    // 把工作流推向 PARKED 的运行（预算超限/超时收口）仍可能持有活 worker，
+    // 停止它不应要求先 resume 改状态再停车；已在 PARKED 时收口幂等跳过。
+    requireWorkflowStatus(db, input.taskId, ['RUNNING', 'PARKED'], '运行停止');
     // 按 runId 定位该运行最近一次成功派发的 dispatchId（P2.1 评审 I3 教训）：
     // 多运行在飞时全局最近一条 dispatched 属于别的运行——不筛选会把 workerStop
     // 静默跳过、回执 dispatchId:null 失真。

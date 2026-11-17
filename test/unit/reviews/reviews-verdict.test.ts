@@ -436,3 +436,79 @@ test('review-request 预算耗尽：E_BUDGET_EXCEEDED + 转人工', async () => 
     h.dispose();
   }
 });
+
+test('concern①（P0.4 野生实证）：changes_requested 携带失败命令证据可提交，退回回路入口不再被封死', async () => {
+  const h = createReviewHost();
+  try {
+    const { task, review } = await setupInReview(h, sampleReviewSpec({ taskId: 'gt-unit-reject-failcmd' }));
+    const md = approveManual(h, task.taskId, 'man-1');
+    // rev3f s2 场景：命令型标准 exitCode 非 0 正是退回理由——必须能作为证据落库。
+    const result = (await submitReview(h, review, {
+      verdict: 'changes_requested',
+      reasonClass: 'code',
+      evidence: [
+        { criterionId: 'cmd-1', exitCode: 1 },
+        { criterionId: 'art-1', artifactHash: 'hash-art-1' },
+        { criterionId: 'man-1', manualDecisionId: md },
+      ],
+      findings: [{ severity: 'high', note: '命令型标准 exitCode=1', disposition: 'OPEN' }],
+    })) as { taskStatus: string };
+    assert.equal(result.taskStatus, 'CHANGES_REQUESTED');
+    const exitRow = h.db
+      .prepare('SELECT exit_code FROM evidence WHERE review_id = ? AND criterion_id = ?')
+      .get(review.reviewId, 'cmd-1');
+    assert.equal(exitRow?.exit_code, 1, '失败证据照常落库');
+
+    // 退化证据（缺 manual、哈希漂移）在 changes_requested 下同样放行——合格性
+    // 只约束 approved；载荷完整性（未知 criterionId）仍拒。
+    const { review: r2 } = await setupInReview(h, sampleReviewSpec({ taskId: 'gt-unit-reject-thin' }));
+    const thin = (await submitReview(h, r2, {
+      verdict: 'changes_requested',
+      reasonClass: 'evidence',
+      evidence: [{ criterionId: 'cmd-1', exitCode: 2 }],
+      findings: [],
+    })) as { taskStatus: string };
+    assert.equal(thin.taskStatus, 'CHANGES_REQUESTED');
+    const { review: r3 } = await setupInReview(h, sampleReviewSpec({ taskId: 'gt-unit-reject-unknown' }));
+    await expectGovError(
+      submitReview(h, r3, {
+        verdict: 'changes_requested',
+        reasonClass: 'evidence',
+        evidence: [{ criterionId: 'cmd-x', exitCode: 0 }],
+        findings: [],
+      }),
+      'E_REQUEST_INVALID',
+      '未知 criterionId',
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
+test('发现 M：评审工作区创建后立即钉 @ 回受审提交——未改动等值过门、写入后拦截', async () => {
+  const h = createReviewHost();
+  try {
+    const { task, review } = await setupInReview(h, sampleReviewSpec({ taskId: 'gt-unit-pin' }));
+    // 钉扎断言：workspaceAdd(rev=受审提交) 之后、结审之前，服务侧把 @ 钉回。
+    assert.deepEqual(h.jj.editRevCalls, [{ dir: review.reviewWsPath, rev: review.commitId }]);
+
+    // 未改动：snapshot 等值过门（approved 结论落库）。
+    const md = approveManual(h, task.taskId, 'man-1');
+    const approved = (await submitReview(h, review, {
+      verdict: 'approved',
+      evidence: fullReviewEvidence(md),
+    })) as { taskStatus: string };
+    assert.equal(approved.taskStatus, 'APPROVED');
+
+    // 写入后拦截：第二个评审工作副本被推进（模拟评审者改动被审版本）。
+    const { task: t2, review: r2 } = await setupInReview(h, sampleReviewSpec({ taskId: 'gt-unit-pin-divert' }));
+    h.jj.advanceHead(r2.reviewWsPath, DIVERGED_COMMIT);
+    await expectGovError(
+      submitReview(h, r2, { verdict: 'approved', evidence: fullReviewEvidence(approveManual(h, t2.taskId, 'man-1')) }),
+      'E_REVIEW_TREE_CHANGED',
+    );
+    assert.equal(taskStatus(h, t2.taskId), 'REVIEW_REQUESTED', '作废回 REVIEW_REQUESTED 重建');
+  } finally {
+    h.dispose();
+  }
+});
