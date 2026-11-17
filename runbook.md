@@ -1,9 +1,58 @@
 # Orca × GitLab × Matt Skills 开发工作流 Runbook
 
-v0.2 · 2026-09-14 · pilot run_fe1036f315cb（66b-review#1）全链验证后修订
-适用：公司内网 GitLab（gitlab.daqian369.com）+ 本机 Orca 1.4.190 + Matt Pocock engineering skills
+v0.3 · 2026-11-16 · P0.4 真实 Agent 试点（docs/pilot/）全链验证后修订
+适用：本机 Orca 1.4.255 + jj 0.41.0 + Docker 29.6.1 + gov 生产装配（`gov` 仓库 `gov/workflow-profiles-impl`）
 
-> **已替代文档，仅供历史参考（2026-11-07）**
+> **本节（§A）为现行流程，经 P0.4 试点实测验证；下文 v0.2 旧流程（Phase 0–4）仅供历史参考，不要再按其执行任何步骤。** 现行治理设计以 [governance-design.md](governance-design.md) 为准；本 runbook 记录「实际怎么跑」。
+
+## A. 现行流程：gov 治理链真实试点（2026-11-16 实测）
+
+### A0. 拓扑
+
+| 角色 | 跑在哪 | 职责 |
+|---|---|---|
+| 编排驱动（协调者） | gov 仓库内 Node 进程（cwd 在**未注册**目录） | 启动 gov server、declare/收口编排、消息下发与回报解析、内部编排入口（携带并发闸门） |
+| gov server | 同进程内 `startServer`（生产装配，默认端口 7788） | 12 个治理动作的唯一 HTTP 面（`POST /api/call`，Bearer 令牌） |
+| 真实 worker | Orca 派工（OpenCode 开发 / Claude 评审） | 按消息指令在 gov 工作区绝对路径做真实工作，按回报契约发消息 |
+| 任务资源 | 每任务 jj workspace + Docker 容器（gov 创建/销毁） | 隔离与版本锚定 |
+
+前置一次：`docker images` 有 `gov-local-docker-sshd:t52`（env create 不再现场构建）；`orca status` ready；worker 模型凭据可用（OpenCode 默认 Console key 过期时，派工显式 `--model`，见 A6 发现 D）。
+
+### A1. 每任务最小序列（试点验证路径）
+
+1. **建 rail**：`/tmp` 下 colocated jj 仓 + 基线提交 + bookmark `main`；`orca repo add --path <realpath>`；`orca orchestration run-create`。gov 配置文件单仓指向该 rail。
+2. **启动 gov server**（`startServer`，生产装配）：一次性 `OPERATOR_TOKEN_ONCE` 引导令牌 → `token-issue` 签 coordinator 令牌。
+3. **declare（server API）**：v1 任务书 JSON 即 payload 本体（不嵌 `spec` 键）。
+4. **claim**：编排层 claim 服务（构造时携带 `PRODUCTION_CONCURRENCY_LIMITS`，P0.3 裁定）→ jj workspace + Docker 容器 + 信任预置 + 真实 Orca 派工。**注意**：经 server API 的 claim 在放置步失败（发现 A），当前以编排层放置桥承载（A6）。
+5. **accept**：编排层 claim 服务（env 适配器的可写切换登记在实例内存，跨实例需同进程，发现 B；accept API 载荷不携带路径）。
+6. **开发**：向派工发 `gov:work-order` 消息（唯一工作目录=gov 工作区**绝对路径**、禁 git/jj、验收命令、回报契约+核验声明）；worker 完成后发 `gov:merge_ready` 消息，body 内 `<<<GOV-REPORT … GOV-REPORT>>>` 标记 JSON（exitCode、artifact sha256、summary）。**协调者必须先核验再接受回报**（发现 K：限流期 worker 可零 turn 零落盘，而兜底通道可从指令模板提取出幻影回报）：独立比对工作区树差异、重算产物 sha256（回报值不符以实测值代填并记 anomaly）、报绿时复跑验收命令；树零差异/缺产物即修正重令。回报等待超时按失败尝试计，不判场景即死（限流窗口靠多轮骑过）。轮询邮箱必须带 `--full`（发现 J：默认视图 body 截断 200 字符，标记 JSON 必然残缺）。
+7. **submit（server API，executor 令牌）**：证据清单来自 worker 回报；快照锚定版本、越界路径/冲突/目标漂移由 gov 判定（漂移返回 `requiresRebase`，配合 rebase 动作与 update-stale，见试点 s3 回执）。
+8. **建评审（onMergeReady，编排层）**：暂停开发容器 → 建评审工作区/容器 → 派真实 claude 评审员（**独立评审 task** 载体，发现 G；每轮评审新 task）；向评审派工发 `gov:review-order`（评审工作区绝对路径、只读纪律、结论契约）。人工标准由 operator 先 `manual-approve`（server API），manualDecisionId 随评审指令下发。
+9. **review-accept + review-submit（server API，reviewer 令牌）**：verdict/findings/evidence 来自评审员回报；退回由 gov 恢复开发环境并向原派工定向送达退回意见，开发继续（试点 s2 两轮实测）。
+10. **completeTask（编排层 merge 服务）**：目标复核 → FF 合并 + 读回 → 归档 → 全量清理（容器销毁/jj workspace 注销/派工结算，回执齐全）→ COMPLETED。
+11. **rail 收尾**：Orca 工作树 `worktree rm`、注册仓 `project setup-delete --force`、`/tmp` 目录删除；前后资源对照入档。
+
+### A2. worker 停滞与恢复（实测口径）
+
+- 供应商限流/瞬时错误通常**不产生 Run 邮箱消息**（turn 静默失败）——协调者必须轮询 `worker-show`（state ready + activity idle + 无进展即停滞）。
+- 对 turn 失败的结构化 worker，`send` 只入队 follow-up、**不会重启会话**；其工作树一旦拆除，派工永久不可达。
+- 可行恢复（实测）：退避 90s 发一次继续指令 → 仍停滞则停止+释放旧派工 → `worker-start --retry-of`（新会话）→ **重发完整工作指令**。重派后 gov 侧仍记原 dispatchId（合并结算走 `workerStop` 幂等）；退回意见定向消息可能发到已死派工（记 send_failed，不影响任务状态），下一轮工作指令发新派工即可。
+
+### A3. 与 v0.2 旧流程的差异（在原三条之上）
+
+4. 手工 `run-create/task-create/worker-start` 编排 → 治理动作全部经 gov server API；协调者只保留消息面与编排内部入口（服务构造必须携带并发闸门，P0.3 裁定）。
+5. worker 汇报通道 → `merge_ready`/`status` 消息 + 标记 JSON 回报契约（受限启动器车道接线前的过渡形态，发现 C）；解析容忍 worker 笔误（如闭合标记少字符），验收校验仍在 gov 链内。
+6. 评审每次新 Session（D7）进一步要求**每轮评审新 Orca task**（发现 G：单任务单活派工）。
+7. OpenCode 派工显式 `--model` 且落**已存在工作树**（注册仓根）；`--model + new-child` 被 Orca 拒（capability_unsupported）。
+8. orchestration CLI 变更按调用方身份围栏（发现 F）：人工干预命令须 `--run <id>` 或在未注册目录执行。
+
+### A4. 已知缺口（修复前按 A1/A2 形态运行）
+
+见 `docs/pilot/`（发现 A–N+P；M=结审 tree 门需 jj edit 钉 @、N=caller 绑定压制动词族〔task-create/declare 裸适配器/send 围栏，均需 run-use 钉扎〕、A=放置面）与 `execution/phase-0.4-report.md`；src 侧修复建议由控制器分诊。
+
+---
+
+> **以下为 v0.2 旧流程，仅供历史参考（2026-11-07）**
 >
 > 本 runbook 描述的是已被替代的旧流程，不要再按本文执行任何步骤；现行治理流程以 [governance-design.md](governance-design.md) 与 [governance-tasks.md](governance-tasks.md) 为准。旧流程中以下三处做法已明确不再沿用：
 >

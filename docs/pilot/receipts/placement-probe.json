@@ -1,0 +1,53 @@
+{
+  "probe": "P0.4 前置可行性探针：生产 claim 的 Orca 放置面（2026-11-16，Orca 1.4.255 / jj 0.41.0 / Docker 29.6.1 / node v24.15.0）",
+  "setup": {
+    "tmp": "/tmp/gov-pilot-probe-qQCj（已清理）",
+    "repo": "jj git init --colocate probe-repo；一笔 base 提交；bookmark main；orca repo add 注册",
+    "gov_workspace": "jj workspace add .gov-workspaces/gt-probe-aa11 -r <base>（与生产 prepareWorkspace 同款 jj-only 工作区，无 .git）"
+  },
+  "findings": [
+    {
+      "step": "worktree show --worktree path:<gov 工作区>",
+      "result": "selector_not_found",
+      "raw": {
+        "code": "selector_not_found",
+        "data": {
+          "selector": "path:/private/tmp/gov-pilot-probe-qQCj/probe-repo/.gov-workspaces/gt-probe-aa11",
+          "validSelectorForms": [
+            "id:<repo-id>::<absolute-path>",
+            "folder:<folder-id>",
+            "path:<absolute-path>",
+            "name:<display-name>",
+            "branch:<branch>",
+            "identity:<identity-key>",
+            "issue:<number>",
+            "current",
+            "active"
+          ]
+        }
+      }
+    },
+    {
+      "step": "orca repo add --path <gov 工作区> 后再试 path: 选择器",
+      "result": "repo 登记成功（kind: git, ok: true）但工作树注册面不收：worktree list 无该路径，worker-start --worktree path:<gov 工作区> 仍 selector_not_found",
+      "workerStartError": {
+        "code": "selector_not_found",
+        "message": "No Orca workspace matched the worktree selector",
+        "nextSteps": "List the exact values, folder workspaces included, with `orca worktree ps --json` ... a bare repository id is not a worktree id."
+      }
+    },
+    {
+      "step": "对照：同仓 new-child 真实派工（生产放置桥采用的真实载体）",
+      "result": "ok:true, state:ready, agent:opencode, mode:structured（terminal structworker_*）——Orca 1.4.255 对 opencode 的结构化派工通道可用（1.4.190 时代的 agent_readiness 误判已不复现）",
+      "note": "该探针派工的 opencode 会话因 OpenCode Console 默认 API key 过期未能出模型输出；切换项目级 .opencode.json 模型固定（zhipuai-coding-plan/glm-5.3-flash，本机已配置的 API key 凭据）后可用。"
+    }
+  ],
+  "conclusion": "生产 claims/reviews 的 `--worktree path:<gov jj 工作区>` 放置在 Orca 1.4.255 上结构性不可解析：path: 只匹配 Orca 工作树（Orca 自建工作树或 repo add 产生的仓根工作区），jj workspace 是 jj-only 工作副本（无 .git），repo add 也不把它纳入工作树注册面。修复需要在 src 侧（派工前注册工作区或改用 Orca 可见的工作树载体），属后续任务；试点以放置桥（同仓 new-child 真实工作树 + 真实派工，工作对象以绝对路径经消息下达）承载其余全链验证。",
+  "cleanup": {
+    "dispatch": "ctx_135a75e81df7 worker-stop + worker-release（receipts: stopped/released）",
+    "worktree": "/Users/souler/orca/workspaces/probe-repo/pilot-oc-probe 已 rm",
+    "repos": "两个探针注册（probe-repo 60ed6869…、gov 工作区 6887ef94…）已 project setup-delete --force，repo list 复核无残留",
+    "tmp": "/tmp/gov-pilot-probe-qQCj 已删；gov- 前缀容器 0",
+    "orchestration_state": "探针 run_948ec973e20f（含 task_e46f0cfe3114、task_292683180e7e）按 Orca 无 run-delete 特性留档（审计事实，非资源）"
+  }
+}

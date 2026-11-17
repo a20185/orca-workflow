@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "taskId": "gt-p04-s3",
+  "problem": "gov P0.4 试点任务（s3）：实现纯逻辑罗马数字工具，使固定验收命令全绿并产出报告",
+  "inScope": [
+    "src",
+    "out"
+  ],
+  "outOfScope": [
+    "check.js",
+    "check-child.js",
+    "TEST-VECTORS.json",
+    "README.md"
+  ],
+  "nonGoals": [
+    "不引入依赖",
+    "不改固定验收命令与向量"
+  ],
+  "ownedPaths": [
+    "src",
+    "out"
+  ],
+  "repoId": "pilot-s3",
+  "target": {
+    "kind": "top-level",
+    "bookmark": "main"
+  },
+  "baseCommitId": "07ec478d0461d837d0ac30159882e891ae4d5660",
+  "acceptanceCriteria": [
+    {
+      "type": "command",
+      "criterionId": "cmd-1",
+      "config": {
+        "command": [
+          "node",
+          "check.js"
+        ],
+        "cwd": "review-workspace",
+        "expectedExit": 0
+      }
+    },
+    {
+      "type": "artifact",
+      "criterionId": "art-1",
+      "config": {
+        "path": "out/report.md",
+        "minBytes": 1,
+        "maxBytes": 1048576
+      }
+    }
+  ],
+  "agentPolicy": {
+    "executor": "opencode",
+    "reviewer": "claude"
+  },
+  "budget": {
+    "maxReviewRounds": 3,
+    "maxWallSeconds": 7200,
+    "maxEvidenceBytes": 1048576
+  }
+}
