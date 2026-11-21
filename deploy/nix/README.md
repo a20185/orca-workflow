@@ -102,7 +102,7 @@ deploy/nix/gov-nix gc-root-remove gt-a && deploy/nix/gov-nix gc-root-list   # gt
 GC 扫描目录（`/nix/var/nix/gcroots/per-user/<user>` 与 `/nix/var/nix/gcroots`）
 若均 root 属主不可写，register 按 `gcroot-scan-dir` 失败关闭——用
 `GOV_NIX_GCROOTS_SCAN_DIR` 显式指定落点，或由管理员一次性
-`sudo mkdir -p /nix/var/nix/gcroots/per-user/<user> && sudo chown <user>` 开通。
+`sudo mkdir -p /nix/var/nix/gcroots/per-user/<user> && sudo chown <user> /nix/var/nix/gcroots/per-user/<user>` 开通。
 逻辑面另有 `test/unit/nix-env.test.ts` 与 `test/isolation/nix/`（双任务隔离）。
 
 ## 环境要求

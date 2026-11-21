@@ -1,8 +1,8 @@
 import { strict as assert } from 'node:assert';
 import { execFile } from 'node:child_process';
-import { lstat, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -341,6 +341,26 @@ test('registry 损坏 + 重复登记（stub）：replaced 路径保留上一轮�
   assert.ok(rootStat.isSymbolicLink(), '上一轮 out-link 必须保留');
   const scanStat = await lstat(scanLink);
   assert.ok(scanStat.isSymbolicLink(), '上一轮扫描链接必须保留');
+  await rm(e.base, { recursive: true, force: true });
+});
+
+test('scan-link 重建失败（stub）：replaced=1 时旧 scan-link 保留，旧登记 GC 保护不丢', { skip: process.getuid?.() === 0 }, async () => {
+  const e = await makeEnv({ withLock: true });
+  const first = await runGovNix(e.script, ['gc-root-register', 'gt-keep'], e.env);
+  assert.equal(parseReceipt(first.stdout, 'first').ok, true);
+  const root = String(parseReceipt(first.stdout, 'first').root);
+  const scanLink = String(parseReceipt(first.stdout, 'first').scanLink);
+  const regBefore = await readFile(join(e.state, 'registry.jsonl'), 'utf8');
+  // P0.6 评审 M-1 回归：旧实现先删旧 scan-link 再建新链，replaced=1 时建链
+  // 失败会把上一轮登记仍在生效的 GC 保护一并删掉。改只读让重登记的建链必败。
+  await chmod(e.scan, 0o555);
+  const second = await runGovNix(e.script, ['gc-root-register', 'gt-keep'], e.env);
+  await chmod(e.scan, 0o755); // 恢复可写，保证后续断言与清理可执行
+  assert.equal(parseReceipt(second.stdout, 'second').stage, 'gcroot-scan-dir');
+  assert.ok((await lstat(scanLink)).isSymbolicLink(), '旧 scan-link 必须原样保留（GC 保护不丢）');
+  assert.ok((await lstat(root)).isSymbolicLink(), '旧 out-link 必须保留');
+  assert.equal(await readFile(join(e.state, 'registry.jsonl'), 'utf8'), regBefore, 'registry 旧行不变');
+  assert.deepEqual(await readdir(e.scan), [basename(scanLink)], '扫描目录无临时残留');
   await rm(e.base, { recursive: true, force: true });
 });
 

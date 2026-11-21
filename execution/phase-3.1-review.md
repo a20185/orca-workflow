@@ -64,3 +64,60 @@ maxSources 13/16；maxSourceBytes 296,901/2,000,000；maxWallSeconds：run-0153 
 ## 结论
 
 证据链整体扎实：13 源全落证且三处一致、主张双向互查无悬挂、事实/假设分层干净、适配度比较与未解决问题清单满足 accept rule、过程纪律无违规（无自动合并/部署、令牌掩码到位、配额停车合规、串行）。两处 Important 均属 finalize 阶段可低成本修复（改一个数字、补拷收尾回执并修 driver 拷贝次序），不推翻 continue-experiment 决定及其证据基础。判定 **APPROVE_WITH_CONCERNS**：建议 finalize 时顺手修复 Important-1/2 与 Minor-3/4，其余登记入册即可。
+
+---
+
+# 增量核验（2026-11-21 finalize 后）
+
+- **对象**：finisher 提交 `da2b01e`（docs(pilot): research pilot evidence，19 文件）+ 追加提交 `7f71f1b`（docs(pilot): note offline-revalidation limit for raw artifacts，仅 README 与 phase 报告各一处措辞强化）
+- **结论**：**FIXES_VERIFIED** —— 原评审 2 Important 全部修复并复核一致；Minor-3/4/5/6 处置到位（Minor-4 为 FIXED_WITH_NOTE）；提交纯净未混入 P0.6；4 条非阻塞开放项登记如下
+- **方式**：只读增量核验；未改代码、未重跑模型、未触碰 src/ 与 receipts 原件
+
+## 逐项核验
+
+### Important-1 计数 55 — FIXES_VERIFIED
+
+report.md 两处已改：§0 现文"本批笔记共有 **55 条有据主张、8 条未知主张**（服务层计数：analysis/*.json 五件合计 63 条主张，减去 8 条 unknown=true）"；§6 决定理由同口径改写。与 `run-202611210153-summary.json`（claimsTotal=63 / unknownClaims=8，stats 未动）及五件 analysis 实数（12+14+12+14+11=63，末 8 条空引用 unknown=true）三方一致。analysis/*.json 本体未改（wc 行数与 git --stat 加总行数逐件对得上）。
+
+### Important-2 收尾回执 + driver 次序 — FIXES_VERIFIED
+
+- 新增 `receipts/run-202611210153-finalize-receipts.jsonl`（2 行），内容与评审时我在 /tmp ledger（gov-p31-ledger-202611210153-ZCTQNz）亲见的尾行逐字节一致（rail 收尾 errors:[] @03:10:22.242Z；试点收尾 teardownErrors:[] railTmpStillExists:false @03:10:22.243Z）；主回执 67 行未动，README 修整记录第 2 条如实标注"逐字节核真，非重跑产物"。
+- driver 的 copyReceipts 已移到 teardown 记录之后（research-pilot.ts:1434-1438：removePilotTrustSeeds → teardownRailSafe → record 试点收尾 → copyReceipts），未来 DONE 路径收尾段随拷贝入库。
+- 实测 /private/tmp/gov-p31-* 全清（3 ledger + 2 hash 脚本均无）。
+
+### Minor-3 /tmp 清理 — FIXES_VERIFIED
+
+评审记录的 5 项残留全部清除；finisher 收尾只读核查与评审独立观察一致（仅余 0 字节 claude-501 会话标记目录，无文件内容）。
+
+### Minor-4 决定理由 — FIXED_WITH_NOTE
+
+- driver 决定提取已改两层：严格 outcome/rationale 正则 → "建议<outcome>"摘要行形态匹配 → 事实相符的保守回退（"草稿未携带可识别的结构化建议或建议行"），回退措辞不再失实。
+-  shipped summary 的 decisionEvents 理由已按分析器实际回报改记（"分析器草稿明示建议 continue-experiment……按该建议决定"），该改记内容与未触碰的回执 line 65 stdoutTail 可互证；原失实措辞逐字保留在本评审的 da2b01e 提交版本中，README 修整记录第 3 条双向披露。
+- **NOTE**：这是对已交付终局证据面的原地改记（非 addendum）。结论上它让记录更接近可核验事实且全程披露，可接受；但形成"回执可事后修正"的先例，与 I2"场景结束即拷、不再变动"的纪律存在张力。今后回执类修正应沿用 finalize-receipts.jsonl 的增补文件模式，不改已入库文件。
+
+### Minor-5 README 三代谱系 — FIXES_VERIFIED
+
+README 新增"运行谱系（三代运行，注意权威终局）"表：0142（quota-wall 中断点，标注原因标签欠准）/ r-0147（shelve，明标"中间态，非权威终局""请勿引用"）/ 0153（continue-experiment，明标"权威终局"），并声明权威证据面以 0153-summary 为准。独立读者误用 shelve 版的风险已关闭。
+
+### Minor-6 原始件留存边界 — FIXES_VERIFIED
+
+README"原始件留存边界"节 + phase-3.1-report.md"评审遗留限制"节明示：analysis-input.json 与 13 份 facts.md/raw.md 原件灭失、产物不可离线重验、唯一复验路径为重新抓取 URI 在线复算 contentHash（两源 driver 实测代填以留痕为准）、不得离线伪造。`7f71f1b` 把初稿偏乐观的"可复算重验"收紧为"不可离线重验"，与评审口径一致。该 Concern 按设计接受：hash+URI 锚是研究试点的既定取舍，现已精确成文。
+
+### phase-3.1-report.md 覆盖与 t31-legacy 保留 — FIXES_VERIFIED（含 1 条开放项）
+
+execution/phase-3.1-report.md 已覆盖为新 P3.1 实施报告（Status DONE、引用本评审、merges:0/无部署/资源清理/验证面齐备），7f71f1b 再补遗留限制段；旧 T3.1 全文保留于 execution/phase-3.1-report.t31-legacy.md（磁盘在、未删除，新报告明示其路径）。
+
+### 提交纯度 — FIXES_VERIFIED
+
+da2b01e 19 文件全部位于 docs/pilots/（17）+ execution/（phase-3.1-report.md、phase-3.1-review.md）；7f71f1b 仅动 docs/pilots/research/README.md 与 execution/phase-3.1-report.md。两提交均无 src/deploy/test/package 路径；P0.6 三项（deploy/nix/README.md、deploy/nix/gov-nix、test/unit/nix-env.test.ts）仍为工作区未提交改动，未混入。本评审文件在 da2b01e 内的版本与评审原件逐字节一致（REVIEW_UNCHANGED）。
+
+## 非阻塞开放项（登记入册，不要求本轮回补）
+
+1. **t31-legacy 仅存本地**：execution/.gitignore 为 `*`（全目录忽略），phase-3.1-report.md 在本轮之前从未被跟踪（da2b01e~1 无此路径），故旧 T3.1 文本的唯一副本是未跟踪且被忽略的 phase-3.1-report.t31-legacy.md；git 历史无法恢复。建议 `git add -f` 入库或复制到 docs/ 受管区，否则工作区清理即失传。
+2. **PARK 分支仍有尾行时序残留**：driver 停车分支在 copyReceipts 之后才 record"停车中断点已写"（research-pilot.ts:1166），未来 PARK 运行的已拷回执仍会缺这 1 行（checkpoint JSON 本身在拷贝前已写盘，实体证据不受影响）。改法与 I2 相同，随下次 driver 触碰顺手修。
+3. **reportBytes 回执与终稿字节数脱节**："分析+报告落证"回执记 reportBytes=25252，finalize 改正后 report.md 实为 25,427 字节（+175 即两处计数改写）。回执是历史测量值、不改是对的，但 README 修整记录可补一句注明该差值，免得后人拿 25252 对文件验哈希生疑。
+4. **两次提交 vs 简报"一次提交"**：7f71f1b 是评审遗留限制的措辞强化，动机正当、diff 极小（+4/-2）；与简报约束 6 的"一次提交"字面有出入，按"披露完整性优先"接受，不再合并。
+
+## 增量结论
+
+原评审 2 Important、4 Minor 处置全部复核一致，P0.6 隔离干净，离线重验边界成文。**增量判定：FIXES_VERIFIED**，P3.1 可勾销收官；开放项 4 条均为登记级，随 transfer-registry 或下次 driver 触碰处理即可。本增量段系工作区追加（使 execution/phase-3.1-review.md 相对 da2b01e 呈 modified），提交与否交控制器定。

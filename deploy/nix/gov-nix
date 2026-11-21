@@ -341,7 +341,7 @@ cmd_gc_root_register() {
   fi
   gate_python3
   all_gates
-  local scan_name out_link scan_dir scan_link store_path replaced=0
+  local scan_name out_link scan_dir scan_link store_path replaced=0 tmp_link=""
   scan_name="$(scan_name_for "$task_id")" || fail registry "taskId 摘要计算失败（需要 python3）"
   out_link="$STATE_DIR/gcroots.d/$scan_name"
   if [ -e "$out_link" ] || [ -L "$out_link" ]; then
@@ -359,9 +359,9 @@ cmd_gc_root_register() {
   store_path="$(readlink "$out_link")"
 
   # 间接 root：扫描目录里的符号链接指向 out-link（官方 GC roots 机制）。
-  # 先 rm 再 ln：-n 在 BSD ln 不可移植，且重登记时闭包已由 out-link 保住。
-  # 失败路径与 I1 同口径补偿：本次新建的 out-link 回收（replaced=1 时链接属
-  # 上一轮有效登记，保留交由 gc-root-remove 处置），不留 registry 外孤儿。
+  # 失败路径与 I1 同口径补偿：本次新建的 out-link 回收（replaced=1 时
+  # out-link 属上一轮有效登记，保留交由 gc-root-remove 处置），不留
+  # registry 外孤儿。
   if ! scan_dir="$(discover_scan_dir)"; then
     if [ "$replaced" -eq 0 ]; then
       rm -f "$out_link"
@@ -369,12 +369,23 @@ cmd_gc_root_register() {
     fail gcroot-scan-dir "找不到可写的 nix GC 扫描目录（per-user 与 /nix/var/nix/gcroots 均不可用）。用 GOV_NIX_GCROOTS_SCAN_DIR 显式指定"
   fi
   scan_link="$scan_dir/$scan_name"
-  rm -f "$scan_link"
-  if ! ln -s "$out_link" "$scan_link" 2>/dev/null || [ ! -L "$scan_link" ]; then
+  # 先建后换（P0.6 评审 M-1）：replaced=1 时旧 scan-link 是上一轮登记仍在
+  # 生效的 GC 保护，先删后建会让 ln 失败把旧保护一并删掉。改为临时名建链、
+  # mv -f 原子替换（rename 替换符号链接，无 BSD ln 缺 -n 的移植性问题）——
+  # 新链落地前旧链原样保留；建链/替换任一失败都只回收本次新建物。
+  if ! tmp_link="$(mktemp "$scan_dir/.gov-nix-swap-XXXXXX" 2>/dev/null)"; then
+    tmp_link=""
+  fi
+  if [ -n "$tmp_link" ]; then
+    rm -f "$tmp_link" # mktemp 产物是常规文件，腾路径给符号链接
+  fi
+  if [ -z "$tmp_link" ] || ! ln -s "$out_link" "$tmp_link" 2>/dev/null || ! mv -f "$tmp_link" "$scan_link" 2>/dev/null; then
+    if [ -n "$tmp_link" ]; then
+      rm -f "$tmp_link"
+    fi
     if [ "$replaced" -eq 0 ]; then
       rm -f "$out_link"
     fi
-    rm -f "$scan_link"
     fail gcroot-scan-dir "扫描目录符号链接未生效：$scan_link"
   fi
 
