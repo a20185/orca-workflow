@@ -113,7 +113,7 @@ async function makeEnv(opts: { withLock: boolean }) {
     GOV_STUB_LOG: log,
   };
   const script = join(dir, 'gov-nix');
-  return { base, dir, state, scan, log, env, script };
+  return { base, dir, bin, state, scan, log, env, script };
 }
 
 test('flake.nix 静态结构：nixpkgs 锁定 ref、工具面清单与括号平衡（非 nix 评估）', async () => {
@@ -351,11 +351,59 @@ test('scan-link 重建失败（stub）：replaced=1 时旧 scan-link 保留，�
   const root = String(parseReceipt(first.stdout, 'first').root);
   const scanLink = String(parseReceipt(first.stdout, 'first').scanLink);
   const regBefore = await readFile(join(e.state, 'registry.jsonl'), 'utf8');
-  // P0.6 评审 M-1 回归：旧实现先删旧 scan-link 再建新链，replaced=1 时建链
-  // 失败会把上一轮登记仍在生效的 GC 保护一并删掉。改只读让重登记的建链必败。
+  // 失败面特征测试（P0.6 终验 Important-1）：只读目录让重登记的建链必败，
+  // 断言旧登记原样保留。注意 chmod 注入同时让 rm 与 ln 失败，旧实现下
+  // rm 静默落空、本用例同样全绿——「ln 失败×replaced=1」组合由下一用例
+  // （PATH 假 ln 注入）作有牙齿的回归守卫。
   await chmod(e.scan, 0o555);
   const second = await runGovNix(e.script, ['gc-root-register', 'gt-keep'], e.env);
   await chmod(e.scan, 0o755); // 恢复可写，保证后续断言与清理可执行
+  assert.equal(parseReceipt(second.stdout, 'second').stage, 'gcroot-scan-dir');
+  assert.ok((await lstat(scanLink)).isSymbolicLink(), '旧 scan-link 必须原样保留（GC 保护不丢）');
+  assert.ok((await lstat(root)).isSymbolicLink(), '旧 out-link 必须保留');
+  assert.equal(await readFile(join(e.state, 'registry.jsonl'), 'utf8'), regBefore, 'registry 旧行不变');
+  assert.deepEqual(await readdir(e.scan), [basename(scanLink)], '扫描目录无临时残留');
+  await rm(e.base, { recursive: true, force: true });
+});
+
+test('scan-link 重建 ln 失败（stub）：ln 失败×replaced=1 时旧 scan-link 保留（M-1 回归）', async () => {
+  const e = await makeEnv({ withLock: true });
+  const first = await runGovNix(e.script, ['gc-root-register', 'gt-keep'], e.env);
+  assert.equal(parseReceipt(first.stdout, 'first').ok, true);
+  const root = String(parseReceipt(first.stdout, 'first').root);
+  const scanLink = String(parseReceipt(first.stdout, 'first').scanLink);
+  const regBefore = await readFile(join(e.state, 'registry.jsonl'), 'utf8');
+
+  // P0.6 终验 Important-1 的修法：PATH 前置假 ln，仅对本次 scan-link 重建
+  // （旧实现的 scan_link 目标、新实现的 .gov-nix-swap-* 临时建链名）返回 1，
+  // 其余调用透传真身——旧代码下旧 rm 已成功删掉旧链、本用例断言红；
+  // 新代码下建临时链失败、只回收本次新建物、旧链不动、断言绿。
+  // 假 ln 运行时从 PATH 摘掉自身所在目录再 exec，无需预知真身路径。
+  const fakeLn = `#!/bin/bash
+self_dir="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+new_path=""
+IFS=':'
+for d in \$PATH; do
+  [ "\$d" = "\$self_dir" ] && continue
+  if [ -z "\$new_path" ]; then new_path="\$d"; else new_path="\$new_path:\$d"; fi
+done
+unset IFS
+PATH="\$new_path"
+export PATH
+last="\${@: -1}"
+case "\$last" in
+  "\$GOV_FAKE_LN_SCAN_LINK"|"\$GOV_FAKE_LN_SCAN_DIR"/.gov-nix-swap-*)
+    printf 'fake-ln: injected failure for %s\\n' "\$last" >&2
+    exit 1 ;;
+esac
+exec ln "\$@"
+`;
+  await writeFile(join(e.bin, 'ln'), fakeLn, { mode: 0o755 });
+  const second = await runGovNix(e.script, ['gc-root-register', 'gt-keep'], {
+    ...e.env,
+    GOV_FAKE_LN_SCAN_LINK: scanLink,
+    GOV_FAKE_LN_SCAN_DIR: e.scan,
+  });
   assert.equal(parseReceipt(second.stdout, 'second').stage, 'gcroot-scan-dir');
   assert.ok((await lstat(scanLink)).isSymbolicLink(), '旧 scan-link 必须原样保留（GC 保护不丢）');
   assert.ok((await lstat(root)).isSymbolicLink(), '旧 out-link 必须保留');
