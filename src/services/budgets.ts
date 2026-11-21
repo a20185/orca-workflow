@@ -72,11 +72,19 @@ export function countActiveTasks(db: DatabaseSync): number {
  * 登记清理意图，在飞评审 worker 的 stop/结算由 T3.3 清理执行器完成——只认
  * IN_REVIEW 会让名额在 worker 实际停止前释放，另一任务 accept 即超发。补计：
  * CANCELLED 且其**最新评审行**（与 fullResourceRefs/consumeCleanupIntents 的
- * 收尾范围同源，按 rowid 取最新）未出结论（verdict=aborted 占位）、带派工、
- * 且该派工的 dispatch 清理项未到 done（含未登记——登记即消费 cleanup_intent）。
+ * 收尾范围同源，按 rowid 取最新）带派工、且该派工的 dispatch 清理项未到
+ * done（含未登记——登记即消费 cleanup_intent）。
  * 释放通道 = runCleanup 执行 dispatch 项置 done；派工行状态 failed 同样不
  * 释放（fail-closed，清理可重试）。非取消路径不补计：结论落地即按 iter2 口径
  * 释放，评审位与 worker 拆卸的先后与既有收尾语义一致。
+ *
+ * codex-loop iter5 口径补全（占位不看 verdict 值）：reviewSubmit 先落结论行
+ * 再做任务迁移（两段独立事务，reviews.ts）；等待结审快照期间任务被取消时，
+ * 结论行已写 approved/changes_requested 而 approve/reject 迁移在 CANCELLED 上
+ * 抛 E_TRANSITION_INVALID 滞留——若占位以 verdict='aborted' 为必要条件，该
+ * 竞态会把仍占着派工 worker 的名额提前释放。占位判定因此不依赖 verdict 值：
+ * 上述三个条件（CANCELLED + 最新评审行带派工 + 派工清理未 done）即占位，
+ * aborted/approved/其他一致对待；释放仍只走真实清理链路。
  */
 export function countActiveReviews(db: DatabaseSync, excludeTaskId?: string): number {
   const excludeParams = excludeTaskId === undefined ? [] : [excludeTaskId];
@@ -97,7 +105,6 @@ export function countActiveReviews(db: DatabaseSync, excludeTaskId?: string): nu
                            JOIN claims c2 ON s2.claim_id = c2.claim_id
                           WHERE c2.task_id = t.task_id)
         WHERE t.status = 'CANCELLED'
-          AND r.verdict = 'aborted'
           AND r.dispatch_id IS NOT NULL
           AND NOT EXISTS (SELECT 1 FROM cleanup_items ci
                             WHERE ci.task_id = t.task_id

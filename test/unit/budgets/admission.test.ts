@@ -436,6 +436,127 @@ test('取消带在跑评审的任务：评审名额不提前释放，清理结�
   }
 });
 
+test('取消竞态：结论行先落而迁移失败不释放评审位，清理结算后释放（codex-loop iter5）', async () => {
+  const h = createReviewHost();
+  try {
+    const taskA = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-race-slot-a' }));
+    const taskB = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-race-slot-b' }));
+    await submitForReview(h, taskA);
+    await submitForReview(h, taskB);
+    const reviews = createReviewService({
+      db: h.db,
+      config: h.config,
+      orca: h.orca,
+      jj: h.jj,
+      env: h.env,
+      stepTimeoutMs: h.stepTimeoutMs,
+      concurrency: PRODUCTION_CONCURRENCY_LIMITS,
+    });
+    const sessionA = await reviews.onMergeReady({ taskId: taskA.taskId, session: 'gov-poll' });
+    const sessionB = await reviews.onMergeReady({ taskId: taskB.taskId, session: 'gov-poll' });
+    await reviews.reviewAccept({
+      taskId: taskA.taskId,
+      reviewId: sessionA.reviewId,
+      tokenReviewId: sessionA.reviewId,
+      session: sessionA.reviewerCapabilityId ?? 'reviewer',
+    });
+
+    // 竞态铺轨：reviewSubmit 停在结审快照的等待窗口内，窗口中任务被取消。
+    const manual = approveManual(h, taskA.taskId, 'man-1');
+    const realSnapshot = h.jj.snapshot.bind(h.jj);
+    let signalEntered: (() => void) | undefined;
+    const enteredSnapshot = new Promise<void>((resolve) => {
+      signalEntered = resolve;
+    });
+    let releaseSnapshot: (() => void) | undefined;
+    const snapshotGate = new Promise<void>((resolve) => {
+      releaseSnapshot = resolve;
+    });
+    h.jj.snapshot = async (dir?: string | undefined) => {
+      signalEntered?.();
+      await snapshotGate;
+      return realSnapshot(dir);
+    };
+    const submitOutcomePromise = reviews
+      .reviewSubmit({
+        taskId: taskA.taskId,
+        reviewId: sessionA.reviewId,
+        tokenReviewId: sessionA.reviewId,
+        session: sessionA.reviewerCapabilityId ?? 'reviewer',
+        payload: {
+          verdict: 'approved',
+          findings: [],
+          evidence: fullReviewEvidence(manual),
+          reportRef: 'report://iter5-race',
+        },
+      })
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
+    await enteredSnapshot;
+    // 取消在等待窗口内生效：任务翻 CANCELLED、登记清理意图，评审 worker 未 stop。
+    await makeSubmissionService(h).cancel({ taskId: taskA.taskId, session: 'gov-op', reason: 'op-cancel' });
+    releaseSnapshot?.();
+
+    // 恢复后竞态滞留：结论行先写 approved，approve 迁移在 CANCELLED 上非法——
+    // 任务保持 CANCELLED、worker 未 stop、派工清理未 done，而 verdict 已非 aborted。
+    const outcome = await submitOutcomePromise;
+    assert.ok(!outcome.ok, '迁移失败必须抛错');
+    assert.ok(outcome.err instanceof GovError);
+    assert.equal(outcome.err.code, 'E_TRANSITION_INVALID');
+    assert.equal(String(h.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskA.taskId)?.status), 'CANCELLED');
+    assert.equal(
+      String(h.db.prepare('SELECT verdict FROM reviews WHERE review_id = ?').get(sessionA.reviewId)?.verdict),
+      'approved',
+      '结论行先于迁移落库（竞态滞留形态）',
+    );
+
+    // iter5 口径：占位不看 verdict 值——派工清理未 done 即仍占评审位。
+    assert.equal(countActiveReviews(h.db), 1, '竞态滞留后评审位不提前释放');
+    assert.equal(countActiveReviews(h.db, taskA.taskId), 0, '自排除口径不变');
+    await assert.rejects(
+      reviews.reviewAccept({
+        taskId: taskB.taskId,
+        reviewId: sessionB.reviewId,
+        tokenReviewId: sessionB.reviewId,
+        session: sessionB.reviewerCapabilityId ?? 'reviewer',
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof GovError);
+        assert.equal(err.code, 'E_BUDGET_EXCEEDED');
+        assert.ok(err.message.includes('保持等待'), '拒绝是等待信号');
+        return true;
+      },
+    );
+    assert.equal(
+      String(h.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskB.taskId)?.status),
+      'REVIEW_REQUESTED',
+      'B 保持排队，治理状态不变',
+    );
+
+    // 释放通道不变 = T3.3 真实链路：消费意图登记台账 → 归档 → runCleanup 执行
+    // dispatch 项 done（cancel 登记的意图已含评审派工）。
+    const orca = new SettleReviewOrca();
+    const cleanupDeps = { db: h.db, config: h.config, jj: h.jj, env: h.env, orca };
+    consumeCleanupIntents(cleanupDeps, { taskId: taskA.taskId, actor: 'gov-op' });
+    await archiveTask(cleanupDeps, { taskId: taskA.taskId, actor: 'gov-op' });
+    const receipt = await runCleanup(cleanupDeps, { taskId: taskA.taskId, actor: 'gov-op' });
+    assert.equal(receipt.failed + receipt.pending, 0, `清理项应全部 done: ${JSON.stringify(receipt.items)}`);
+    assert.equal(countActiveReviews(h.db), 0, '派工清理结算后名额释放');
+
+    const acceptedB = await reviews.reviewAccept({
+      taskId: taskB.taskId,
+      reviewId: sessionB.reviewId,
+      tokenReviewId: sessionB.reviewId,
+      session: sessionB.reviewerCapabilityId ?? 'reviewer',
+    });
+    assert.equal(acceptedB.taskStatus, 'IN_REVIEW');
+  } finally {
+    h.dispose();
+  }
+});
+
 test('生产装配 review-accept：api.ts 注册的 handler 携带并发门（codex-loop iter3）', async () => {
   const h = createReviewHost();
   try {
