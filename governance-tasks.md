@@ -1,10 +1,18 @@
 # Orca 多 Agent 治理代理实施计划
 
-> 版本：v0.4（colocated 工作区修订：T0.2 纯 jj 两入口皆败 → 新增 T0.2b colocated 验证；保护对象 .jj+.git）  
-> 日期：2026-11-07  
+> 版本：v0.5（实施收官：T0.1–T7.2 全部完成并通过独立评审，G0–G12 保持）  
+> 日期：2026-11-21  
 > 技术设计：[governance-design.md](./governance-design.md)  
 > 实施目录：`/Users/souler/Documents/daqian/playground/orca-dev-workflow`  
 > 规则：任务只描述文件边界、输入、输出、接受规则和验证，不预写实现代码
+
+## 实施状态（2026-11-21 收官）
+
+本计划的 23 个任务（T0.1–T7.2）已全部完成，每阶段经独立评审（结论见 `execution/phase-*-review.md` 与 `execution/progress.md` 账本）。四门验证（`pnpm check` / `test:integration` / `test:isolation` / `test:conformance`）在收官基线上全绿（最新一次全量串行证据见 `execution/phase-3.5-gate-*.log`）。
+
+后续扩展（三类交付工作流：TaskSpec v2、研究/实验流程、工程风险分级评审、模型通道、试点与路由决定）由 [workflow-profiles-plan.md](./workflow-profiles-plan.md) 承接，同样已实施收官；其设计定稿并入 [governance-design.md](./governance-design.md) §16。
+
+开放转移登记（recovery 恢复面规格门、run-use 钉绑定、R1 工单摘要、R2 通道载体等已知缺口）唯一真源为 `execution/transfer-registry.md`，落地即勾选；终态统计见 `execution/review-package.md`。
 
 ## 1. 目标与交付边界
 

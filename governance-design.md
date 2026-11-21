@@ -1,9 +1,9 @@
 # Orca 多 Agent 治理代理技术设计
 
-> 版本：v0.4（colocated 工作区修订：T0.2 实证纯 jj 注册两入口皆败，任务工作区改为 .jj 与 .git 并存的 colocated 仓）  
-> 日期：2026-11-07  
-> 实施计划：[governance-tasks.md](./governance-tasks.md)  
-> 核查基线：Orca 1.4.238、jj 0.41.0、Node.js 24.15.0、pnpm 10.33.2、Docker 29.6.1
+> 版本：v0.5（工作流类型定稿：T0–T7 治理内核与 workflow-profiles P0–P3.5 全部实施完成，三类工作流设计按实测接口冻结）  
+> 日期：2026-11-21  
+> 实施计划：[governance-tasks.md](./governance-tasks.md)、[workflow-profiles-plan.md](./workflow-profiles-plan.md)  
+> 核查基线：Orca 1.4.238（探针期）→ 1.4.255（实施与试点期）、jj 0.41.0、Node.js 24.15.0、pnpm 10.33.2、Docker 29.6.1
 
 ## 0. 摘要
 
@@ -566,7 +566,79 @@ stateDiagram-v2
 
 任一验证失败时，停止受控版本的后续实施，记录最小复现并修改对应平台能力。宿主直接运行通用 CLI 的模式只能用于开发测试，不能作为失败时的受控替代方案。
 
-## 16. 参考资料
+## 16. 工作流类型设计（定稿，2026-11-21）
+
+本节是 workflow-profiles 扩展（实施计划见 [workflow-profiles-plan.md](./workflow-profiles-plan.md)）的设计定稿，冻结于三类真实试点（P3.1 研究、P3.2 对照实验、P3.3 工程）与统一指标评估（P3.4）完成之后。§1–§15 的治理内核语义不变；本节只描述在其上新增的交付类型层。
+
+### 16.1 TaskSpec v2 与 v1 兼容
+
+任务书升级为按 `workType` 分型的判别联合（`src/domain/workflow-spec.ts`）：
+
+| 字段 | 语义 | 约束 |
+|---|---|---|
+| `workType` | `research` / `experiment` / `engineering` | v1 载荷按工程语义继续处理（读取分支返回 `engineering`），不凭空推断 v1 旧任务的分级字段 |
+| `complexity` | `simple` / `medium` / `complex` | 只控制角色材料深度，不决定任何闸门 |
+| `riskLevel` | `low` / `medium` / `high` | 仅 v2 engineering 必填；缺失或未知值拒绝；不改变 `agentPolicy`/harness 语义，也不是模型通道 |
+| `stageChannels` | 阶段名 → 已配置通道 slug | 只引用配置中登记的通道，不携带凭据或路径；slug 形态校验 |
+| `agentPolicy` | harness 选择（executor/reviewer） | 与 v1 同构；模型切换只经通道 settings 注入，不进任务书 |
+
+「迁移」是读取分支而非数据改写：`declared` 事件是不可变真源，v1 载荷逐字保留并按工程语义消费；只有显式声明 `schemaVersion: 2` 才要求新字段。engineering 预算字段与 v1 逐字一致，不新增。
+
+research/experiment 不要求 `baseCommitId`/bookmark/repoId，不创建代码工作区；资源以 `runRoot`（临时执行目录，登记为可销毁清理项）与 `artifactRoot`（交付目录，只登记归档与保留）承载——`runRoot` 归档成功后才可删除，`artifactRoot` 不得被普通清理删除，归档失败保留全部目录进入 `cleanup_pending`。
+
+按类型预算（字段进 schema，派发前经 `beforeSource`/`beforeRun` 扣减或拒绝）：research 为 `maxSources`/`maxSourceBytes`/`maxWallSeconds`；experiment 为 `maxRuns`/`maxConcurrentRuns`/`maxRunSeconds`（单次运行）/`maxWallSeconds`（任务级墙钟）/`maxEvidenceBytes`。worker 令牌有效期取 `min(maxWallSeconds, 配置上限)`，缺失期限不得解释为永不过期；超限进入 PARKED，不自动重试。
+
+### 16.2 按类型状态机
+
+研究五态与实验六态（`src/state/workflow-profiles.ts`，全部合法边经单测逐边核验）：
+
+- 研究：`DECLARED→COLLECTING→ANALYZING→DECISION_REVIEW→DONE/PARKED`；退回可回 `ANALYZING`；预算耗尽自任一工作态进 `PARKED`；人工取消进 `CANCELLED`；`PARKED→COLLECTING` 可恢复。
+- 实验：`DECLARED→DESIGN_REVIEW→RUNNING→BENCHMARKING→REPORT_REVIEW→DECIDED/PARKED`；设计退回可回 `DESIGN_REVIEW`；预算内重跑可回 `RUNNING`（`rerun` 边）；预算耗尽进 `PARKED`；取消进 `CANCELLED`。
+- `DONE`/`DECIDED`/`CANCELLED` 是无出边业务终态；研究和实验的完成态不走 `MERGED`、不调用 `confirmMerge`，完成后经 archive+cleanup 收尾（`cleanup_pending` 可重试）。
+- 非法迁移拒绝；`NOT_READY` 终审结论未记录操作员豁免不得继续；外部结果不确定时不自动重试。
+- 研究转工程必须新建工程任务；实验采用后同样另建工程任务，不自动合并。
+
+### 16.3 证据类型
+
+研究与实验共用四类证据（`src/domain/evidence.ts`）：`source`（来源事实：URI、内容哈希、字节、事实摘要）、`run-receipt`（运行回执）、`metric`（指标，含分母与缺答口径）、`decision`（采用/暂缓/转工程/搁置决定）。证据不可改写；分析主张必须回指现行 source 证据 ID，无源断言强制标 `unknown`（服务层校验，`buildResearchClaimIndex` 双向互查）。
+
+### 16.4 工程风险分级评审
+
+评审路径只由 v2 engineering 的 `riskLevel` 决定，风险覆盖复杂度（`src/services/review-gates.ts`）：
+
+| 档位 | 评审路径 | 规格门 |
+|---|---|---|
+| low（及全部 v1） | 一次实现后终审（既有 reviews 路径逐字保持） | 无 |
+| medium | 规格评审（READY）→ 实现评审 | accept 前置规格门 |
+| high | 规格评审 → 实现评审 → 独立总审三段链（总审身份与前两者独立） | 同 medium |
+
+- 规格评审只适用 v2 engineering medium/high、任务在 DECLARED（实现前）；结论以事件追加（`latest` 为现行结论），NOT_READY 修订后重评。
+- `spec_review` 门：无 READY 结论或操作员豁免时，accept 不允许写权限切换。豁免必须记录操作者、理由与时间，可审计。
+- `complexity` 不改变闸门数：simple+high 仍走三段链（P3.3 试点实测），complex+low 不因复杂度加闸门；`complexity` 只影响角色材料深度。
+- 合并后部署是人工决定点（`deployment_decision_pending` 保持 pending 为设计行为）；评审不替代测试。
+- 既有 `Opus 终审 + Codex impl-mode` 路径保留为对照；无任何评审档位被写成默认要求。
+
+### 16.5 模型通道与路由（定稿口径）
+
+通道经配置登记，任务书只以 slug 引用；`resolveChannel` 校验 settings 绝对路径（拒绝 `~`、拒绝不存在文件，失败关闭），`resolveStageAgentLaunch` 在阶段配通道时生成 `claude --settings <绝对路径>` agent Command，未配通道的阶段不发明默认（`workerStart` 仍只收 harness/agent）。
+
+已知载体缺口（如实登记）：Orca 1.4.255 的 `--agent` 只收已知 TUI agent 别名，settings 形态的 agent Command 被拒（`agent_unconfigured`）；三个试点均以编排层本地子进程回落承载（同通道同纪律，回执如实记录回落形态）。原生 Orca 载体下的通道表现未测。
+
+路由决定按 P3.4 统一评估定稿（`docs/evaluation/metrics-summary.md`，summaryId `metrics-p34-0e14b9432a827b26`）：
+
+- D1（deepseek 默认实现通道）、D2（kimi 默认方案段）、D3（glm+kimi 默认研究通道）：**暂缓**——证据全部是 n≤16 的单次试点，无一达到采用门。
+- D4（以通道标签为键的路由表述）：**拒绝**——试点实证标签≠wire 模型（`kimi-for-coding` 臂 wire 实为 `k3.1-pro[1m]`，逐 run meta 留痕）；路由证据一律以 wire 模型＋通道为键。
+- D5（引用三指标 p=0.0078125 为方向性证据）：**拒绝**——该 p 值是全平局口径的机械输出。
+- D6（重复实验以定默认通道）：**暂缓执行**——触发条件为控制器确有定默认通道的决策压力；当前无立即重复必要。
+- 唯一可执行默认建议：**维持现状（控制器显式指派通道；无默认自动路由）**。
+
+双闸门去留：建议保留 medium 双闸门与 high 三段链（P3.3 规格段实证拦截了实现期才会暴露的物理不可达承诺，闸门成本约为实现段的 1/5.5）。
+
+### 16.6 与会话证据的对照结论
+
+设计输入的三条会话证据假设（`docs/research/session-workflow-evidence.md`）经试点检验后的定稿结论：三类交付物分型成立；方案评审与实现评审可分且低风险允许合并成立；实验终点是证据包与采用决定（非自动合并）成立；「实际拓扑以主会话加一层子代理为主」与试点观测一致——不强制三级 Session。逐项对照见 `docs/research/session-workflow-analysis.md`。
+
+## 17. 参考资料
 
 - 本机 Orca 1.4.238：`orca skills get orchestration`、`orca skills get orca-cli`、`orca skills get orca-per-workspace-env`
 - 现有流程：[runbook.md](./runbook.md)

@@ -39,8 +39,8 @@
 
 <header>
   <h1>多 Agent 干活管理系统 · 评审说明</h1>
-  <div class="meta">2026-11-06 · 依据同目录 governance-design.md 和 governance-tasks.md · 系统还没开始写代码</div>
-  <div class="callout">在建一套让多个 AI 一起写代码但不乱的系统：派活、接活、验收、合代码、收尾，全程有记录，谁都绕不过去。</div>
+  <div class="meta">2026-11-06 初版 · 2026-11-21 收官更新 · 依据同目录 governance-design.md、governance-tasks.md 和 workflow-profiles-plan.md · 系统已全部实施并经三类真实试点验证</div>
+  <div class="callout">一套让多个 AI 一起干活但不乱的系统：派活、接活、验收、合代码、收尾，全程有记录，谁都绕不过去。治理内核与三类工作流（研究 / 对照实验 / 工程风险分级评审）均已实施收官。</div>
 </header>
 
 <section>
@@ -359,38 +359,38 @@
   <h2>现在做到哪了</h2>
   <figure>
     <svg viewBox="0 0 900 250" xmlns="http://www.w3.org/2000/svg" font-family="-apple-system, PingFang SC, sans-serif">
-      <line x1="70" y1="120" x2="830" y2="120" stroke="#cbd5e1" stroke-width="4" stroke-linecap="round"/>
-      <line x1="70" y1="120" x2="150" y2="120" stroke="#16a34a" stroke-width="4" stroke-linecap="round"/>
+      <line x1="70" y1="120" x2="830" y2="120" stroke="#16a34a" stroke-width="4" stroke-linecap="round"/>
 
       <circle cx="150" cy="120" r="14" fill="#16a34a"/>
       <text x="150" y="125" font-size="14" font-weight="bold" fill="#ffffff" text-anchor="middle">✓</text>
       <text x="150" y="90" font-size="13" font-weight="bold" fill="#166534" text-anchor="middle">设计文档</text>
       <text x="150" y="152" font-size="11" fill="#6b7280" text-anchor="middle">两轮审查都过了</text>
 
-      <text x="370" y="64" font-size="12" font-weight="bold" fill="#2563eb" text-anchor="middle">现在在这里 ↓</text>
-      <circle cx="370" cy="120" r="14" fill="#ffffff" stroke="#2563eb" stroke-width="3"/>
-      <circle cx="370" cy="120" r="5" fill="#2563eb"/>
-      <text x="370" y="90" font-size="13" font-weight="bold" fill="#1e40af" text-anchor="middle">三个前置验证</text>
-      <text x="370" y="152" font-size="11" fill="#6b7280" text-anchor="middle">还没跑</text>
+      <circle cx="370" cy="120" r="14" fill="#16a34a"/>
+      <text x="370" y="125" font-size="14" font-weight="bold" fill="#ffffff" text-anchor="middle">✓</text>
+      <text x="370" y="90" font-size="13" font-weight="bold" fill="#166534" text-anchor="middle">三个前置验证</text>
+      <text x="370" y="152" font-size="11" fill="#6b7280" text-anchor="middle">跑完：改用 colocated jj</text>
 
-      <circle cx="590" cy="120" r="14" fill="#f3f4f6" stroke="#9ca3af"/>
-      <text x="590" y="90" font-size="13" font-weight="bold" fill="#4b5563" text-anchor="middle">写代码 + 测试</text>
-      <text x="590" y="152" font-size="11" fill="#6b7280" text-anchor="middle">还没开始</text>
+      <circle cx="590" cy="120" r="14" fill="#16a34a"/>
+      <text x="590" y="125" font-size="14" font-weight="bold" fill="#ffffff" text-anchor="middle">✓</text>
+      <text x="590" y="90" font-size="13" font-weight="bold" fill="#166534" text-anchor="middle">写代码 + 测试</text>
+      <text x="590" y="152" font-size="11" fill="#6b7280" text-anchor="middle">23 个任务全部完成</text>
 
-      <circle cx="800" cy="120" r="14" fill="#f3f4f6" stroke="#9ca3af"/>
-      <text x="800" y="90" font-size="13" font-weight="bold" fill="#4b5563" text-anchor="middle">真实试点</text>
-      <text x="800" y="152" font-size="11" fill="#6b7280" text-anchor="middle">拿真任务跑全流程</text>
+      <circle cx="800" cy="120" r="14" fill="#16a34a"/>
+      <text x="800" y="125" font-size="14" font-weight="bold" fill="#ffffff" text-anchor="middle">✓</text>
+      <text x="800" y="90" font-size="13" font-weight="bold" fill="#166534" text-anchor="middle">真实试点</text>
+      <text x="800" y="152" font-size="11" fill="#6b7280" text-anchor="middle">治理链 + 三类工作流都跑通了</text>
 
-      <text x="70" y="215" font-size="13" font-weight="bold" fill="#dc2626">一行代码都还没写。建议先批：跑三个验证；验证过了再评审写核心，别急着上生产。</text>
+      <text x="70" y="215" font-size="13" font-weight="bold" fill="#166534">全部实施收官（2026-11-21）：研究、对照实验、工程三类工作流各完成一次真实试点；模型路由维持显式指派，不设默认自动路由。</text>
     </svg>
-    <figcaption>图 6 · 进度：设计完成，验证、代码、试点都在后面</figcaption>
+    <figcaption>图 6 · 进度：验证、代码、试点、三类工作流全部完成</figcaption>
   </figure>
   <ul class="plain">
-    <li>验证一：纯 jj 目录能不能接进 Orca，开终端、删目录都正常。</li>
-    <li>验证二：受限入口能不能让 Orca 认出消息来自原终端，身份冒充不了。</li>
-    <li>验证三：容器里 Agent 能改代码文件，但动不了 .jj 和 .git。</li>
+    <li>验证一结果：纯 jj 目录接不进 Orca，改用 .jj 与 .git 并存的 colocated 仓，全链通过。</li>
+    <li>验证二结果：受限入口保住了原终端身份，冒充代发被系统拒绝。</li>
+    <li>验证三结果：容器里 Agent 能改代码文件，动不了 .jj 和 .git（读保护靠遮蔽挂载）。</li>
   </ul>
-  <div class="warn">有一条验证不过，受控版本就停，先改平台，不拿「直接在宿主机上跑」凑合当受控。</div>
+  <div class="warn">开放缺口如实登记（恢复面规格门、通道原生载体等 9 条，见 execution/transfer-registry.md）；都不阻塞使用，落地即勾销。</div>
 </section>
 
 <footer>细节文档：governance-design.md 技术设计 · governance-tasks.md 实施计划 · runbook.md 旧流程（同目录）</footer>

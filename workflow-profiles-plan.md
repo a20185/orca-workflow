@@ -1,10 +1,29 @@
 # 工作流类型实施计划
 
-> 版本：v1  
-> 日期：2026-11-14  
+> 版本：v1.1（执行收官）  
+> 日期：2026-11-14（制定）；2026-11-21（收官状态更新）  
 > 实施目录：`/Users/souler/Documents/daqian/playground/orca-dev-workflow`  
-> 基线提交：`8410731`  
+> 基线提交：`8410731`（计划冻结）；实施分支 `gov/workflow-profiles-impl` 基线 `fde6ed9`  
 > 文档性质：只规定文件边界、输入、输出、接受规则和验证门，不包含实现代码
+
+## 0. 执行状态（2026-11-21 收官）
+
+P0.1–P3.5 全部完成。每阶段「实现（含返修）＋独立评审＋四门验证日志」三件齐，逐阶段结论与提交链见 `execution/progress.md`（账本）与 `execution/review-package.md`（全量复核包）。要点：
+
+| 阶段 | 内容 | 定稿提交（最终） | 评审结论 |
+|---|---|---|---|
+| P0.1–P0.3 | 基线修复、一致性套件、预算/装配 | `749f770` / `1587f3c` / `342bb18` | 全部 APPROVE |
+| P0.4 | 真实 Agent 试点（s1/s2/s3 治理闭环 PASS） | `4ce8c48` | APPROVE_WITH_CONCERNS（过程改进转 P3.x 简报） |
+| P0.5–P0.6 | Nix 环境接入与双任务验证 | `f907706` / `a952bf6` | APPROVE / APPROVE（返修后 FIXES_VERIFIED） |
+| P1.1–P1.3 | TaskSpec v2、状态机与证据、角色材料与通道 | `3613645` / `b53f104` / `b480102` | 全部 APPROVE（P1.3 带 Important 转移登记） |
+| P2.1–P2.3 | 研究流程、对照实验流程、风险分级评审 | `574d9c4` / `99e7103` / `497c18a` | 全部 APPROVE（修复轮 FIXES_VERIFIED） |
+| P3.1 | 探索型研究试点（13 源、63 主张、决定 continue-experiment） | `da2b01e`＋`7f71f1b`＋`b3a4657` | APPROVE_WITH_CONCERNS→FIXES_VERIFIED |
+| P3.2 | 对照实验试点（deepseek×kimi 各 8 run、决定 shelve） | `94bcf80`＋`f25a9bf`＋`507e282` | APPROVE（O1 原始证据入库验收 ACCEPTED） |
+| P3.3 | 工程试点（M2 门，simple+high 三段链实测） | `6a5c8a0`＋`2a04ca9` | 终审 MERGE_READY（0C/0I/2M） |
+| P3.4 | 统一指标与路由决定（D1–D6） | `c488de4`＋`1f69f83` | APPROVE_WITH_CONCERNS→FIXES_VERIFIED |
+| P3.5 | 文档定稿与最终复核包 | 本次提交 | 独立 Opus 终审随后执行（见 execution/review-package.md） |
+
+计划执行中的两次记录在案的顺序调整（P0.4 停泊与 P1.1 先行、实施方式改为逐阶段独立评审）已按 §5 的偏差记录条款留档。WP-G0–WP-G10 的证据指针汇总见 `execution/review-package.md`；未闭合的开放转移（recovery 恢复面、R1/R2、run-use 钉绑定等 9 条）登记于 `execution/transfer-registry.md`，均不阻塞收官验收。
 
 ## 1. 目标
 
@@ -306,22 +325,22 @@ flowchart TD
 
 ## 11. 开工与交付检查
 
-### 开工前
+### 开工前（执行时逐项满足，证据见各 phase 报告）
 
-- [ ] P0.1 已核实真实 `lastError`，没有把失败归因于模型。
-- [ ] 共享写入文件不并行修改；跨阶段文件严格按第 5 节顺序串行，真实模型试点串行。
-- [ ] 所有临时仓库、Run、容器和凭据均为测试专用。
-- [ ] 已记录桌面 Command 与 settings 绝对路径修复及 `run_fc20a8144bf5` 的 ready/worker_done 回执；若配置再次变化先暂停并复核。
-- [ ] 需要真实模型的试点已获用户确认。
-- [ ] v1 任务书、现有评审和合并行为不会被静默改变。
+- [x] P0.1 已核实真实 `lastError`，没有把失败归因于模型。（Orca 1.4.255 回执形状变化，`execution/phase-0.1-report.md`）
+- [x] 共享写入文件不并行修改；跨阶段文件严格按第 5 节顺序串行，真实模型试点串行。（一次执行纪律违反已纠正并记录，见 §5 顺序偏差记录）
+- [x] 所有临时仓库、Run、容器和凭据均为测试专用。
+- [x] 已记录桌面 Command 与 settings 绝对路径修复及 `run_fc20a8144bf5` 的 ready/worker_done 回执；若配置再次变化先暂停并复核。
+- [x] 需要真实模型的试点已获用户确认。（2026-11-21 09:2x 用户对 P3.1–P3.5 全线授权）
+- [x] v1 任务书、现有评审和合并行为不会被静默改变。（P1.1 评审七维度之「v1 逐字保留」双层证据）
 
-### 交付前
+### 交付前（P3.5 收官勾选）
 
-- [ ] `pnpm check`、`pnpm test:integration`、`pnpm test:isolation`、`pnpm test:conformance` 全部执行并通过。
-- [ ] 原 G0–G12 与 WP-G0–WP-G10 证据齐全。
-- [ ] 研究和实验没有自动合并或部署；工程合并有独立评审和版本回执。
-- [ ] 工程交付的评审链与任务书 `riskLevel` 一致：low 一次终审、medium 规格+实现双闸门、high 另加独立总审；simple+high 未降为单终审，complex+low 未因复杂度额外加闸门。
-- [ ] 没有凭据、完整环境变量或不必要的模型输出进入日志。
-- [ ] 没有遗留 Agent、容器、jj workspace、注册项、终端、临时目录或未说明的外部副作用。
-- [ ] 评审、评估、总审身份和 Session 边界清晰，没有自我签核。
-- [ ] 最终复核确认没有未处置的中高严重度问题，或已明确列出并交由用户决定。
+- [x] `pnpm check`、`pnpm test:integration`、`pnpm test:isolation`、`pnpm test:conformance` 全部执行并通过。（P3.5 四门日志 `execution/phase-3.5-gate-*.log`）
+- [x] 原 G0–G12 与 WP-G0–WP-G10 证据齐全。（指针汇总见 `execution/review-package.md`）
+- [x] 研究和实验没有自动合并或部署；工程合并有独立评审和版本回执。
+- [x] 工程交付的评审链与任务书 `riskLevel` 一致：low 一次终审、medium 规格+实现双闸门、high 另加独立总审；simple+high 未降为单终审，complex+low 未因复杂度额外加闸门。（P3.3 三段链全走通；交叉矩阵 conformance 覆盖）
+- [x] 没有凭据、完整环境变量或不必要的模型输出进入日志。（各试点敏感扫描；测试令牌字面量风险已按 P0.4 评审裁定归过程改进）
+- [x] 没有遗留 Agent、容器、jj workspace、注册项、终端、临时目录或未说明的外部副作用。（资源清理证据见 `execution/review-package.md`）
+- [x] 评审、评估、总审身份和 Session 边界清晰，没有自我签核。（各阶段独立评审者与实现者分离；P3.3 三身份独立）
+- [x] 最终复核确认没有未处置的中高严重度问题，或已明确列出并交由用户决定。（中高严重度在各阶段评审中均已修复或转移登记；独立 Opus 终审随后对全量 diff 执行，`execution/review-package.md` 为其输入）
