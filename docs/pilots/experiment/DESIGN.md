@@ -168,7 +168,8 @@ failureClass 枚举（完整分母的一部分，缺答/降级不静默丢弃）
 
 分析报告（recordReport 落证）固定节：元信息（taskId/臂/judgeId/contentHash/
 设计指针）→ 五指标两臂汇总表（judge 全量输出 + 臂级确定性切片 + 配对差）→
-逐 case 配对表（每 case × 臂：attempt 数/outcome/envelope 摘要）→ 失败清单
+逐 case 配对表（每 case × 臂：attempt 数/outcome/envelope 摘要）→ 逐臂载体
+分布与平衡核对表（口径见本节下方冻结段）→ 失败清单
 全量 → 分母声明（每指标四分类）→ 不确定性与局限 → 阴性结果 → 决定建议。
 
 臂级切片呈现口径（冻结，防缺答悄悄压缩均值样本）：臂级切片必须逐臂给出
