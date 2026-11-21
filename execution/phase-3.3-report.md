@@ -1,40 +1,58 @@
 # Phase 3.3（P3.3）实施报告 —— 工程交付试点（submit 重放 manifest 一致性门）
 
-- **Status**: SPEC_DONE（规格阶段完成，**待独立规格评审 READY**；评审通过前不进入 deepseek 实现）
+- **Status**: IMPL_DONE（规格 APPROVE + 实现/测试完成并亲自复核；**等 Codex 实现评审**，评审前不合并、不部署）
 - **选题**: 控制器从候选表确认 **M2 submit 重放 manifest 漂移**（transfer-registry 登记项；不并选 R1/M3）
-- **档位声明**: riskLevel=high × complexity=simple——simple+high 不降档，走「规格评审 → 实现评审 → 独立总审」三段链；本试点即 P2.3 review-gates 首个真实消费者
-- **产物根**: `docs/pilots/engineering/m2-submit-replay/`（ADR / 计划 / 基线取证 / 回执）
-- **旧文本**: 本文件覆盖旧 T3.3 报告（合并/归档/清理，commit febf1d5），旧内容由 `execution/phase-3.3-report.t33-legacy.md` 保留，未删除（ convention 同 P3.1）
-
-## 规格阶段交付物
-
-1. `evidence/baseline.md` — 基线取证：前置重放分支（`src/services/submissions.ts:355-379`）与 raced UNIQUE 分支（`:445-459`）返回幂等回执前均不比对入参 `evidenceManifest` 与行内 `dev_evidence_manifest_hash`（锚点 `:434`）；前者在 ACTIVE/CHANGES_REQUESTED 下以入参清单再写 submit 事件（`:362-371`），事件载荷与锚点静默分叉；既有语义钉 `test/unit/reviews/submissions.test.ts:75/:287/:363` 逐字保持。
-2. `adr-0001-replay-manifest-gate.md` — 决定记录：两重放分支以 `sha256Hex(canonicalJson(input.evidenceManifest))` 比对行内哈希，不一致 `E_REQUEST_INVALID` 失败关闭；**两分支时序承诺不对称**（KIMI R1 修订：raced 分支位于首提 INSERT 的 catch 内，本请求 `:435` 事件已提交不可撤回，raced 守卫价值为漂移显形而非阻止，禁止前移）；哈希级比对不做条目 diff；不新增错误码、无迁移、守卫自身零 DB 副作用。
-3. `plan.md` — T2 实现（仅 `src/services/submissions.ts`，守卫锚点行号钉死）+ T3 测试（与 T2 同提交；三例：同 manifest 放行/拒对照、前置重放异 manifest 三不变量、守卫函数零副作用单测）+ T4 Codex 实现评审（含「未删除/补偿 `:435` 已提交事件」核验点）+ T5 独立总审 + T6 合并清理。
-4. `receipts/` — KIMI 方案段真实模型回执（指令原文、原始信封、结果文本、摘要）。
-
-## KIMI 方案段回执（如实披露）
-
-- 载体：headless 子进程（P3.1 先例回落形态）`claude --settings ~/.cenv/kimi.json -p … --output-format json --allowedTools Read`（只读，无文件写入）；exit=0，5 turns，335.8s。
-- **实际 wire 模型：`k3.1-pro[1m]`**（kimi.json profile 将 opus 层路由至 k3.1-pro，sonnet/haiku 层为 kimi-for-coding；经 api.kimi.com/coding）。仍为 Kimi 通道真实模型，但与「kimi-for-coding」字面预期不同，显式记录不粉饰。用量：in 26328 / out 10216 tokens。
-- 裁定：**CONDITIONAL READY**——认可失败关闭门、否定「不改更对」；R1（raced 时序承诺物理不可达须降级）/R2（验收 3 口径拆分）/R3（raced SELECT 增补列）全部采纳并已修订进 ADR/plan；越界扫描 5 点中「首提路径改动」「删除/补偿已提交事件（篡改账本）」为最高风险，已写入 T2 锚点钉与 T4 核验点。
+- **档位**: riskLevel=high × complexity=simple——simple+high 不降档，三段评审链（本试点即 P2.3 review-gates 首个真实消费者）
+- **产物根**: `docs/pilots/engineering/m2-submit-replay/`
+- **旧文本**: 本文件覆盖旧 T3.3 报告（合并/归档/清理，febf1d5），旧内容由 `execution/phase-3.3-report.t33-legacy.md` 保留（convention 同 P3.1）
 
 ## 评审链状态
 
 | 段 | 身份 | 状态 |
 |---|---|---|
-| 规格评审 | 独立评审者（≠实现评审、≠总审） | **待派**（本报告+ADR+计划+KIMI 回执为对象） |
-| 实现评审 | deepseek 实现 + Codex 评审 | 未开始（规格 READY 后） |
+| 规格评审 | 独立评审者 | **APPROVE**（通过记录 e0e9a4e；两个 Minor 已处置：plan T3 用例 3 改为条件性说明+实证面声明；语义钉修正为四枚 `:75`/`:220`/`:287`+`:363` 子断言） |
+| 实现 | deepseek 实现段（真实模型） | **完成**（本节） |
+| 实现评审 | Codex | **待派** |
 | 独立总审 | 第三身份（不可自我签核） | 未开始 |
 
-## 边界与纪律声明
+## 实现面（src/services/submissions.ts，唯一生产改动文件）
 
-- 本阶段零生产代码改动（`git diff` 仅 docs/receipts/报告）；T2 前不动 `src/` 与 `test/`。
-- 不切分支、不改写历史、不推送；真实模型调用全部留 receipts，缺答不编造。
-- 守卫落地前已受理的幂等回执不追溯；合并不自动部署（deployment_decision_pending 人工决定点逐字保持）。
+- 模块级导出纯守卫 `assertReplayManifestMatches(rowManifestHash, evidenceManifest, branch)`：`sha256Hex(canonicalJson(manifest))` 与行内哈希比对，不一致抛 `E_REQUEST_INVALID`，message 带分支标识（前置重放/raced 重放）；零 DB 访问、零事件、零状态副作用。
+- 前置重放分支（原 `:355-357`）：SELECT 增补 `dev_evidence_manifest_hash`，守卫位于命中判定后、补迁移与回执之前——先于一切副作用（阻止语义）。
+- raced UNIQUE 分支（原 `:451-453`）：raced SELECT 同步增补该列，守卫位于 catch 内行命中后、return 之前——**未前移**；本请求 `:435` 首提事件已提交不可撤回，此守卫价值为漂移显形（ADR-0001 不对称时序承诺，KIMI R1 修订口径）。
+- 首提路径（迁移/哈希计算/INSERT 列序）、review-submit 比对、表结构、错误码枚举逐字未动。
 
-## Concerns（供规格评审重点核对）
+## 测试面（test/unit/reviews/submissions.test.ts，唯一测试改动文件）
 
-1. KIMI R1 修订后两分支承诺不对称（前置=阻止，raced=显形）——规格评审须独立核对该不对称是否如实反映了 `:435` 事务边界，而非对缺陷的妥协式描述。
-2. 实际 wire 模型为 k3.1-pro[1m] 而非 kimi-for-coding——若评审认为方案段模型身份影响试点效度（KIMI 方案语义），这是升级控制器的问题，不由实现者自裁。
-3. raced 分支端到端不可确定性触发，其守卫正确性依赖直接单测——若规格评审认为覆盖不足，需要在 T3 增补形态（如对 raced 路径做受控注入），请在规格段提出而非实现段返工。
+新增三例，与 plan T3 逐条对应：
+
+1. 同 manifest 前置重放：幂等回执 `deepEqual` 逐字钉 + 状态钉，与用例 2 构成放行/拒绝对照；
+2. 异 manifest 前置重放：`E_REQUEST_INVALID`（message 含「前置重放」），先取基线计数再断言三不变量——tasks.status / submit 事件数 / submissions 行数均不动；
+3. 守卫直接单测：同哈希放行（两分支）/ 异哈希抛错带分支标识 / NULL 行内哈希失败关闭钉 / 守卫零 DB 副作用（三表计数为零）。
+
+**无 raced 端到端伪造实证**（该路径不可确定性触发；实证面 = 守卫单测 + T4 对守卫锚点未前移的接线核验，规格评审 Minor-1 口径）。既有语义钉四枚 `:75`/`:220`/`:287`（含 `:363` IN_REVIEW 子断言）逐字绿。
+
+## 验证门（编排层亲自跑，非转述实现者）
+
+| 门 | 结果 |
+|---|---|
+| `pnpm check`（typecheck + 全量单测） | 绿；473 = 472 过 + 1 skip（既有「无 nix 宿主」）+ 0 失败 |
+| `pnpm test:isolation` | 38/38（实现者未跑，编排层补跑闭环） |
+| `pnpm test:conformance` | 11/11 |
+| `pnpm test:integration` | 105/105 |
+
+## 真实模型回执（两段均如实披露，见 receipts/）
+
+- KIMI 方案段：headless `claude --settings ~/.cenv/kimi.json`；**实际 wire 模型 k3.1-pro[1m]**（profile opus 层路由，非 kimi-for-coding）；in 26328/out 10216；裁定 CONDITIONAL READY，R1/R2/R3 全部采纳修订。
+- deepseek 实现段：headless `claude --settings ~/.cenv/local.json`；**实际 wire 模型 deepseek-v4.1-flash[1m]**（本地中继，P3.2 同臂通道）；in 70051/out 37172，costUSD 2.180483，43 turns；自报计数与编排层复核一致。
+
+## 历史通知处置
+
+team-lead 转交 Orca 通知「gov T3.3 集成测试自然完成」（task_5829735f0d1c）：判定为 legacy T3.3 历史通知，仅记录——当前 P3.3 未在 gov 声明任何任务，措辞只匹配旧 T3.3 集成面，不进 M2 分母、不重开旧阶段。记录：`receipts/legacy-t33-notice-disposition-20261121.md`。
+
+## Concerns（供 Codex 实现评审）
+
+1. NULL 行内哈希失败关闭分支：`dev_evidence_manifest_hash` 列 schema 可空（migrations.ts:74 无 NOT NULL），现行写入路径恒非空——NULL 分支属防御性失败关闭且已单测钉住；请评审终裁其为合理防御还是该简化的死路径。
+2. `driveToChangesRequested` 测试助手：文件内私有，复用 makeReviewService 公共服务路径驱动 ACTIVE→CHANGES_REQUESTED，未改任何共享夹具；请评审确认其复用方式无隐藏状态泄漏。
+3. raced 分支守卫只能靠直接单测 + 锚点接线核验兜底（无端到端实证面，规格段已裁定接受此口径）；若评审认为不足，升级路径是规格段增补而非实现段返工。
+4. KIMI 方案段 wire 模型为 k3.1-pro[1m] 而非 kimi-for-coding——终审如对「KIMI 方案」效度有异议，属控制器事项，实现者不裁。

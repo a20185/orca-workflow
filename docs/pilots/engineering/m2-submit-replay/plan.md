@@ -42,12 +42,18 @@
   2. 前置重放分支异 manifest：首提后同 claim+commit、异 manifest 再
      submit → `E_REQUEST_INVALID`；先记录首提后基线计数，再断言
      tasks.status / submit 事件数 / submissions 行数三不变量；
-  3. raced 分支守卫（KIMI R2 口径）：公共守卫函数直接单测——同 hash
-     放行 / 异 hash 抛 `E_REQUEST_INVALID`（message 带分支标识）/
-     守卫自身零 DB 副作用；raced 端到端仅断言「不返回幂等回执 +
-     submissions 行数不变」，不断言 submit 事件数与 tasks.status
-     （`:435` 首提既有时序，非守卫缺陷）。
-- Gate：三例全过；既有重放四例（`:75`/`:287`/`:363` 等）逐字绿；
+  3. raced 分支守卫（KIMI R2 口径 + 规格评审 Minor-1 处置）：实证面为
+     两分支共用的模块级纯守卫单测——同 hash 放行 / 异 hash 抛
+     `E_REQUEST_INVALID`（message 带分支标识）/ 守卫自身零 DB 副作用。
+     **条件性说明（非已执行实证）**：raced 端到端理论上仅断言「不返回
+     幂等回执 + submissions 行数不变」，但该路径当前无法确定性触发
+     （不经公共路径可达），不得把该端到端断言写成已执行证据；其正确性
+     证据 = 本用例守卫单测 + T4 评审对「守卫锚点未前移（catch 内
+     `:454` 后、`:455` 前）」的接线核验。不断言 submit 事件数与
+     tasks.status（`:435` 首提既有时序，非守卫缺陷）。
+- Gate：三例全过；既有重放语义钉四例——`:75`（同 claim 同 commit 幂
+  等）、`:220`（同 requestId 信封级重放不重执行）、`:287`（发现 P 补迁
+  移，含 `:363` IN_REVIEW 子断言）——逐字绿；
   `pnpm check` 全绿
 
 ## T4 实现评审（Codex）

@@ -1,0 +1,35 @@
+你是 P3.3 工程交付试点的 deepseek 实现段（三段链第二段之实现；规格已独立评审 APPROVE）。你的输出将原样落 receipts。禁止伪造测试或评审结论。
+
+## 必读（先全部读完再动手）
+
+1. docs/pilots/engineering/m2-submit-replay/adr-0001-replay-manifest-gate.md（决定与边界，逐字遵守）
+2. docs/pilots/engineering/m2-submit-replay/plan.md 的 T2/T3 节（锚点行号已钉死）
+3. docs/pilots/engineering/m2-submit-replay/evidence/baseline.md
+4. src/services/submissions.ts 全文（重点 330-470 行）
+5. test/unit/reviews/submissions.test.ts 全文（复制其夹具风格）
+
+## 任务（严格在 Files 边界内）
+
+只允许修改两个文件：src/services/submissions.ts、test/unit/reviews/submissions.test.ts。禁止碰其他任何文件。
+
+实现（plan T2）：
+- 在 submissions.ts 增加模块级守卫函数（同文件，不新增分层、不导出到服务层外）：入参为行内哈希与入参 manifest，计算 sha256Hex(canonicalJson(manifest)) 与行内哈希比对，一致返回 void，不一致抛 GovError('E_REQUEST_INVALID', …)，message 文本须带分支来源标识（前置重放 / raced 重放）。
+- 前置重放分支（:355-357）：SELECT 增补 dev_evidence_manifest_hash 列；守卫调用位于命中判定后、:360-371 补迁移与 :372-379 回执之前。
+- raced UNIQUE 分支（:445-459）：raced SELECT（:451-453）同步增补该列；守卫位于 catch 内行命中后、return 之前。
+- 禁止：把 raced 守卫前移进 try 块或 :435 之前；改动首提路径（:420-449 的迁移、哈希计算、INSERT 列序逐字不动）；新增错误码/新表/新列/新事件；守卫写任何事件或改状态；条目级内容 diff。
+
+测试（plan T3，与实现同一工作树）：
+- 用例 1：前置重放同 manifest 回归钉——首提后同 claim+commit、同 manifest 再 submit，幂等回执逐字不破；与用例 2 构成放行/拒绝对照。
+- 用例 2：前置重放异 manifest——首提后同 claim+commit、异 manifest 再 submit → E_REQUEST_INVALID；先记录首提后基线计数，断言 tasks.status、submit 事件数、submissions 行数三不变量。
+- 用例 3：守卫函数直接单测——同 hash 放行 / 异 hash 抛 E_REQUEST_INVALID 且 message 带分支标识 / 守卫自身零 DB 副作用。不得写 raced 端到端实证（该路径不可确定性触发，写成了就是伪造）。
+
+## 验证（必须亲自跑并把原文贴进输出）
+
+1. node --test --test-reporter=spec test/unit/reviews/submissions.test.ts
+2. pnpm typecheck
+
+不得运行 git 任何写命令（add/commit 由编排层做）。
+
+## 输出格式（末条消息，紧凑 JSON）
+
+{"changedFiles":[...],"guardFunction":"...","unitTest":"通过数/总数 + 新增三例名","typecheck":"pass|fail","deviations":[...]}

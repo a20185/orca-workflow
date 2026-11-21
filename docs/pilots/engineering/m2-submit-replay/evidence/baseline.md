@@ -34,14 +34,16 @@ review-submit 的 artifact 哈希比对），行内只存清单哈希**——行
 索引（pre-check 与 INSERT 之间的并发窗口）时，查 raced 行并返回幂等
 回执——同样**无任何 manifest 比对**，漂移入口与缺陷点 1 对称。
 
-## 四、既有语义钉（实现不得破坏）
+## 四、既有语义钉（四枚，实现不得破坏）
 
 `test/unit/reviews/submissions.test.ts`：
 
 - `:75`「同 claim 同 commit 幂等返回原回执，不重复建行」；
+- `:220`「同 requestId 信封级重放：原样回放，不重执行」（入参与首提
+  逐字相同，守卫按构造放行，其行为不得被本次改动改变）；
 - `:287`「发现 P：CHANGES_REQUESTED 下重交同 commit——重放补跑 submit
   迁移，回执与终态一致」（`:355` 分支补迁移语义的存在理由）；
-- `:363` 起 IN_REVIEW 下重交如实回执 DB 实况。
+- `:363`（`:287` 内子断言）IN_REVIEW 下重交如实回执 DB 实况。
 
 即：**同 manifest 的重放行为逐字保持**；本次只新增「异 manifest 拒绝」
 这一条失败关闭路径。

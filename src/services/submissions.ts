@@ -53,6 +53,37 @@ export function canonicalJson(value: unknown): string {
   return JSON.stringify(sortKeysDeep(value));
 }
 
+/** 重放分支来源：仅用于从守卫错误信息区分路径，不参与判定。 */
+export type ReplayBranch = 'pre-check' | 'raced';
+
+const REPLAY_BRANCH_LABEL: Record<ReplayBranch, string> = {
+  'pre-check': '前置重放',
+  raced: 'raced 重放',
+};
+
+/**
+ * 重放幂等回执前的清单一致性守卫（ADR-0001）：入参清单的 canonical sha256 必须
+ * 与既有行的 dev_evidence_manifest_hash 一致，否则失败关闭——重放事件载荷
+ * （review-submit 的清单来源）与行内锚点静默分叉是 M2 登记的缺陷。纯函数，
+ * 不读写 DB；两分支共用同一实现（raced 分支无法经公共路径确定性触发，只能
+ * 直接单测本函数）。
+ */
+export function assertReplayManifestMatches(
+  rowManifestHash: string | null,
+  evidenceManifest: readonly EvidenceItem[],
+  branch: ReplayBranch,
+): void {
+  const inputHash = sha256Hex(canonicalJson(evidenceManifest));
+  if (rowManifestHash === inputHash) {
+    return;
+  }
+  const detail = rowManifestHash === null ? '行内清单哈希缺失' : `行内 ${rowManifestHash}, 入参 ${inputHash}`;
+  throw new GovError(
+    'E_REQUEST_INVALID',
+    `submit 重放清单与行内锚点不一致(${REPLAY_BRANCH_LABEL[branch]}，${detail})`,
+  );
+}
+
 export function recordTaskEvent(
   db: DatabaseSync,
   taskId: string,
@@ -352,9 +383,17 @@ export function createSubmissionService(deps: SubmissionServiceDeps): Submission
     // 状态门拒绝，退回→返工→同版本重送回路在入口三连死。重放先查当前状态：
     // 状态机允许 submit 则照常迁移；不适用（已在评审/终态）时回执如实报 DB 实况。
     const existing = db
-      .prepare('SELECT submission_id, tree_id, created_at FROM submissions WHERE claim_id = ? AND commit_id = ?')
+      .prepare(
+        'SELECT submission_id, tree_id, dev_evidence_manifest_hash, created_at FROM submissions WHERE claim_id = ? AND commit_id = ?',
+      )
       .get(input.claimId, snap.commitId);
     if (existing !== undefined) {
+      // 守卫先于一切副作用：补迁移事件与回执返回都在其后。
+      assertReplayManifestMatches(
+        existing.dev_evidence_manifest_hash === null ? null : String(existing.dev_evidence_manifest_hash),
+        input.evidenceManifest,
+        'pre-check',
+      );
       const submissionId = String(existing.submission_id);
       const current = String(task.status);
       if (current === 'ACTIVE' || current === 'CHANGES_REQUESTED') {
@@ -449,9 +488,18 @@ export function createSubmissionService(deps: SubmissionServiceDeps): Submission
     } catch (err) {
       if (errorMessage(err).includes('UNIQUE')) {
         const raced = db
-          .prepare('SELECT submission_id, tree_id FROM submissions WHERE claim_id = ? AND commit_id = ?')
+          .prepare(
+            'SELECT submission_id, tree_id, dev_evidence_manifest_hash FROM submissions WHERE claim_id = ? AND commit_id = ?',
+          )
           .get(input.claimId, snap.commitId);
         if (raced !== undefined) {
+          // 时序不对称（ADR-0001）：本请求的 submit 事件与迁移已随 :435 首提路径
+          // 提交，不可撤；此处的价值是把漂移显形时点提前到 submit 现场。
+          assertReplayManifestMatches(
+            raced.dev_evidence_manifest_hash === null ? null : String(raced.dev_evidence_manifest_hash),
+            input.evidenceManifest,
+            'raced',
+          );
           return {
             taskId: input.taskId,
             submissionId: String(raced.submission_id),

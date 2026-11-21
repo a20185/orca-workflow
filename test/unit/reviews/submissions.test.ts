@@ -5,7 +5,12 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { GovError } from '../../../src/domain/errors.ts';
-import { isSubmitAccepted } from '../../../src/services/submissions.ts';
+import {
+  assertReplayManifestMatches,
+  canonicalJson,
+  isSubmitAccepted,
+  sha256Hex,
+} from '../../../src/services/submissions.ts';
 import type { TokenInfo } from '../../../src/auth.ts';
 import {
   beginOperation,
@@ -29,6 +34,32 @@ import {
 } from './testing.ts';
 
 const SESSION = 'cap-exec-1';
+
+/** 首提后走一轮退回：建评审 → 接受 → changes_requested，任务落到 CHANGES_REQUESTED。 */
+async function driveToChangesRequested(h: ReviewHost, task: { readonly taskId: string }): Promise<void> {
+  const reviews = makeReviewService(h);
+  const session = await reviews.onMergeReady({ taskId: task.taskId, session: 'gov-poll' });
+  await reviews.reviewAccept({
+    taskId: task.taskId,
+    reviewId: session.reviewId,
+    tokenReviewId: session.reviewId,
+    session: session.reviewerCapabilityId ?? 'reviewer',
+  });
+  await reviews.reviewSubmit({
+    taskId: task.taskId,
+    reviewId: session.reviewId,
+    tokenReviewId: session.reviewId,
+    session: session.reviewerCapabilityId ?? 'reviewer',
+    payload: {
+      verdict: 'changes_requested',
+      reasonClass: 'code',
+      findings: [{ severity: 'medium', note: '首轮回退', disposition: 'OPEN' }],
+      evidence: [{ criterionId: 'cmd-1', exitCode: 1 }],
+      reportRef: 'gov-test://reject-drift',
+    },
+  });
+  assert.equal(taskStatus(h, task.taskId), 'CHANGES_REQUESTED');
+}
 
 test('submit 成功全链：submissions 行 + manifest 哈希 + submit 事件（commitId/treeId/清单）+ REVIEW_REQUESTED', async () => {
   const h = createReviewHost();
@@ -279,6 +310,140 @@ test('submit 回执幂等重放（同 requestId）：信封第二次调用原样
     assert.equal(ops?.kind, 'submit');
     const submissions = h.db.prepare('SELECT COUNT(*) AS c FROM submissions').get();
     assert.equal(Number(submissions?.c), 1, '重放不得产生第二行提交');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('submit 重放清单一致门（同 manifest）：前置重放分支放行，幂等回执逐字不破', async () => {
+  const h = createReviewHost();
+  try {
+    const task = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-unit-manifest-same' }));
+    const service = makeSubmissionService(h);
+    const first = await service.submit({
+      taskId: task.taskId,
+      claimId: task.claimId,
+      tokenClaimId: task.claimId,
+      session: SESSION,
+      evidenceManifest: defaultManifest(),
+    });
+    if (!isSubmitAccepted(first)) {
+      throw new Error(`submit 应被受理: ${JSON.stringify(first)}`);
+    }
+    await driveToChangesRequested(h, task);
+
+    // 同 claim+commit、同 manifest：守卫放行，发现 P 的补迁移语义原样生效。
+    const replay = await service.submit({
+      taskId: task.taskId,
+      claimId: task.claimId,
+      tokenClaimId: task.claimId,
+      session: SESSION,
+      evidenceManifest: defaultManifest(),
+    });
+    if (!isSubmitAccepted(replay)) {
+      throw new Error(`同清单重放应幂等受理: ${JSON.stringify(replay)}`);
+    }
+    assert.deepEqual(replay, {
+      taskId: task.taskId,
+      submissionId: first.submissionId,
+      claimId: task.claimId,
+      commitId: first.commitId,
+      treeId: first.treeId,
+      taskStatus: 'REVIEW_REQUESTED',
+      idempotentReplay: true,
+    });
+    assert.equal(taskStatus(h, task.taskId), 'REVIEW_REQUESTED');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('submit 重放清单一致门（异 manifest）：前置重放分支 E_REQUEST_INVALID，三不变量不动', async () => {
+  const h = createReviewHost();
+  try {
+    const task = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-unit-manifest-drift' }));
+    const service = makeSubmissionService(h);
+    const first = await service.submit({
+      taskId: task.taskId,
+      claimId: task.claimId,
+      tokenClaimId: task.claimId,
+      session: SESSION,
+      evidenceManifest: defaultManifest(),
+    });
+    if (!isSubmitAccepted(first)) {
+      throw new Error(`submit 应被受理: ${JSON.stringify(first)}`);
+    }
+    await driveToChangesRequested(h, task);
+
+    // 首提后基线计数：异 manifest 重放不得再写补迁移事件/新增提交行。
+    const baselineStatus = taskStatus(h, task.taskId);
+    const baselineSubmitEvents = h.db
+      .prepare('SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = ?')
+      .get(task.taskId, 'submit');
+    const baselineSubmissions = h.db
+      .prepare('SELECT COUNT(*) AS c FROM submissions WHERE claim_id = ?')
+      .get(task.claimId);
+    assert.equal(Number(baselineSubmitEvents?.c), 1);
+    assert.equal(Number(baselineSubmissions?.c), 1);
+
+    await expectGovError(
+      service.submit({
+        taskId: task.taskId,
+        claimId: task.claimId,
+        tokenClaimId: task.claimId,
+        session: SESSION,
+        evidenceManifest: [{ criterionId: 'cmd-1', exitCode: 0 }, { criterionId: 'art-1', artifactHash: 'hash-other' }],
+      }),
+      'E_REQUEST_INVALID',
+      '前置重放',
+    );
+
+    assert.equal(taskStatus(h, task.taskId), baselineStatus, '守卫拒绝不得改变任务状态');
+    const afterSubmitEvents = h.db
+      .prepare('SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = ?')
+      .get(task.taskId, 'submit');
+    assert.equal(Number(afterSubmitEvents?.c), Number(baselineSubmitEvents?.c), '守卫拒绝不得写入重放 submit 事件');
+    const afterSubmissions = h.db
+      .prepare('SELECT COUNT(*) AS c FROM submissions WHERE claim_id = ?')
+      .get(task.claimId);
+    assert.equal(Number(afterSubmissions?.c), Number(baselineSubmissions?.c), '守卫拒绝不得新增提交行');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('重放清单守卫单测：同哈希放行 / 异哈希 E_REQUEST_INVALID 带分支标识 / 自身零 DB 副作用', async () => {
+  const h = createReviewHost();
+  try {
+    const manifest = defaultManifest();
+    const rowHash = sha256Hex(canonicalJson(manifest));
+    const drifted = [{ criterionId: 'cmd-1', exitCode: 1 }];
+
+    assert.equal(assertReplayManifestMatches(rowHash, manifest, 'pre-check'), undefined, '同哈希放行');
+    assert.equal(assertReplayManifestMatches(rowHash, manifest, 'raced'), undefined, '同哈希放行（raced 分支）');
+
+    await expectGovError(
+      Promise.resolve().then(() => assertReplayManifestMatches(rowHash, drifted, 'pre-check')),
+      'E_REQUEST_INVALID',
+      '前置重放',
+    );
+    await expectGovError(
+      Promise.resolve().then(() => assertReplayManifestMatches(rowHash, drifted, 'raced')),
+      'E_REQUEST_INVALID',
+      'raced 重放',
+    );
+    // 行内哈希缺失（历史行）同样失败关闭，不放行无锚点重放。
+    await expectGovError(
+      Promise.resolve().then(() => assertReplayManifestMatches(null, manifest, 'pre-check')),
+      'E_REQUEST_INVALID',
+      '前置重放',
+    );
+
+    // 守卫入参不含 db、不写任何表：三类计数全程为零。
+    for (const table of ['tasks', 'events', 'submissions'] as const) {
+      const count = h.db.prepare(`SELECT COUNT(*) AS c FROM ${table}`).get();
+      assert.equal(Number(count?.c), 0, `守卫不得写入 ${table}`);
+    }
   } finally {
     h.dispose();
   }
