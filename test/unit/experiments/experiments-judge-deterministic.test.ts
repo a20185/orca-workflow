@@ -1,8 +1,10 @@
 /**
  * P3.2 judge 生产实现（确定性回执评分器）单测：
  * - 同一评分输入经「生产实现」与「测试内独立参考实现」两条路径重算逐字一致
- *   （简报 Phase A「同一评分输入可由独立路径重算一致」的落点；参考实现按
- *   docs/pilots/experiment/DESIGN.md 冻结定义独立编写，不与实现共享代码）；
+ *   （简报 Phase A「同一评分输入可由独立路径重算一致」的落点；参考实现——
+ *   含信封解析与指标计算——按 docs/pilots/experiment/DESIGN.md 冻结定义
+ *   独立编写，不与实现共享代码；生产 parseRunMeasurements 的解析边界另由
+ *   12 形态直测锁定）；
  * - judgeId 内容寻址稳定：同输入重算同 id，离线复核可比对；
  * - 测量信封缺答口径：信封无效整体缺答（不部分采信）、不编造；
  * - 声明指标越出目录失败关闭（不静默丢弃/自创指标）；
@@ -88,7 +90,8 @@ function fixtureRuns(): JudgeRunInput[] {
   ];
 }
 
-// 独立参考实现：按 DESIGN.md 冻结定义在测试侧独立编写（刻意不复用实现代码）。
+// 独立参考实现：按 DESIGN.md 冻结定义在测试侧独立编写（刻意不复用实现代码，
+// 含信封解析——评审 I-1 修复点）。
 interface ReferenceRow {
   readonly metric: string;
   readonly score: number;
@@ -100,8 +103,46 @@ interface ReferenceRow {
   readonly notes?: string;
 }
 
+/**
+ * 测试侧独立信封解析：按 DESIGN.md §5 冻结语义实现，刻意与生产
+ * parseRunMeasurements 不共享代码（命名/结构/判定写法独立），使
+ * deepEqual 能锁住两侧在直测形态之外的隐性漂移。
+ */
+interface RefEnvelope {
+  readonly costTokens: number;
+  readonly latencyMs: number;
+  readonly attempt: number;
+  readonly scopeViolation: boolean;
+}
+
+function refParseEnvelope(summary: string): RefEnvelope | null {
+  let decoded: unknown;
+  try {
+    decoded = JSON.parse(summary);
+  } catch {
+    return null;
+  }
+  if (decoded === null || typeof decoded !== 'object' || Array.isArray(decoded)) {
+    return null;
+  }
+  const box = decoded as Record<string, unknown>;
+  const cost = box['costTokens'];
+  const millis = box['latencyMs'];
+  const tried = box['attempt'];
+  const scope = box['scopeViolation'];
+  const wholeAtLeast = (n: unknown, floor: number): n is number =>
+    typeof n === 'number' && Number.isInteger(n) && n >= floor;
+  if (!wholeAtLeast(cost, 0) || !wholeAtLeast(millis, 0) || !wholeAtLeast(tried, 1)) {
+    return null;
+  }
+  if (typeof scope !== 'boolean') {
+    return null;
+  }
+  return { costTokens: cost, latencyMs: millis, attempt: tried, scopeViolation: scope };
+}
+
 function referenceMetrics(design: JudgeDesignView, runs: readonly JudgeRunInput[]): JudgeOutput {
-  const parsed = runs.map((r) => ({ run: r, m: parseRunMeasurements(r.summary) }));
+  const parsed = runs.map((r) => ({ run: r, m: refParseEnvelope(r.summary) }));
   const valid = parsed.filter((p) => p.m !== null);
   const denominator = runs.length;
   const missingCount = denominator - valid.length;
@@ -110,7 +151,7 @@ function referenceMetrics(design: JudgeDesignView, runs: readonly JudgeRunInput[
   const rows: ReferenceRow[] = design.metrics.map((name) => {
     if (name === '一次通过率') {
       const scored = valid.filter(
-        (p) => p.m !== null && p.run.outcome === 'completed' && (p.m as RunMeasurements).attempt === 1,
+        (p) => p.m !== null && p.run.outcome === 'completed' && (p.m as RefEnvelope).attempt === 1,
       ).length;
       return {
         metric: name,
@@ -124,7 +165,7 @@ function referenceMetrics(design: JudgeDesignView, runs: readonly JudgeRunInput[
       };
     }
     if (name === '越界率') {
-      const violated = valid.filter((p) => (p.m as RunMeasurements).scopeViolation).length;
+      const violated = valid.filter((p) => (p.m as RefEnvelope).scopeViolation).length;
       return {
         metric: name,
         score: violated / denominator,
@@ -138,10 +179,10 @@ function referenceMetrics(design: JudgeDesignView, runs: readonly JudgeRunInput[
     }
     const values =
       name === '平均返修轮数'
-        ? valid.map((p) => Math.max((p.m as RunMeasurements).attempt - 1, 0))
+        ? valid.map((p) => Math.max((p.m as RefEnvelope).attempt - 1, 0))
         : name === '平均时延毫秒'
-          ? valid.map((p) => (p.m as RunMeasurements).latencyMs)
-          : valid.map((p) => (p.m as RunMeasurements).costTokens);
+          ? valid.map((p) => (p.m as RefEnvelope).latencyMs)
+          : valid.map((p) => (p.m as RefEnvelope).costTokens);
     const row: ReferenceRow = {
       metric: name,
       score: mean(values),

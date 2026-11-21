@@ -89,7 +89,7 @@ case 验收质量核验（Phase A 已做，临时目录不进仓）：8 个 case
 |---|---|---|
 | `src/services/judge-deterministic.ts` | 保留 | 逐行对照 JudgePort/JudgeOutput 契约（judge.ts）：未知指标失败关闭（E_REQUEST_INVALID）、空分母拒绝、信封四字段全有或全无、四分类 scored+missing+degraded+failed≡denominator 在全部五指标上代数成立、judgeId 输入内容寻址使重放可逐字比对。均值类空样本 score=0+notes、`2^53` 精度注记均正确 |
 | `src/server.ts` 装配注入 | 保留 | 注入点/缺省失败关闭语义/导出理由注释与 P2.2 契约一致；「零 IO」注释表述过强（构造有 access/realpath 只读探测）→ 修正提交改准 |
-| `test/.../experiments-judge-deterministic.test.ts`（9 例） | 保留 | 独立参考实现与生产实现逐字 deepEqual 的重算验证成立；评分逻辑（五指标分类/均值/judgeId 公式）按 DESIGN.md 冻结定义独立重写，信封解析复用实现导出 parseRunMeasurements——该共享面由解析边界用例（12 种非法形态）与 c07 case 的题面级独立重述双锚定，非裸信任 |
+| `test/.../experiments-judge-deterministic.test.ts`（9 例） | 保留 | 独立参考实现与生产实现逐字 deepEqual 的重算验证成立；评分逻辑（五指标分类/均值/judgeId 公式）按 DESIGN.md 冻结定义独立重写，信封解析复用实现导出 parseRunMeasurements——该共享面由解析边界用例（12 种非法形态）与 c07 case 的题面级独立重述双锚定，非裸信任。**设计评审 Important-1 修整（本报告提交后落地）**：测试侧已内联独立信封解析 `refParseEnvelope`，参考实现与生产实现零代码共享，该共享面消除（见「提交」节修整提交与 DESIGN.md §11 记录-1） |
 | `test/unit/server/assembly.test.ts`（+1 装配锁定） | 保留 | 删注入即红的锁定测试；构造期断言面不触 daemon |
 | `docs/pilots/experiment/`（DESIGN/task-spec/8 case） | 保留（含一处勘正） | 接手者独立复算 8 套冻结测试计数（8/11/10/9/9/11/11/9=78）与 DESIGN 表一致（eb929f0 提交版已自行勘正同值）；参考解独立重写 78/78 全过、存根 78/78 全败（临时目录 /tmp，不进仓）；task-spec 逐字段过 experimentSpecSchema（gt- 前缀/budget 界/runRoot 临时区/artifactRoot 非临时区不嵌套） |
 | `execution/phase-3.2-report.md` | 保留＋修正 | 前任版本的验证主张（469+1skip、78/78）均经接手者独立复跑证实；基线行 b3a4657 过时（实际父 fc21d28）→ 本提交勘正；缺接手审查节 → 本节即补 |
@@ -133,8 +133,20 @@ case 验收质量核验（Phase A 已做，临时目录不进仓）：8 个 case
   experiment design`（前任实现者 12:05:59 自行完成；只含 Phase A 相关文件——
   src 接线 2 件、测试 2 件、docs/pilots/experiment/ 全量、本报告、
   transfer-registry 一项勾选；P3.1/P0.6 产物零纳入）。
-- 接手修正：本提交（p3-2-implementer-2）——报告基线行勘正（实际父 fc21d28）、
+- 接手修正：`80db3a0`（p3-2-implementer-2）——报告基线行勘正（实际父 fc21d28）、
   补「接手审查结论」节、server.ts/装配测试「零 IO」注释改准（构造有
   access/realpath 只读探测）、DESIGN.md 状态行更新为冻结候选。简报字面
   「一次提交」与实际两提交的偏差：第二提交仅做事实准确性修正与控制器明令
   要求的接手审查记录，P3.1 7f71f1b 同型先例，不返工主体。
+- 设计评审修整：本提交（依据 `execution/phase-3.2-design-review.md`，verdict
+  APPROVE_WITH_CONCERNS 0C/3I/3M——I-3 为评审追加项）——Important-1：测试内联
+  独立信封解析 `refParseEnvelope`，参考实现与生产实现零代码共享；Important-2：
+  DESIGN §7 臂级切片呈现口径冻结（逐臂有效信封数/missing 数/缺答率与臂级均值
+  同表）；Important-3：DESIGN §6 runs.jsonl 增 `carrier` 枚举
+  （dispatchRun-workerStart / driver-headless-fallback）+ dispatchRun 失败
+  回执随 receipts 保留，§7 增逐臂载体分布与平衡核对表（臂 × carrier ×
+  outcome + 逐 case 载体列项 + 混淆显形规则），信封与 judge 指标零改动；
+  Minor-1/2/3：§8 评估者改独立评审通道（模型由控制器指派）、§5 重算键序
+  注记、§7 配对表 attempt × runId `a<N>` 对账列。修整记录见 DESIGN.md §11；
+  只动测试 1 件 + DESIGN.md + 本报告，不纳入其他阶段文件；修后复跑
+  judge-deterministic 套件 9/9 绿。

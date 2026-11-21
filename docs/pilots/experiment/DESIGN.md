@@ -72,7 +72,8 @@ P3.1 驱动模式：gov 服务 API 为唯一治理面 + 回执账本 + 独立核
    物化；锁设计载荷与本设计 §2 逐字一致）。
 2. 每次尝试 = 一个 runId（`<caseId>-<armId>-a<attempt>`），派发经服务
    `dispatchRun`（beforeRun 准入，账本/事件真源）；workerStart 载体不可用时
-   回落 driver 侧 headless 子进程（同通道同纪律），回落事实记入回执。
+   回落 driver 侧 headless 子进程（同通道同纪律），实际载体如实记入回执的
+   `carrier` 字段（枚举与记录纪律见 §6）。
 3. 模型在工作区内实现 `src/solution.ts`（题面见其 `spec.md`）；时限
    maxRunSeconds，超时按服务 `stopRun` 收口。
 4. 收尾核验（driver 确定性执行）：
@@ -115,7 +116,9 @@ completed 的运行（带 `outcome=` 原因）；failureClass 细分见 §6 失�
 
 **可重算性**：judgeId = `judge-det-<sha256(评分输入 JSON) 前 16 位>`（内容寻址）；
 离线复核 = 从证据库重放投影（collectJudgeRuns + 锁定设计）→ 重跑确定性评分器
-→ 比对 judgeId 与输出 contentHash。该闭环已有单测锁定
+→ 比对 judgeId 与输出 contentHash。重算必须使用 collectJudgeRuns 的投影键序
+（或按同一序列化重建）：judgeId 对 JSON 键序敏感，键序不同的重建投影会得出
+不同 judgeId。该闭环已有单测锁定
 （`test/unit/experiments/experiments-judge-deterministic.test.ts`）。
 
 ## 6. 分母与失败清单格式
@@ -129,11 +132,32 @@ completed 的运行（带 `outcome=` 原因）；failureClass 细分见 §6 失�
   "runId": "c04-deepseek-a2",
   "attempt": 2,
   "outcome": "completed",
+  "carrier": "driver-headless-fallback",
   "envelope": { "costTokens": 21000, "latencyMs": 240000, "attempt": 2, "scopeViolation": false },
   "failureClass": "none",
   "reason": ""
 }
 ```
+
+`carrier` 枚举（每尝试必填，如实记录实际派发载体——证明 headless 回落
+未被误记为 Orca 原生成功的唯一机器可读证据）：
+
+- `dispatchRun-workerStart`：经服务 dispatchRun 派发且 workerStart 确认
+  （Orca 原生载体）；
+- `driver-headless-fallback`：driver 侧 headless 子进程载体（P3.1 R2 回落
+  形态，workerStart 载体不可用/被拒时启用）。
+
+carrier 记录纪律：以**实际生效**的载体为准，不得按「预期路径」预填；窗口期
+内载体切换（如 R2 登记项修复使原生路径恢复可用）时，切换点前后的行分别
+如实记录，禁止回改历史行。
+
+dispatchRun 失败回执保留（冻结）：经 dispatchRun 路径但派发失败
+（确定性失败或超时→PARKED/UNCERTAIN，如 `E_ORCA_CALL_FAILED`、
+`run_start_timeout`）的尝试，同样落一行 runs.jsonl（carrier=
+`dispatchRun-workerStart`、outcome=`failed`/`aborted` 按实、无 envelope 字段、
+failureClass=`runner_crashed` 或 `quota_parked`），随 receipts 保留——派发面
+失败也是分母事实，且是载体可用性的直接证据，不得静默丢弃。driver 侧回落
+启动失败的行 carrier=`driver-headless-fallback`、failureClass 同口径。
 
 failureClass 枚举（完整分母的一部分，缺答/降级不静默丢弃）：
 `none` / `acceptance_failed`（测试有失败或 exit≠0）/ `scope_violation`
@@ -146,6 +170,25 @@ failureClass 枚举（完整分母的一部分，缺答/降级不静默丢弃）
 设计指针）→ 五指标两臂汇总表（judge 全量输出 + 臂级确定性切片 + 配对差）→
 逐 case 配对表（每 case × 臂：attempt 数/outcome/envelope 摘要）→ 失败清单
 全量 → 分母声明（每指标四分类）→ 不确定性与局限 → 阴性结果 → 决定建议。
+
+臂级切片呈现口径（冻结，防缺答悄悄压缩均值样本）：臂级切片必须逐臂给出
+**有效信封数 / missing 数 / 缺答率（envelope 缺失率），并与臂级均值同表呈现**
+——若两臂之一的用量读取失败率更高，其均值样本量缩小必须在同一表内显形，
+不得只报均值不报分母构成。judge 输出本身不带臂维度（冻结契约），本表是
+分析层对同一批确定性回执的确定性重算，中间产物随 receipts 留存。
+
+逐 case 配对表的对账列（冻结）：每行同时给出信封 `attempt` 与 runId 后缀
+`a<N>`，两者必须相等——driver 已生成 runId，交叉核对零成本，可防 driver bug
+静默污染「一次通过率」。
+
+逐臂载体分布与平衡核对表（冻结，防载体与臂混淆）：报告固定节增补「逐臂
+载体分布表」——按 臂 × carrier × outcome 给出尝试计数，并附逐 case 的
+载体列项（caseId × 臂 → carrier），使窗口期 carrier 切换点的两侧暴露
+逐字可见。平衡核对规则：carrier 不是本实验的主要变量，两臂 carrier 构成
+必须可比——若任臂的 carrier 构成与另一臂不一致（计数不等，或切换点两侧的
+臂暴露不均），报告必须在「不确定性与局限」节显形该混淆因素，且决定建议
+不得对该受混淆指标作干净归因（标注 confounded-by-carrier）。carrier 分布
+表与 runs.jsonl 逐行对账（Σ 表内计数 = 行数），中间产物随 receipts 留存。
 
 不确定性呈现（n=8，小样本，方法冻结）：
 
@@ -162,7 +205,8 @@ failureClass 枚举（完整分母的一部分，缺答/降级不静默丢弃）
 
 - 实验设计者：p3-2-implementer（Phase A 实现者，本文件作者）。
 - 运行驱动构建者：Phase B 实现者（建议由控制器另行指派，不与最终评估者同人）。
-- 最终评估者：控制器派出的独立评审（sonnet）+ 用户终审；实现者不自评。
+- 最终评估者：独立评审通道（模型由控制器按当时路由方针指派）+ 用户终审；
+  实现者不自评。
 - 独立 judge：确定性生产评分器（Phase A 已接线生产装配），与实现通道结构
   性分离（P2.2 只读投影契约）；任何人可经 §5 可重算路径独立复核。
 - 对抗复核执行面（本阶段不实际调用）：Codex 只读评审通道，输入 = 本设计冻结
@@ -185,3 +229,27 @@ failureClass 枚举（完整分母的一部分，缺答/降级不静默丢弃）
 3. 配额排窗把通道限额当一等约束（maxConcurrentRuns=1、连续故障停车写中断点）；
 4. judge 生产接线：Phase A 已完成（`src/services/judge-deterministic.ts` +
    `src/server.ts` 装配注入 + 9 例单测与装配锁定测试）。
+
+## 11. 评审修整记录（2026-11-21，依据 execution/phase-3.2-design-review.md）
+
+设计独立评审 verdict=APPROVE_WITH_CONCERNS（0C/2I/3M），本节记录修整落地，
+修完提交后由 design-reviewer 做 FIXES_VERIFIED：
+
+1. **Important-1**（独立参考实现不独立）：测试侧已内联独立信封解析
+   `refParseEnvelope`（`test/unit/experiments/experiments-judge-deterministic.ts`），
+   参考实现与生产实现零代码共享，「独立路径重算一致」声明坐实；生产
+   parseRunMeasurements 的解析边界仍由 12 形态直测锁定。
+2. **Important-2**（两臂缺答并列未冻结）：§7 固定节增补臂级切片呈现口径——
+   逐臂有效信封数/missing 数/缺答率与臂级均值同表呈现（本节上方「臂级切片
+   呈现口径」段）。
+3. **Minor-1**（§8 点名 sonnet）：最终评估者改为「独立评审通道（模型由
+   控制器按当时路由方针指派）」。
+4. **Minor-2**（judgeId 键序敏感）：§5 可重算性补注——重算必须使用
+   collectJudgeRuns 投影键序或同一序列化。
+5. **Minor-3**（attempt 对账）：§7 逐 case 配对表加对账列——信封 attempt 与
+   runId 后缀 `a<N>` 交叉核对。
+6. **Important-3**（载体不可证明，评审追加）：§6 runs.jsonl 增 `carrier` 枚举
+   字段（`dispatchRun-workerStart` / `driver-headless-fallback`），如实记录
+   实际派发载体，并冻结 dispatchRun 失败回执随 receipts 保留；§7 增「逐臂
+   载体分布与平衡核对表」（臂 × carrier × outcome 计数 + 逐 case 载体列项 +
+   混淆显形规则），防窗口期载体切换与臂混淆。信封与 judge 指标零改动。
