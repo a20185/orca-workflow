@@ -284,6 +284,51 @@ test('stopSource：卡住来源按 dispatch 停止 + PARKED；workerStop 失败�
   assert.equal(workflowStatus(h, taskId), 'PARKED');
 });
 
+test('在飞来源重复派发幂等：不新起 worker、不增 attempt（codex-loop iter1）', async () => {
+  const h = host();
+  const { taskId } = await setupCollectingTask(h, { taskId: 'gt-research-inflight' });
+  const first = await h.service().dispatchSource('cap-c', { taskId, sourceId: 'src-dup' });
+  assert.equal(first.status, 'DISPATCHED');
+  if (first.status !== 'DISPATCHED') {
+    assert.fail('首派应成功');
+  }
+  const workerStartsBefore = h.orca.workerStartCalls.length;
+  const again = await h.service().dispatchSource('cap-c', { taskId, sourceId: 'src-dup' });
+  assert.equal(again.status, 'DISPATCHED');
+  if (again.status !== 'DISPATCHED') {
+    assert.fail('重派应幂等 DISPATCHED');
+  }
+  assert.equal(again.replay, true);
+  assert.equal(again.dispatchId, first.dispatchId);
+  assert.equal(h.orca.workerStartCalls.length, workerStartsBefore, '不得新起采集 worker');
+  assert.equal(
+    h.db.prepare('SELECT COUNT(*) AS c FROM operations WHERE request_id = ?').get(`research:${taskId}:source:src-dup:2`)?.c,
+    0,
+    '不得新开 attempt=2 账本',
+  );
+});
+
+test('stopSource 受理 PARKED：预算停车后仍可停掉在飞来源（照实验侧 Minor C 先例扩受理）', async () => {
+  const h = host();
+  const { taskId } = await setupCollectingTask(h, {
+    taskId: 'gt-research-stop-parked',
+    maxSourceBytes: 2_000,
+  });
+  const dispatched = await h.service().dispatchSource('cap-c', { taskId, sourceId: 'src-park' });
+  assert.equal(dispatched.status, 'DISPATCHED');
+  // 字节超限把工作流推向 PARKED（recordSourceProgress 超限 parkForBudget 不停 worker）。
+  const cp = await h.service().recordSourceProgress('cap-e', { taskId, sourceId: 'src-park', bytes: 2_500 });
+  assert.equal(cp.status, 'PARKED');
+  assert.equal(workflowStatus(h, taskId), 'PARKED');
+  // PARKED 态 stopSource 不再被状态门拒绝：采集进程可停，收口幂等。
+  const stopped = await h.service().stopSource('cap-op', { taskId, sourceId: 'src-park', reason: 'source_stalled' });
+  assert.equal(stopped.status, 'PARKED');
+  if (dispatched.status === 'DISPATCHED') {
+    assert.deepEqual(h.orca.workerStopCalls, [dispatched.dispatchId], '真实调 workerStop 停掉在飞采集');
+  }
+  assert.equal(events(h, taskId, 'research_source_stopped')[0]?.['reason'], 'source_stalled');
+});
+
 // ---------------------------------------------------------------------------
 // 进度检查点与字节预算
 // ---------------------------------------------------------------------------

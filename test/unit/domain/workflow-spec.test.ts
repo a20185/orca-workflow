@@ -5,7 +5,7 @@
  */
 import { strict as assert } from 'node:assert';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import type { GovConfig } from '../../../src/config.ts';
 import { GovError, type GovErrorCode } from '../../../src/domain/errors.ts';
@@ -309,6 +309,20 @@ test('runRoot 不在系统临时区被拒（E_PATH_OUT_OF_SCOPE）', () => {
   expectCode('E_PATH_OUT_OF_SCOPE', () =>
     parseWorkflowSpec(researchV2({ runRoot: '/srv/persistent/run' }), config),
   );
+});
+
+test('runRoot 等于临时区根本身被拒（codex-loop iter1 BLOCKING）', () => {
+  // /tmp 与 resolve(tmpdir()) 恰是 tempAreaPrefixes 的成员——「在前缀内或等于
+  // 前缀」都放行的旧口径会把整个临时区交给认领回滚/终态清理的 rmSync。
+  expectCode('E_PATH_OUT_OF_SCOPE', () => parseWorkflowSpec(researchV2({ runRoot: '/tmp' }), config));
+  expectCode('E_PATH_OUT_OF_SCOPE', () =>
+    parseWorkflowSpec(researchV2({ runRoot: resolve(tmpdir()) }), config),
+  );
+  expectCode('E_PATH_OUT_OF_SCOPE', () =>
+    parseWorkflowSpec(experimentV2({ runRoot: '/tmp' }), config),
+  );
+  // 临时区下的子目录照常放行（RUN_ROOT 即 tmpdir() 下子目录）。
+  parseWorkflowSpec(researchV2({ runRoot: join(tmpdir(), 'gov-ok-sub') }), config);
 });
 
 test('artifactRoot 位于系统临时区被拒（E_PATH_OUT_OF_SCOPE）', () => {

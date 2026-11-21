@@ -35,7 +35,7 @@ import { GovError } from '../domain/errors.ts';
 import {
   asEngineeringSpec,
   asRunOrientedSpec,
-  isWithinTempArea,
+  isInsideTempArea,
   workTypeOf,
 } from '../domain/workflow-spec.ts';
 import { applyClaimTransition } from '../state/claim-machine.ts';
@@ -214,6 +214,36 @@ function fullResourceRefs(
   return { claimId, reviewId };
 }
 
+/**
+ * research/experiment 派发 worker 的清理项（codex-loop iter1 HIGH）：来源/运行
+ * 派发的 dispatchId 只落在 *_dispatched 事件里，不入 claims/reviews 行——全量
+ * 枚举若不补扫事件，runCleanup 会在销毁 runRoot 前不 stop/release 仍在跑的
+ * 采集/运行 worker。事件类型用字面量（judge.ts 同款先例，避免对 research/
+ * experiments 模块的导入环）。workerStop/workerRelease 幂等（已结算视为成功），
+ * 历史派发一并登记无重复副作用。
+ */
+function runSourceDispatchRefs(db: DatabaseSync, taskId: string): string[] {
+  const rows = db
+    .prepare(
+      `SELECT payload_json FROM events
+        WHERE task_id = ? AND type IN ('research_source_dispatched', 'experiment_run_dispatched')
+        ORDER BY seq ASC`,
+    )
+    .all(taskId);
+  const dispatchIds = new Set<string>();
+  for (const row of rows) {
+    try {
+      const payload = JSON.parse(String(row.payload_json)) as { dispatchId?: unknown };
+      if (typeof payload.dispatchId === 'string' && payload.dispatchId.length > 0) {
+        dispatchIds.add(payload.dispatchId);
+      }
+    } catch {
+      // 损坏行跳过：清理面以可解析账本为准。
+    }
+  }
+  return [...dispatchIds];
+}
+
 // ---------------------------------------------------------------------------
 // scheduleCleanup
 // ---------------------------------------------------------------------------
@@ -307,6 +337,11 @@ export function scheduleCleanup(
       if (r.dispatchId !== null) refs.push({ kind: 'dispatch', refId: r.dispatchId });
       if (r.envInstanceId !== null) refs.push({ kind: 'env', refId: r.envInstanceId });
       if (r.workspaceId !== null) refs.push({ kind: 'workspace', refId: r.workspaceId });
+    }
+    // 来源/运行派发 worker：dispatchId 只在事件里（claims/reviews 行不含），
+    // 全量枚举必须补扫（codex-loop iter1）。
+    for (const dispatchId of runSourceDispatchRefs(db, taskId)) {
+      refs.push({ kind: 'dispatch', refId: dispatchId });
     }
   }
 
@@ -573,8 +608,9 @@ async function executeItem(
         `runRoot 销毁前置归档未完成(先 archive), 目录保留: ${item.refId}`,
       );
     }
-    // 临时区守卫同 prepareRunRoot：台账行异常时宁可残留也不误删异位目录。
-    if (!isWithinTempArea(item.refId)) {
+    // 临时区守卫同 prepareRunRoot：台账行异常时宁可残留也不误删异位目录；
+    // 严格子目录口径——等于临时区根本身的 refId 同样拒绝（codex-loop iter1）。
+    if (!isInsideTempArea(item.refId)) {
       throw new GovError(
         'E_CLEANUP_FAILED',
         `runRoot 不在系统临时区, 拒绝删除(转人工): ${item.refId}`,

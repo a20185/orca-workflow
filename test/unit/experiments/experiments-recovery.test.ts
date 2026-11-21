@@ -14,6 +14,7 @@ import {
   type ResumeResult,
 } from '../../../src/services/recovery.ts';
 import { createResearchService, type ResearchService } from '../../../src/services/research.ts';
+import { collectJudgeRuns } from '../../../src/services/judge.ts';
 import { createExperimentService, type ExperimentService } from '../../../src/services/experiments.ts';
 import { researchSpec } from '../research/testing.ts';
 import { createExperimentHost, experimentSpec, validDesign, type ExperimentHost } from './testing.ts';
@@ -201,11 +202,26 @@ test('research-source confirm-done：收养账面（adopted 事件计入尝试�
   assert.equal(adopted[0]?.['attempt'], 1);
   assert.equal(adopted[0]?.['dispatchId'], orphan);
 
-  // resume 后同 sourceId 重派：收养的尝试计入计数，新账本键 attempt=2。
+  // resume 后同 sourceId 重派（codex-loop iter1）：收养的在飞派发未收尾——
+  // 重复派发幂等返回该派发（不新起 worker、不开 attempt=2 账本）。
+  await service.resumeResearch('cap-op', taskId);
+  const replay = await service.dispatchSource('cap-c', { taskId, sourceId: 'src-uncertain' });
+  assert.equal(replay.status, 'DISPATCHED');
+  if (replay.status === 'DISPATCHED') {
+    assert.equal(replay.replay, true, '在飞派发的重复准入是幂等回放');
+    assert.equal(replay.dispatchId, orphan);
+  }
+  assert.equal(operationStatus(h.db, `research:${taskId}:source:src-uncertain:2`), 'undefined');
+
+  // 收尾（stopSource 落 stopped 事件）后重派：在飞派发已终局，新账本键 attempt=2。
+  await service.stopSource('cap-op', { taskId, sourceId: 'src-uncertain', reason: 'source_stalled' });
   await service.resumeResearch('cap-op', taskId);
   h.orca.script.push({ kind: 'ready' });
   const retry = await service.dispatchSource('cap-c', { taskId, sourceId: 'src-uncertain' });
   assert.equal(retry.status, 'DISPATCHED');
+  if (retry.status === 'DISPATCHED') {
+    assert.equal(retry.replay, false);
+  }
   assert.equal(operationStatus(h.db, `research:${taskId}:source:src-uncertain:2`), 'CONFIRMED');
 });
 
@@ -336,13 +352,54 @@ test('experiment: 前缀归 experiment-run 操作类：show 连线、孤儿判 D
   assert.equal(adopted[0]?.['runId'], 'run-uncertain');
   assert.equal(adopted[0]?.['adopted'], true);
   assert.equal(adopted[0]?.['attempt'], 1);
+  // 臂归属随收养事件补写（codex-loop iter1）：armId 从启动前账本（external_
+  // refs_json）取明文，collectJudgeRuns 的臂间切片不再永久丢该运行。
+  assert.equal(adopted[0]?.['armId'], 'baseline');
+  const opRefs = h.db
+    .prepare('SELECT external_refs_json FROM operations WHERE request_id = ?')
+    .get(requestId);
+  const refs = JSON.parse(String(opRefs?.external_refs_json)) as Record<string, unknown>;
+  assert.equal(refs['armId'], 'baseline', '启动前账本已落明文 armId');
+  await service.completeRun('cap-e', {
+    taskId,
+    runId: 'run-uncertain',
+    summary: '被收养运行的完成回执',
+    outcome: 'completed',
+    bytes: 10,
+  });
+  const judged = collectJudgeRuns(h.db, taskId);
+  assert.equal(judged.length, 1);
+  assert.equal(judged[0]?.armId, 'baseline', '收养运行进入 judge 投影时臂归属不丢');
 
-  // resume → DESIGN_REVIEW → advance（锁定设计存续）→ 同 runId 重派 attempt=2。
+  // resume → DESIGN_REVIEW → advance（锁定设计存续）→ 同 runId 重派（codex-loop
+  // iter1）：收养的在飞派发未收尾，重复派发幂等返回（不新起 worker、不开 :2）。
+  await service.resumeExperiment('cap-op', taskId);
+  await service.beginRuns('cap-op', taskId);
+  const replay = await service.dispatchRun('cap-c', { taskId, runId: 'run-uncertain', armId: 'baseline' });
+  assert.equal(replay.status, 'DISPATCHED');
+  if (replay.status === 'DISPATCHED') {
+    assert.equal(replay.replay, true, '在飞派发的重复准入是幂等回放');
+    assert.equal(replay.dispatchId, orphan);
+  }
+  assert.equal(operationStatus(h.db, `experiment:${taskId}:run:run-uncertain:2`), 'undefined');
+
+  // 换臂重派拒绝：在飞 attempt 属 baseline，variant 臂不得无检查换臂。
+  await expectGovError(
+    service.dispatchRun('cap-c', { taskId, runId: 'run-uncertain', armId: 'variant-a' }),
+    'E_REQUEST_INVALID',
+    '换臂',
+  );
+
+  // 收尾（stopRun 落 stopped 事件）后重派：在飞派发已终局，新账本键 attempt=2。
+  await service.stopRun('cap-op', { taskId, runId: 'run-uncertain', reason: 'run_stalled' });
   await service.resumeExperiment('cap-op', taskId);
   await service.beginRuns('cap-op', taskId);
   h.orca.script.push({ kind: 'ready' });
   const retry = await service.dispatchRun('cap-c', { taskId, runId: 'run-uncertain', armId: 'baseline' });
   assert.equal(retry.status, 'DISPATCHED');
+  if (retry.status === 'DISPATCHED') {
+    assert.equal(retry.replay, false);
+  }
   assert.equal(operationStatus(h.db, `experiment:${taskId}:run:run-uncertain:2`), 'CONFIRMED');
 });
 

@@ -238,6 +238,42 @@ test('CANCELLED 收尾：认领 FENCED、任务状态联动 CANCELLED', async ()
   }
 });
 
+test('取消带活来源 worker：全量枚举补扫 dispatched 事件，清理回执含该 worker 的 stop/release（codex-loop iter1）', async () => {
+  const run = await seedResearchAtDecisionReview('gt-p12-liveworker');
+  try {
+    // 来源派发的 dispatchId 只在事件里（不入 claims/reviews 行）——直接落一条
+    // dispatched 事件模拟在飞采集 worker（experiments-recovery 同款先例）。
+    const sourceDispatch = 'disp-source-live-1';
+    run.host.db
+      .prepare(
+        "INSERT INTO events (task_id, type, actor, payload_json, payload_hash, created_at) VALUES (?, 'research_source_dispatched', 'cap-c', ?, 'x', ?)",
+      )
+      .run(
+        run.taskId,
+        JSON.stringify({ sourceId: 'src-live', dispatchId: sourceDispatch, attempt: 1 }),
+        new Date().toISOString(),
+      );
+
+    applyWorkflowTransition(run.host.db, run.taskId, 'cancel', { actor: 'op' });
+    consumeCleanupIntents(cleanupDeps(run), { taskId: run.taskId, actor: 'test' });
+    // 全量枚举必须已把来源派工登记为 dispatch 清理项（旧口径只认领+评审资源）。
+    const items = cleanupItems(run.host.db, run.taskId);
+    assert.ok(
+      items.some((item) => item.kind === 'dispatch' && item.refId === sourceDispatch),
+      '来源派工应进入清理台账',
+    );
+    const result = await runCleanup(cleanupDeps(run), { taskId: run.taskId, actor: 'test' });
+    assert.equal(result.failed, 0, JSON.stringify(result.items.map((i) => [i.kind, i.lastError])));
+    const receiptItem = result.items.find((item) => item.kind === 'dispatch' && item.refId === sourceDispatch);
+    assert.equal(receiptItem?.status, 'done');
+    assert.ok(run.orca.workerStopCalls.includes(sourceDispatch), '在飞采集 worker 被 stop');
+    assert.ok(run.orca.workerReleaseCalls.includes(sourceDispatch), '在飞采集 worker 被 release');
+    assert.equal(fs.existsSync(run.runRoot), false, 'runRoot 仍在 worker 结算后销毁');
+  } finally {
+    cleanupDirs(run);
+  }
+});
+
 test('归档失败：全部目录保留、根项 failed、任务 cleanup_pending；修复后重跑恢复', async () => {
   const run = await seedResearchAtDecisionReview('gt-p12-archfail');
   try {

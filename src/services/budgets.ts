@@ -54,18 +54,19 @@ export function countActiveTasks(db: DatabaseSync): number {
 }
 
 /**
- * 活动评审数：处于 REVIEW_REQUESTED/IN_REVIEW 的任务数（每任务至多一个在审
- * 评审——同提交新评审必先作废旧评审）。excludeTaskId 供该任务自身的评审创建
- * 路径排除自己（onMergeReady 时任务已 REVIEW_REQUESTED）。
+ * 活动评审数：处于 IN_REVIEW 的任务数——只有「实际有评审 session 在跑」才占用
+ * 评审并发位（codex-loop iter1 HIGH）。排队中的 REVIEW_REQUESTED 不计入：submit
+ * 先把任务翻进 REVIEW_REQUESTED，两任务先后 submit 时若按 REVIEW_REQUESTED 计数，
+ * 生产 maxActiveReviews=1 下 createReviewSession 互把对方计满，双双 E_BUDGET_EXCEEDED
+ * 永久互锁（排队态无评审 session，没有自出口）。excludeTaskId 供该任务自身的
+ * 评审创建路径排除自己（防御性自排除，现行状态序下创建时自身不在 IN_REVIEW）。
  */
 export function countActiveReviews(db: DatabaseSync, excludeTaskId?: string): number {
   const row =
     excludeTaskId === undefined
-      ? db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE status IN ('REVIEW_REQUESTED','IN_REVIEW')").get()
+      ? db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'IN_REVIEW'").get()
       : db
-          .prepare(
-            "SELECT COUNT(*) AS c FROM tasks WHERE status IN ('REVIEW_REQUESTED','IN_REVIEW') AND task_id <> ?",
-          )
+          .prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'IN_REVIEW' AND task_id <> ?")
           .get(excludeTaskId);
   return Number(row?.c ?? 0);
 }
@@ -185,7 +186,13 @@ export interface BudgetsServiceDeps {
 
 export interface BudgetsService {
   beforeSource(input: { readonly taskId: string; readonly sourceId: string; readonly session: string }): Promise<BudgetAdmission>;
-  beforeRun(input: { readonly taskId: string; readonly runId: string; readonly session: string }): Promise<BudgetAdmission>;
+  beforeRun(input: {
+    readonly taskId: string;
+    readonly runId: string;
+    readonly session: string;
+    /** 实验臂（codex-loop iter1）：随 runAdmitted 载荷落账，供在飞派发的臂归属核对。 */
+    readonly armId?: string | undefined;
+  }): Promise<BudgetAdmission>;
   recordSourceUsage(input: {
     readonly taskId: string;
     readonly sourceId: string;
@@ -494,6 +501,7 @@ export function createBudgetsService(deps: BudgetsServiceDeps): BudgetsService {
     kind: 'source' | 'run',
     input: { readonly taskId: string; readonly session: string },
     workerId: string,
+    armId?: string | undefined,
   ): BudgetAdmission {
     requireTaskExists(db, input.taskId);
     const at = now();
@@ -556,6 +564,9 @@ export function createBudgetsService(deps: BudgetsServiceDeps): BudgetsService {
     const deadlineMs = at.getTime() + deps.limits.runTimeoutSeconds * 1000;
     recordBudgetEvent(db, input.taskId, BUDGET_EVENT_TYPES.runAdmitted, input.session, {
       runId: workerId,
+      // 臂随准入落账（codex-loop iter1）：在飞派发的臂归属以此可查，换臂重派在
+      // 服务层按下落事件核对，预算账本不再只有 runId。
+      ...(armId !== undefined ? { armId } : {}),
       at: at.toISOString(),
       deadlineMs,
       deadlineAt: new Date(deadlineMs).toISOString(),
@@ -578,10 +589,15 @@ export function createBudgetsService(deps: BudgetsServiceDeps): BudgetsService {
     return admit('source', input, input.sourceId);
   }
 
-  async function beforeRun(input: { readonly taskId: string; readonly runId: string; readonly session: string }): Promise<BudgetAdmission> {
+  async function beforeRun(input: {
+    readonly taskId: string;
+    readonly runId: string;
+    readonly session: string;
+    readonly armId?: string | undefined;
+  }): Promise<BudgetAdmission> {
     requireNonEmptyWorkerId(input.runId, 'runId');
     await settleRunTimeouts({ taskId: input.taskId, session: input.session });
-    return admit('run', input, input.runId);
+    return admit('run', input, input.runId, input.armId);
   }
 
   function recordUsage(

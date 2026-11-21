@@ -14,7 +14,7 @@ import type { EnvConnectionReceipt } from '../adapters/environment.ts';
 import type { GovConfig } from '../config.ts';
 import { GovError } from '../domain/errors.ts';
 import type { TaskSpec } from '../domain/task-spec.ts';
-import { isWithinTempArea } from '../domain/workflow-spec.ts';
+import { isInsideTempArea } from '../domain/workflow-spec.ts';
 import type { EnvPort, JjPort, TrustHandle, TrustProvision } from './ports.ts';
 import { isUncertainOutcome } from './ports.ts';
 import { registerCleanupItems } from './cleanup.ts';
@@ -345,7 +345,7 @@ export async function prepareRunRoot(
   } catch (err) {
     const message = errorMessage(err);
     ledger.fail(op, 'runroot', err instanceof GovError ? err.code : 'E_CLAIM_PREP_FAILED', message);
-    if (isWithinTempArea(input.runRoot)) {
+    if (isInsideTempArea(input.runRoot)) {
       rmSync(input.runRoot, { recursive: true, force: true });
     }
     throw new GovError('E_CLAIM_PREP_FAILED', `认领准备失败(阶段 runroot, 已回滚): ${message}`);
@@ -357,7 +357,7 @@ export async function prepareRunRoot(
     artifactRoot: input.artifactRoot,
     async cleanup(errors: string[]): Promise<void> {
       // artifactRoot 是交付目录：任何回滚路径都不删除（保留语义由台账承载）。
-      if (!isWithinTempArea(input.runRoot)) {
+      if (!isInsideTempArea(input.runRoot)) {
         errors.push(`runRoot 不在系统临时区，跳过自动删除(转人工): ${input.runRoot}`);
         return;
       }

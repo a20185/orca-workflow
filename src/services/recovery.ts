@@ -61,7 +61,10 @@ import {
   type PreparedWorkspace,
 } from './workspaces.ts';
 import { createStepLedger, CLAIM_EVENT_TYPES, WORKER_START_RETRY_LIMIT } from './claims.ts';
-import { loadDeclaredSpec } from './tasks.ts';
+import { loadDeclaredSpec, loadDeclaredSpecAny } from './tasks.ts';
+import { asEngineeringSpec } from '../domain/workflow-spec.ts';
+import { resolveStageAgentLaunch } from './model-channels.ts';
+import { assertSpecGateForAccept } from './review-gates.ts';
 import { RESEARCH_EVENT_TYPES } from './research.ts';
 import { EXPERIMENT_EVENT_TYPES } from './experiments.ts';
 import {
@@ -146,6 +149,8 @@ interface OperationRow {
   readonly currentStep: string | null;
   readonly errorCode: string | null;
   readonly receipt: unknown;
+  /** 启动前落账的明文 refs（experiment-run 携 armId；codex-loop iter1）。 */
+  readonly externalRefs: Record<string, unknown> | null;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -153,7 +158,7 @@ interface OperationRow {
 function loadOperation(db: DatabaseSync, operationId: string): OperationRow {
   const row = db
     .prepare(
-      'SELECT operation_id, request_id, kind, status, current_step, error_code, receipt_json, created_at, updated_at FROM operations WHERE operation_id = ?',
+      'SELECT operation_id, request_id, kind, status, current_step, error_code, receipt_json, external_refs_json, created_at, updated_at FROM operations WHERE operation_id = ?',
     )
     .get(operationId);
   if (row === undefined) {
@@ -167,6 +172,17 @@ function loadOperation(db: DatabaseSync, operationId: string): OperationRow {
       receipt = String(row.receipt_json);
     }
   }
+  let externalRefs: Record<string, unknown> | null = null;
+  if (row.external_refs_json !== null) {
+    try {
+      const parsed = JSON.parse(String(row.external_refs_json)) as unknown;
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        externalRefs = parsed as Record<string, unknown>;
+      }
+    } catch {
+      externalRefs = null;
+    }
+  }
   return {
     operationId: String(row.operation_id),
     requestId: String(row.request_id),
@@ -175,6 +191,7 @@ function loadOperation(db: DatabaseSync, operationId: string): OperationRow {
     currentStep: row.current_step === null ? null : String(row.current_step),
     errorCode: row.error_code === null ? null : String(row.error_code),
     receipt,
+    externalRefs,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
@@ -1220,7 +1237,16 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         `任务状态 ${String(task.status)} 不可续跑准备(须 DECLARED): ${claim.taskId}`,
       );
     }
-    const spec = loadDeclaredSpec(db, claim.taskId, deps.config);
+    // P1.3-I（codex-loop iter1 兑现）：联合读取一次——工程投影供 repoId/base 面，
+    // v2 stageChannels 供 executor 阶段通道解析；续跑重派不得丢 executor 通道
+    // （此前裸 agentPolicy.executor，v2 resume 静默回退 harness 本名）。
+    const specAny = loadDeclaredSpecAny(db, claim.taskId, deps.config);
+    const spec = asEngineeringSpec(specAny);
+    const executorLaunch = resolveStageAgentLaunch(
+      deps.config,
+      specAny.agentPolicy.executor,
+      specAny.schemaVersion === 2 ? specAny.stageChannels['executor'] : undefined,
+    );
     const repo = deps.config.repos.find((r) => r.repoId === spec.repoId);
     if (repo === undefined) {
       throw new GovError('E_REPO_NOT_CONFIGURED', `repoId 未在配置中: ${spec.repoId}`);
@@ -1308,6 +1334,8 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     const wsOp = ledger.begin('worker-start', {
       task: String(task.orca_task_id),
       worktree: `path:${hostPath}`,
+      agent: executorLaunch.agent,
+      ...(executorLaunch.receipt !== undefined ? { channel: executorLaunch.receipt } : {}),
       attempt,
       resumedFrom: category,
     });
@@ -1317,7 +1345,7 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         deps.orca.workerStart({
           task: String(task.orca_task_id),
           worktree: `path:${hostPath}`,
-          agent: spec.agentPolicy.executor,
+          agent: executorLaunch.agent,
         }),
         stepTimeoutMs,
         'resume_worker_start',
@@ -1327,6 +1355,10 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       recordTaskEvent(db, claim.taskId, CLAIM_EVENT_TYPES.workerStartAttempt, 'recovery', {
         claimId: claim.claimId,
         attempt,
+        agent: executorLaunch.agent,
+        ...(executorLaunch.receipt !== undefined
+          ? { channelId: executorLaunch.receipt.channelId, settingsPath: executorLaunch.receipt.settingsPath }
+          : {}),
         dispatchId: null,
         state: 'error',
         failedStage: null,
@@ -1338,6 +1370,10 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     recordTaskEvent(db, claim.taskId, CLAIM_EVENT_TYPES.workerStartAttempt, 'recovery', {
       claimId: claim.claimId,
       attempt,
+      agent: executorLaunch.agent,
+      ...(executorLaunch.receipt !== undefined
+        ? { channelId: executorLaunch.receipt.channelId, settingsPath: executorLaunch.receipt.settingsPath }
+        : {}),
       dispatchId: receipt.dispatchId,
       state: receipt.state,
       failedStage: receipt.failedStage ?? null,
@@ -1467,6 +1503,13 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     }
     const spec = loadDeclaredSpec(db, claim.taskId, deps.config);
 
+    // P2.3-I1（codex-loop iter1 兑现）：accept 等价路径与正常 accept 同门——
+    // mid-prepare 崩溃恰落 claim↔accept 无门窗口，恢复收尾若不钉规格门，
+    // v2 medium/high 可经 UNCERTAIN→ACTIVE 绕过「READY 结论或操作员豁免」。
+    // 豁免由操作员经既有 API 落 operator_exemptions（recordSpecGateExemption），
+    // 此处只消费该事实（claims.ts:816 先例），不代操作员制造豁免。
+    assertSpecGateForAccept(db, claim.taskId, deps.config);
+
     const stage = `accept-writable:${countAcceptWritableSteps(db, claim.claimId) + 1}`;
     const ledger = createStepLedger(db, claim.claimId);
     const opId = ledger.begin(stage, { claimId: claim.claimId, envInstanceId: facts.envInstanceId, resumed: true });
@@ -1588,8 +1631,15 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     }
     const isResearch = linkage.category === 'research-source';
     const eventType = isResearch ? RESEARCH_EVENT_TYPES.sourceDispatched : EXPERIMENT_EVENT_TYPES.runDispatched;
+    // 臂归属从启动前账本取（codex-loop iter1）：UNCERTAIN 后 armId 只有
+    // external_refs_json 里有明文——收养事件不补写，collectJudgeRuns 的臂间
+    // 切片会永久丢该运行（judge.ts 以本事件为 runId→armId 的真源）。
+    const adoptedArmId = !isResearch && typeof op.externalRefs?.['armId'] === 'string'
+      ? (op.externalRefs['armId'] as string)
+      : null;
     recordTaskEvent(db, linkage.taskId, eventType, 'recovery', {
       ...(isResearch ? { sourceId: linkage.runWorkerId } : { runId: linkage.runWorkerId }),
+      ...(adoptedArmId !== null ? { armId: adoptedArmId } : {}),
       dispatchId: found.dispatchId,
       attempt: linkage.runAttempt,
       state: found.state,
@@ -2095,7 +2145,16 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         `同任务 worker 启动尝试已达上限 ${WORKER_START_RETRY_LIMIT}，转人工: ${taskId}`,
       );
     }
-    const spec = loadDeclaredSpec(db, taskId, deps.config);
+    // P1.3-I（codex-loop iter1 兑现）：换发认领的重派同样解析 executor 阶段通道
+    // （此前裸 agentPolicy.executor，v2 任务换发丢通道）。联合读取一次，工程
+    // 投影供 repoId/预算面。
+    const specAny = loadDeclaredSpecAny(db, taskId, deps.config);
+    const spec = asEngineeringSpec(specAny);
+    const executorLaunch = resolveStageAgentLaunch(
+      deps.config,
+      specAny.agentPolicy.executor,
+      specAny.schemaVersion === 2 ? specAny.stageChannels['executor'] : undefined,
+    );
     const repo = deps.config.repos.find((r) => r.repoId === spec.repoId);
     if (repo === undefined) {
       throw new GovError('E_REPO_NOT_CONFIGURED', `repoId 未在配置中: ${spec.repoId}`);
@@ -2137,6 +2196,8 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     const wsOp = ledger.begin('worker-start', {
       task: String(task.orca_task_id),
       worktree: `path:${prepared.hostPath}`,
+      agent: executorLaunch.agent,
+      ...(executorLaunch.receipt !== undefined ? { channel: executorLaunch.receipt } : {}),
       retryOf,
       attempt,
     });
@@ -2146,7 +2207,7 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         deps.orca.workerStart({
           task: String(task.orca_task_id),
           worktree: `path:${prepared.hostPath}`,
-          agent: spec.agentPolicy.executor,
+          agent: executorLaunch.agent,
           ...(retryOf !== null ? { retryOf } : {}),
         }),
         stepTimeoutMs,
@@ -2159,6 +2220,10 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       recordTaskEvent(db, taskId, CLAIM_EVENT_TYPES.workerStartAttempt, session, {
         claimId,
         attempt,
+        agent: executorLaunch.agent,
+        ...(executorLaunch.receipt !== undefined
+          ? { channelId: executorLaunch.receipt.channelId, settingsPath: executorLaunch.receipt.settingsPath }
+          : {}),
         dispatchId: null,
         state: 'error',
         failedStage: null,
@@ -2181,6 +2246,10 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     recordTaskEvent(db, taskId, CLAIM_EVENT_TYPES.workerStartAttempt, session, {
       claimId,
       attempt,
+      agent: executorLaunch.agent,
+      ...(executorLaunch.receipt !== undefined
+        ? { channelId: executorLaunch.receipt.channelId, settingsPath: executorLaunch.receipt.settingsPath }
+        : {}),
       dispatchId: receipt.dispatchId,
       state: receipt.state,
       failedStage: receipt.failedStage ?? null,
@@ -2224,6 +2293,9 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     });
 
     // 已开工任务的换发认领直达 ACTIVE（accept 的 DECLARED 门不可用，等价补完）。
+    // P2.3-I1（codex-loop iter1 兑现）：等价 accept 与正常 accept 同门——写权限
+    // 切换前钉规格门（claims.ts:816 先例），豁免消费既有 operator_exemptions。
+    assertSpecGateForAccept(db, taskId, deps.config);
     const stage = `accept-writable:${countAcceptWritableSteps(db, claimId) + 1}`;
     const acceptOp = ledger.begin(stage, { claimId, envInstanceId: prepared.envInstanceId, replaced: true });
     try {

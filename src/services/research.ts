@@ -222,6 +222,62 @@ function countSourceAttempts(db: DatabaseSync, taskId: string, sourceId: string)
   return maxAttempt;
 }
 
+/**
+ * 该 sourceId 的在飞派发（重复派发幂等门，与实验侧 findInFlightRunAttempt 同型，
+ * codex-loop iter1）：最近一次成功派发之后未出现失败/停止收尾——同 sourceId
+ * 重复派发幂等返回该在飞派发，不 attempt+1 再起采集 worker（replay 准入不耗
+ * 配额，双 worker 会静默双跑）。stopSource 的 stopped 事件不带 attempt 号，
+ * 但它停止的必然是该来源最近一次成功派发，无 attempt 即按「终止当前在飞」处理。
+ */
+function findInFlightSourceAttempt(
+  db: DatabaseSync,
+  taskId: string,
+  sourceId: string,
+): { readonly attempt: number; readonly dispatchId: string } | null {
+  const types = [
+    RESEARCH_EVENT_TYPES.sourceDispatched,
+    RESEARCH_EVENT_TYPES.sourceFailed,
+    RESEARCH_EVENT_TYPES.sourceStopped,
+  ];
+  const rows = db
+    .prepare(
+      `SELECT type, payload_json FROM events WHERE task_id = ? AND type IN (${types.map(() => '?').join(',')}) ORDER BY seq ASC`,
+    )
+    .all(taskId, ...types);
+  let inFlight: { readonly attempt: number; readonly dispatchId: string } | null = null;
+  for (const eventRow of rows) {
+    try {
+      const payload = JSON.parse(String(eventRow.payload_json)) as {
+        sourceId?: unknown;
+        attempt?: unknown;
+        dispatchId?: unknown;
+      };
+      if (payload.sourceId !== sourceId) {
+        continue;
+      }
+      if (String(eventRow.type) === RESEARCH_EVENT_TYPES.sourceDispatched && typeof payload.dispatchId === 'string') {
+        inFlight = {
+          attempt: typeof payload.attempt === 'number' ? payload.attempt : 0,
+          dispatchId: payload.dispatchId,
+        };
+        continue;
+      }
+      if (inFlight === null) {
+        continue;
+      }
+      if (
+        payload.attempt === undefined ||
+        (typeof payload.attempt === 'number' && payload.attempt === inFlight.attempt)
+      ) {
+        inFlight = null;
+      }
+    } catch {
+      // 损坏行跳过：在飞判定以可解析账本为准。
+    }
+  }
+  return inFlight;
+}
+
 // ---------------------------------------------------------------------------
 // 服务
 // ---------------------------------------------------------------------------
@@ -251,6 +307,8 @@ export type SourceDispatchResult =
       readonly dispatchId: string;
       readonly terminalHandle: string | null;
       readonly admission: BudgetAdmission;
+      /** true = 同 sourceId 在飞派发的幂等回放（未新起 worker，codex-loop iter1）。 */
+      readonly replay: boolean;
     }
   | {
       /** 预算拒绝（含已准入来源超限后的重复准入）：工作流已按 budget_exhausted 收口 PARKED。 */
@@ -392,6 +450,20 @@ export function createResearchService(deps: ResearchServiceDeps): ResearchServic
       return { status: 'PARKED', sourceId: input.sourceId, admission, transition };
     }
 
+    // 重复派发幂等门（codex-loop iter1 HIGH）：replay 准入且存在非终局 attempt
+    // 时，幂等返回该在飞派发（不新起 worker、不 attempt+1）。
+    const inFlight = findInFlightSourceAttempt(db, input.taskId, input.sourceId);
+    if (inFlight !== null) {
+      return {
+        status: 'DISPATCHED',
+        sourceId: input.sourceId,
+        dispatchId: inFlight.dispatchId,
+        terminalHandle: null,
+        admission,
+        replay: true,
+      };
+    }
+
     const task = db.prepare('SELECT orca_task_id FROM tasks WHERE task_id = ?').get(input.taskId);
     const orcaTaskId = task === undefined ? null : task.orca_task_id;
     if (orcaTaskId === null) {
@@ -497,6 +569,7 @@ export function createResearchService(deps: ResearchServiceDeps): ResearchServic
       dispatchId: receipt.dispatchId,
       terminalHandle: receipt.terminalHandle ?? null,
       admission,
+      replay: false,
     };
   }
 
@@ -597,7 +670,10 @@ export function createResearchService(deps: ResearchServiceDeps): ResearchServic
     input: { readonly taskId: string; readonly sourceId: string; readonly reason: 'source_timeout' | 'source_stalled'; readonly note?: string | undefined },
   ): Promise<{ readonly status: 'PARKED'; readonly dispatchId: string | null; readonly transition: WorkflowTransitionResult }> {
     requireResearchTask(db, input.taskId);
-    requireWorkflowStatus(db, input.taskId, ['COLLECTING'], '来源停止');
+    // 受理 COLLECTING 与 PARKED（照实验侧 stopRun 已裁定先例——P2.2 评审 Minor C：
+    // 扩受理而非三步恢复）：recordSourceProgress 超限 parkForBudget 不停 worker，
+    // PARKED 后 stopSource 被拒会让采集进程无法停止；已在 PARKED 时收口幂等跳过。
+    requireWorkflowStatus(db, input.taskId, ['COLLECTING', 'PARKED'], '来源停止');
     // 按 sourceId 定位该来源最近一次成功派发的 dispatchId（评审 I3）：
     // 多来源在飞时全局最近一条 dispatched 属于别的来源——不筛选会把 workerStop
     // 静默跳过、回执 dispatchId:null 失真。

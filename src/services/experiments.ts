@@ -261,6 +261,13 @@ function createRunLedger(db: DatabaseSync, taskId: string, runId: string, attemp
       if (result.type !== 'start') {
         throw new GovError('E_REQUEST_INVALID', `步骤账本 ${requestId} 非新开(${result.type})`);
       }
+      // 启动前把 refs（含明文 armId）落 external_refs_json（codex-loop iter1）：
+      // requestHash 只可验不可逆，UNCERTAIN 后收养面（recovery）要靠明文臂归属
+      // 补写 adopted 事件，否则 collectJudgeRuns 的臂间切片永久丢该运行。
+      db.prepare('UPDATE operations SET external_refs_json = ? WHERE operation_id = ?').run(
+        JSON.stringify(refs),
+        result.operationId,
+      );
       db.prepare('UPDATE operations SET current_step = ? WHERE operation_id = ?').run(RUN_STAGE, result.operationId);
       return result.operationId;
     },
@@ -366,6 +373,65 @@ function countRunAttempts(db: DatabaseSync, taskId: string, runId: string): numb
   return maxAttempt;
 }
 
+/**
+ * 该 runId 的在飞派发（重复派发幂等门，codex-loop iter1 HIGH）：最近一次成功
+ * 派发（dispatched 事件带 dispatchId）之后，同 attempt 未出现失败/停止收尾——
+ * 此时同 runId 重复派发不得 attempt+1 再起 worker（replay 准入不耗配额，双
+ * worker 会静默双跑）。stopRun 的 stopped 事件不带 attempt 号，但它停止的
+ * 必然是该运行最近一次成功派发，无 attempt 即按「终止当前在飞」处理。
+ */
+function findInFlightRunAttempt(
+  db: DatabaseSync,
+  taskId: string,
+  runId: string,
+): { readonly attempt: number; readonly dispatchId: string; readonly armId: string | null } | null {
+  const types = [
+    EXPERIMENT_EVENT_TYPES.runDispatched,
+    EXPERIMENT_EVENT_TYPES.runFailed,
+    EXPERIMENT_EVENT_TYPES.runStopped,
+  ];
+  const rows = db
+    .prepare(
+      `SELECT type, payload_json FROM events WHERE task_id = ? AND type IN (${types.map(() => '?').join(',')}) ORDER BY seq ASC`,
+    )
+    .all(taskId, ...types);
+  let inFlight: { readonly attempt: number; readonly dispatchId: string; readonly armId: string | null } | null = null;
+  for (const eventRow of rows) {
+    try {
+      const payload = JSON.parse(String(eventRow.payload_json)) as {
+        runId?: unknown;
+        attempt?: unknown;
+        dispatchId?: unknown;
+        armId?: unknown;
+      };
+      if (payload.runId !== runId) {
+        continue;
+      }
+      if (String(eventRow.type) === EXPERIMENT_EVENT_TYPES.runDispatched && typeof payload.dispatchId === 'string') {
+        inFlight = {
+          attempt: typeof payload.attempt === 'number' ? payload.attempt : 0,
+          dispatchId: payload.dispatchId,
+          armId: typeof payload.armId === 'string' ? payload.armId : null,
+        };
+        continue;
+      }
+      // failed/stopped 收尾：带 attempt 号的按号核对；无号（stopRun 路径）终止当前在飞。
+      if (inFlight === null) {
+        continue;
+      }
+      if (
+        payload.attempt === undefined ||
+        (typeof payload.attempt === 'number' && payload.attempt === inFlight.attempt)
+      ) {
+        inFlight = null;
+      }
+    } catch {
+      // 损坏行跳过：在飞判定以可解析账本为准。
+    }
+  }
+  return inFlight;
+}
+
 // ---------------------------------------------------------------------------
 // 服务
 // ---------------------------------------------------------------------------
@@ -398,6 +464,8 @@ export type RunDispatchResult =
       readonly dispatchId: string;
       readonly terminalHandle: string | null;
       readonly admission: BudgetAdmission;
+      /** true = 同 runId 在飞派发的幂等回放（未新起 worker，codex-loop iter1）。 */
+      readonly replay: boolean;
     }
   | {
       /** 预算拒绝（含已准入运行超限后的重复准入）：工作流已按 budget_exhausted 收口 PARKED。 */
@@ -592,7 +660,13 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
     const budgets = budgetsFor(spec);
     // 并发满载（maxConcurrentRuns）在 beforeRun 内抛 E_BUDGET_EXCEEDED 等待信号：
     // 不改状态、不 park，原样上抛交编排层在飞运行结束后重试（与跨任务并发同口径）。
-    const admission = await budgets.beforeRun({ taskId: input.taskId, runId: input.runId, session });
+    // armId 随准入落 runAdmitted 账（codex-loop iter1：在飞派发的臂归属可查）。
+    const admission = await budgets.beforeRun({
+      taskId: input.taskId,
+      runId: input.runId,
+      session,
+      armId: input.armId,
+    });
     if (!admission.admitted) {
       // 超额收口（含「已准入运行超限后的重复准入」——admission.usage.runDispatches
       // > 0 表示该账本曾有准入；不得误读为「从未准入」）。
@@ -608,6 +682,27 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
         },
       });
       return { status: 'PARKED', runId: input.runId, admission, transition };
+    }
+
+    // 重复派发幂等门（codex-loop iter1 HIGH）：replay 准入且存在非终局 attempt
+    // 时，幂等返回该在飞派发（不新起 worker、不 attempt+1）；换臂重派拒绝。
+    const inFlight = findInFlightRunAttempt(db, input.taskId, input.runId);
+    if (inFlight !== null) {
+      if (inFlight.armId !== null && inFlight.armId !== input.armId) {
+        throw new GovError(
+          'E_REQUEST_INVALID',
+          `run ${input.runId} 在飞 attempt ${inFlight.attempt} 属臂 ${inFlight.armId}，换臂重派拒绝(先 stopRun/completeRun 收尾该运行): ${input.taskId}`,
+        );
+      }
+      return {
+        status: 'DISPATCHED',
+        runId: input.runId,
+        armId: input.armId,
+        dispatchId: inFlight.dispatchId,
+        terminalHandle: null,
+        admission,
+        replay: true,
+      };
     }
 
     const task = db.prepare('SELECT orca_task_id FROM tasks WHERE task_id = ?').get(input.taskId);
@@ -720,6 +815,7 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
       dispatchId: receipt.dispatchId,
       terminalHandle: receipt.terminalHandle ?? null,
       admission,
+      replay: false,
     };
   }
 

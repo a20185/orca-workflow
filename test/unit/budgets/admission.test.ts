@@ -67,18 +67,20 @@ test('assertTaskClaimAdmission：达到两任务上限抛 E_BUDGET_EXCEEDED（�
   db.close();
 });
 
-test('countActiveReviews：REVIEW_REQUESTED/IN_REVIEW 计数，排除自身任务', () => {
+test('countActiveReviews：只计 IN_REVIEW（评审 session 在跑），排队 REVIEW_REQUESTED 不计', () => {
   const db = openMigratedMemoryDb();
   insertTask(db, 'gt-r1', 'REVIEW_REQUESTED');
   insertTask(db, 'gt-r2', 'IN_REVIEW');
   insertTask(db, 'gt-dev', 'ACTIVE');
   insertTask(db, 'gt-done', 'COMPLETED');
-  assert.equal(countActiveReviews(db), 2);
-  assert.equal(countActiveReviews(db, 'gt-r1'), 1, '排除自身后剩一个在审');
-  assert.equal(countActiveReviews(db, 'gt-dev'), 2);
+  // codex-loop iter1：REVIEW_REQUESTED 是排队态（无评审 session），计入会让
+  // 两任务先后 submit 后互把对方计满，maxActiveReviews=1 下永久互锁。
+  assert.equal(countActiveReviews(db), 1);
+  assert.equal(countActiveReviews(db, 'gt-r2'), 0, '排除自身后无在审');
+  assert.equal(countActiveReviews(db, 'gt-dev'), 1);
   assert.equal(MAX_ACTIVE_REVIEWS, 1);
   assert.throws(
-    () => assertReviewAdmission(db, 'gt-r2', PRODUCTION_CONCURRENCY_LIMITS),
+    () => assertReviewAdmission(db, 'gt-r1', PRODUCTION_CONCURRENCY_LIMITS),
     (err: unknown) => err instanceof GovError && err.code === 'E_BUDGET_EXCEEDED',
   );
   db.close();
@@ -184,6 +186,55 @@ test('评审注入 concurrency：他任务在审时 onMergeReady 在暂停开发
       'REVIEW_REQUESTED',
       '任务保持等待，治理状态不变',
     );
+  } finally {
+    h.dispose();
+  }
+});
+
+test('双任务均 REVIEW_REQUESTED：createReviewSession 不互锁（排队态不占评审并发位）', async () => {
+  const h = createReviewHost();
+  try {
+    const taskA = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-deadlock-a' }));
+    const taskB = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-deadlock-b' }));
+    await submitForReview(h, taskA);
+    await submitForReview(h, taskB);
+    assert.equal(
+      String(h.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskA.taskId)?.status),
+      'REVIEW_REQUESTED',
+    );
+
+    const reviews = createReviewService({
+      db: h.db,
+      config: h.config,
+      orca: h.orca,
+      jj: h.jj,
+      env: h.env,
+      stepTimeoutMs: h.stepTimeoutMs,
+      concurrency: PRODUCTION_CONCURRENCY_LIMITS,
+    });
+    // 旧口径下 A、B 互把对方的 REVIEW_REQUESTED 计满（各排除自身后仍见对方），
+    // 双双 E_BUDGET_EXCEEDED 且无自出口；codex-loop iter1 后排队态不计数，
+    // 两侧建评审都成功。
+    const sessionA = await reviews.onMergeReady({ taskId: taskA.taskId, session: 'gov-poll' });
+    assert.ok(sessionA.reviewId.startsWith('grv_'));
+    const sessionB = await reviews.onMergeReady({ taskId: taskB.taskId, session: 'gov-poll' });
+    assert.ok(sessionB.reviewId.startsWith('grv_'));
+
+    // 真 IN_REVIEW（评审 session 在跑）仍占并发位：A 接受进 IN_REVIEW 后，
+    // 第三个排队任务的建评审被拒（等待信号）。
+    await reviews.reviewAccept({
+      taskId: taskA.taskId,
+      reviewId: sessionA.reviewId,
+      tokenReviewId: sessionA.reviewId,
+      session: sessionA.reviewerCapabilityId ?? 'reviewer',
+    });
+    const taskC = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-deadlock-c' }));
+    await submitForReview(h, taskC);
+    await assert.rejects(reviews.onMergeReady({ taskId: taskC.taskId, session: 'gov-poll' }), (err: unknown) => {
+      assert.ok(err instanceof GovError);
+      assert.equal(err.code, 'E_BUDGET_EXCEEDED');
+      return true;
+    });
   } finally {
     h.dispose();
   }

@@ -118,6 +118,17 @@ export function isWithinTempArea(hostPath: string): boolean {
   return tempAreaPrefixes().some((prefix) => p === prefix || p.startsWith(`${prefix}/`));
 }
 
+/**
+ * runRoot 专用（严格子目录）：必须是临时区**下**的子目录——等于临时区根本身
+ * （/tmp、resolve(tmpdir())）时为假。runRoot 会被认领回滚与终态清理递归删除，
+ * 落在根上等于把整个临时区交给 rmSync（codex-loop iter1 BLOCKING：此前
+ * 「在前缀内或等于前缀」都放行）。删除守卫（workspaces/cleanup）同用本口径。
+ */
+export function isInsideTempArea(hostPath: string): boolean {
+  const p = resolve(hostPath);
+  return tempAreaPrefixes().some((prefix) => p.startsWith(`${prefix}/`));
+}
+
 /** 结构性路径校验：绝对、无 .. 段、无空段（首个 / 产生的空前缀除外）、不以 / 结尾、不是根。 */
 function isNormalizedAbsolutePath(p: string): boolean {
   if (!p.startsWith('/') || p === '/' || p.endsWith('/')) {
@@ -141,8 +152,11 @@ function validateResourceRoots(runRoot: string, artifactRoot: string): void {
       throw new GovError('E_PATH_OUT_OF_SCOPE', `${label} 必须是规范绝对路径(无 .. 段/尾斜杠): ${value}`);
     }
   }
-  if (!isWithinTempArea(runRoot)) {
-    throw new GovError('E_PATH_OUT_OF_SCOPE', `runRoot 必须位于系统临时区: ${runRoot}`);
+  if (!isInsideTempArea(runRoot)) {
+    throw new GovError(
+      'E_PATH_OUT_OF_SCOPE',
+      `runRoot 必须是系统临时区下的子目录(不得等于临时区根): ${runRoot}`,
+    );
   }
   if (isWithinTempArea(artifactRoot)) {
     throw new GovError('E_PATH_OUT_OF_SCOPE', `artifactRoot 不得位于系统临时区(交付目录须持久): ${artifactRoot}`);

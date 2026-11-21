@@ -44,7 +44,9 @@ import {
 } from './evidence.ts';
 import type { EnvLifecyclePort, JjVersionPort, OrcaMessagingPort } from './ports.ts';
 import { isUncertainOutcome } from './ports.ts';
-import { loadDeclaredSpec } from './tasks.ts';
+import { loadDeclaredSpec, loadDeclaredSpecAny } from './tasks.ts';
+import { asEngineeringSpec } from '../domain/workflow-spec.ts';
+import { resolveStageAgentLaunch } from './model-channels.ts';
 import { assertReviewAdmission, type ConcurrencyLimits } from './budgets.ts';
 import { recordExceptionNotification } from './status.ts';
 import {
@@ -383,7 +385,10 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     submission: SubmissionRow,
     session: string,
   ): Promise<ReviewSessionResult> {
-    const spec = loadDeclaredSpec(db, taskId, deps.config);
+    // P1.3 起联合读取一次：v1/v2 engineering 投影供预算/仓库面，v2 专属的
+    // stageChannels 供评审者阶段通道解析（spec 不再二次读取声明事件）。
+    const specAny = loadDeclaredSpecAny(db, taskId, deps.config);
+    const spec = asEngineeringSpec(specAny);
     const task = db.prepare('SELECT status, orca_task_id FROM tasks WHERE task_id = ?').get(taskId);
     const orcaTaskId = task?.orca_task_id;
     if (orcaTaskId === undefined || orcaTaskId === null) {
@@ -395,6 +400,15 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     if (deps.concurrency !== undefined) {
       assertReviewAdmission(db, taskId, deps.concurrency);
     }
+
+    // 评审者阶段通道（P1.3 消费面接线，codex-loop iter1 补登）：与 claims 的
+    // executor 接线同构（claims.ts:469-475 先例）——stageChannels['reviewer']
+    // 存在则经 settings 注入 agent Command，缺省沿用 agentPolicy.reviewer 的
+    // harness 本名。解析在任何资源动作之前：通道未登记、settings 缺失或形态
+    // 不支持是确定失败，fail-closed 拒绝建评审（§16.5），不得静默回落裸 harness。
+    const reviewerChannelId =
+      specAny.schemaVersion === 2 ? specAny.stageChannels['reviewer'] : undefined;
+    const reviewerLaunch = resolveStageAgentLaunch(deps.config, specAny.agentPolicy.reviewer, reviewerChannelId);
 
     // 暂停开发环境：评审期间执行者不得再写受审工作副本。
     await suspendDevEnv(taskId, session);
@@ -506,7 +520,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
           deps.orca.workerStart({
             task: String(orcaTaskId),
             worktree: `path:${hostPath}`,
-            agent: spec.agentPolicy.reviewer,
+            agent: reviewerLaunch.agent,
           }),
           stepTimeoutMs,
           'review_worker_start',
@@ -602,6 +616,12 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         workspaceId,
         envInstanceId,
         round: seq,
+        // P1.3 审计（与 claim_worker_start 的 agent/通道回执同构）：本次派发实际
+        // 使用的 agent 值（harness 或 agent Command）与通道回执。
+        agent: reviewerLaunch.agent,
+        ...(reviewerLaunch.receipt !== undefined
+          ? { channelId: reviewerLaunch.receipt.channelId, settingsPath: reviewerLaunch.receipt.settingsPath }
+          : {}),
       });
 
       return {

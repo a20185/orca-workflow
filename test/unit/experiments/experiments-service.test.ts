@@ -299,6 +299,50 @@ test('已准入运行超限后的重复准入返回 parked（非 admitted-replay
   }
 });
 
+test('在飞运行重复派发幂等：不新起 worker、不增 attempt；换臂重派拒绝（codex-loop iter1）', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-inflight', maxRuns: 3 });
+  const service = h.service();
+  const first = await service.dispatchRun('cap-c', { taskId, runId: 'run-dup', armId: 'baseline' });
+  assert.equal(first.status, 'DISPATCHED');
+  if (first.status !== 'DISPATCHED') {
+    assert.fail('首派应成功');
+  }
+  const workerStartsBefore = h.orca.workerStartCalls.length;
+
+  // 同 runId 同臂重派：replay 准入在飞 → 幂等返回既有 dispatchId，不起第二个
+  // worker（此前 attempt+1 再派发，双 worker 不耗配额静默双跑）。
+  const again = await service.dispatchRun('cap-c', { taskId, runId: 'run-dup', armId: 'baseline' });
+  assert.equal(again.status, 'DISPATCHED');
+  if (again.status !== 'DISPATCHED') {
+    assert.fail('重派应幂等 DISPATCHED');
+  }
+  assert.equal(again.replay, true);
+  assert.equal(again.dispatchId, first.dispatchId);
+  assert.equal(h.orca.workerStartCalls.length, workerStartsBefore, '不得新起 worker');
+  assert.equal(
+    h.db.prepare('SELECT COUNT(*) AS c FROM operations WHERE request_id = ?').get(`experiment:${taskId}:run:run-dup:2`)?.c,
+    0,
+    '不得新开 attempt=2 账本',
+  );
+
+  // 换臂重派：在飞 attempt 属 baseline，无检查换臂被拒。
+  await expectGovError(
+    service.dispatchRun('cap-c', { taskId, runId: 'run-dup', armId: 'variant-a' }),
+    'E_REQUEST_INVALID',
+    '换臂',
+  );
+  assert.equal(h.orca.workerStartCalls.length, workerStartsBefore, '换臂拒绝同样不起 worker');
+
+  // runAdmitted 载荷带臂：预算账本的臂归属可查（codex-loop iter1）。
+  const admitted = h.db
+    .prepare("SELECT payload_json FROM events WHERE task_id = ? AND type = 'budget_run_admitted'")
+    .all(taskId)
+    .map((row) => JSON.parse(String(row.payload_json)) as Record<string, unknown>);
+  assert.equal(admitted[0]?.['runId'], 'run-dup');
+  assert.equal(admitted[0]?.['armId'], 'baseline');
+});
+
 test('maxConcurrentRuns 满载：E_BUDGET_EXCEEDED 等待信号（不改状态不停车），运行结束后可派', async () => {
   const h = host();
   const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-conc', maxConcurrentRuns: 1 });

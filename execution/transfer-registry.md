@@ -3,8 +3,11 @@
 > 终态盘点（P3.5，2026-11-21）：19 条登记——10 条闭合、9 条未闭合（均经 src 实据复核，如实标注原因，未静默删除）。未闭合项全部为已登记的可控缺口，无一阻塞收官验收；下一所有者触碰对应文件时按各条修法落地。
 
 ## recovery.ts 下一触碰阶段（必修批）
-- [ ] **未闭合** P1.3 评审 I：recovery.ts:1320/:2149 重派用裸 agentPolicy.executor——v2 resume 丢 executor 阶段通道（修法：loadDeclaredSpecAny＋resolveStageAgentLaunch，见 phase-2.3-report 转移节）。原因：本计划后续阶段未再触碰 recovery.ts，两处仍为裸 `spec.agentPolicy.executor`（P3.5 复核确认行号未变）。
-- [ ] **未闭合** P2.3 评审 I1：recovery.ts accept 等价路径绕规格门且不落豁免记录——恢复面两处 setWritable 前钉 assertSpecGateForAccept＋recordSpecGateExemption 可达（mid-prepare 崩溃恰落 claim↔accept 无门窗口）。原因：正常路径已钉（claims.ts:816 调 assertSpecGateForAccept），恢复等价路径（recovery.ts:1474/:2230 setWritable 前）仍未钉，recovery.ts 无后续触碰阶段。
+- [x] **闭合** P1.3 评审 I：recovery.ts:1320/:2149 重派用裸 agentPolicy.executor——v2 resume 丢 executor 阶段通道（修法：loadDeclaredSpecAny＋resolveStageAgentLaunch，见 phase-2.3-report 转移节）。闭合：codex-loop iter1（2026-11-21）两处均接 `resolveStageAgentLaunch`（联合读取一次 specAny），attempt 事件补 agent/通道回执；换发与 mid-prepare 续跑两路径单测钉通道 agent Command（test/unit/recovery/spec-gate-and-channels.test.ts）。
+- [x] **闭合** P2.3 评审 I1：recovery.ts accept 等价路径绕规格门且不落豁免记录——恢复面两处 setWritable 前钉 assertSpecGateForAccept＋recordSpecGateExemption 可达（mid-prepare 崩溃恰落 claim↔accept 无门窗口）。闭合：codex-loop iter1（2026-11-21）finalizeResumedClaim 与 dispatchReplacementClaim 两处 setWritable 前钉 `assertSpecGateForAccept`（豁免由操作员经既有 API 落 operator_exemptions，恢复面只消费）；无 READY 拒绝与豁免放行两路单测钉（同上测试文件）。
+
+## reviews.ts 下一触碰阶段（P1.3 评审裁定「登记转移」，iter1 补登）
+- [x] **闭合（漏登补记）** P1.3 评审疑虑 2＋复核裁定 2（phase-1.3-report.md:133-137 / phase-1.3-review.md:157）：评审者派工用裸 agentPolicy.reviewer，stageChannels['reviewer'] 可通过 parse 却在派发侧被静默忽略——裁定「登记转移」但本登记漏登该条。闭合：codex-loop iter1（2026-11-21）createReviewSession 与 claims 同构接线（resolveStageAgentLaunch 在任何资源动作之前，fail-closed），review_created 事件补 agent/channelId/settingsPath；fail-closed 与通道生效两路单测钉（test/unit/reviews/reviewer-channels.test.ts）。
 
 ## ports/orca.ts 下一触碰阶段
 - [ ] **未闭合** 发现 N src：变更类动词前 run-use 钉绑定（argv 级 --run 在 task-create 面被机器级绑定压过）；含 declare 裸适配器路径（server.ts:84）与 send 围栏。原因：适配层保持 P1.3 的 argv 钉扎形态，未实施动词前 run-use；试点以驱动侧 run-use 钉扎承载（P3.x 各驱动落地），src 面未再触碰。
