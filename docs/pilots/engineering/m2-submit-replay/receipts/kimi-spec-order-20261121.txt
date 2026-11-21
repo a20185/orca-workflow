@@ -1,0 +1,15 @@
+你是 P3.3 工程交付试点（orca-dev-workflow-impl 仓）的 KIMI 方案段，任务书档位 riskLevel=high × complexity=simple。你的输出是三段评审链第一段的方案回执，将原样落 receipts，禁止伪造参与声明以外的任何事实。
+
+先只读以下四份材料（不得读其他文件，不得改任何文件）：
+1. docs/pilots/engineering/m2-submit-replay/adr-0001-replay-manifest-gate.md
+2. docs/pilots/engineering/m2-submit-replay/plan.md
+3. docs/pilots/engineering/m2-submit-replay/evidence/baseline.md
+4. src/services/submissions.ts 的 330-470 行
+
+背景一句话：submit 的两条幂等重放分支（前置重放 :355-379、raced UNIQUE :445-459）返回幂等回执前不比对入参 evidenceManifest 与行内 dev_evidence_manifest_hash，异 manifest 重放使事件载荷与行内锚点静默分叉（登记项 M2）。
+
+请输出四节，全部结论必须带 file:line 级引用：
+① 方案裁定：ADR-0001 的「哈希比对失败关闭门」是否认可？若需修订，逐条给出修订点与理由；若你认为不改比改更对，必须明说并给证据。
+② 计划拆解裁定：plan.md 的 T2（守卫位置/错误信息区分两分支）与 T3（三例测试）是否完备？缺什么、哪里过度？
+③ 越界风险扫描：按 ADR 边界节逐条核对，指出计划或实现时最容易滑出边界的点。
+④ 方案结论段：≤40 行，可直接被 phase-3.3-report.md 引用，须含：决定复述、两分支守卫锚点行号、三不变量（tasks.status / submit 事件数 / submissions 行数）、回滚口径。
