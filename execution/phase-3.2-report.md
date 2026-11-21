@@ -150,3 +150,12 @@ case 验收质量核验（Phase A 已做，临时目录不进仓）：8 个 case
   注记、§7 配对表 attempt × runId `a<N>` 对账列。修整记录见 DESIGN.md §11；
   只动测试 1 件 + DESIGN.md + 本报告，不纳入其他阶段文件；修后复跑
   judge-deterministic 套件 9/9 绿。
+
+## 控制器冻结（2026-11-21）
+
+- 独立设计评审最终 `FIXES_VERIFIED`（0 Critical / 0 Important / 0 Minor 开放项），
+  基线 `67d48c4＋7ff01c0`；评审者复跑全量单测 469 过 / 1 skip / 0 败、typecheck 0 错。
+- 控制器据此批准 §9 冻结点：DESIGN.md 状态已改为「控制器已批准冻结」，
+  `cases/` 与 `task-spec.json` 同版锁定。后续只允许按冻结设计执行；任何设计
+  变更必须取消后以新任务重新声明，不得在 Phase B 运行中修改。
+- 过程注记：ffd1f42 的 amend 未影响任何已推送历史，按评审记录保留，不再次改写。
