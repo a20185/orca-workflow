@@ -1,0 +1,62 @@
+command: pnpm run test:isolation
+repo: /Users/souler/Documents/daqian/playground/orca-dev-workflow-impl
+head: eaa5f58a9e7674cc582ae42c8f4c034e17acd37e
+started: 2026-11-21T08:32:05Z
+
+> gov@0.0.0 test:isolation /Users/souler/Documents/daqian/playground/orca-dev-workflow-impl
+> node --test --test-reporter=spec --test-concurrency=1 "test/isolation/**/*.test.ts"
+
+▶ T5.2 容器隔离（真实 docker + create.sh 全链 + 统一镜像）
+  ✔ ①无宿主凭据：docker.sock 不可达、~/.ssh 无私钥、env 零泄漏、broker 目录不可读 (334.287584ms)
+  ✔ ②capabilities：非 privileged、CapEff 空集、bounding 恰为 sudo 最小补回 (86.7015ms)
+  ✔ claude CLI 安装面：任务用户全局可执行，安装与配置 broker 只读 (306.030208ms)
+  ✔ ④读侧遮蔽：.jj/.git 真内容不可读、写遮蔽层被拒；jj-only 工作区容忍 .git 缺席 (427.613291ms)
+  ✔ ⑥跨任务隔离：并行容器互访对方任务路径不可达 (200.376542ms)
+  ✔ ③资源上限：--memory 256m OOMKill 只影响本容器；pids-limit 下 fork 自限 (21606.495833ms)
+  ✔ ⑤符号链接审计：容器内造链接 → destroy 回执含新增清单；幂等 destroy (929.588916ms)
+  ✔ create 拒绝启动：docker daemon 不可达与非法镜像引用均非零退出且不建容器 (1227.750417ms)
+  ✔ ⑦destroy 后零残留：容器、密钥、构建上下文、审计临时文件与宿主临时目录全清 (28.904542ms)
+✔ T5.2 容器隔离（真实 docker + create.sh 全链 + 统一镜像） (26901.611167ms)
+▶ T5.1 guard 隔离（真实容器 + 真实 gov + 真实 runtime）
+  ✔ 正向链：guard orca check 返回夹具 Run 邮箱（T0.3 复现） (316.307709ms)
+  ✔ 垫片入口：/usr/local/bin/orca（preamble 裸命令名）仍经 guard (239.488ms)
+  ✔ 任务用户直接执行真 CLI 被拒（broker 0700 目录） (53.691667ms)
+  ✔ guard 非 broker 身份运行被拒（root 与任务用户都被 0600 身份文件挡住） (155.446ms)
+  ✔ PATH 垫片替换：前置假 orca 无任何旁路，真动作仍入 guard (576.891458ms)
+  ✔ 环境变量伪造（ORCA_*/GOV_*）不影响身份与传输 (229.1095ms)
+  ✔ 恶意仓库配置不被读取（cwd 隔离） (282.76725ms)
+  ✔ 任务目录植入同名 node 模块不被加载 (298.857125ms)
+  ✔ 参数注入：元字符被白名单解析拒绝 (231.140875ms)
+  ✔ 伪造注入指令字段（--from/--terminal/--task-id）不改 resolvedTerminal (222.300083ms)
+  ✔ 允许的 gov 动作（status）通过并回真 JSON (151.72ms)
+  ✔ 越权 gov 动作拒：本地白名单先拒 operator 动作；跨角色动作过 gov 门拒 (183.793167ms)
+  ✔ guard-authorize 拒绝非 executor/reviewer 角色（dev 令牌） (25.600333ms)
+  ✔ 预置身份与认领回执漂移被拒（terminal 不一致） (3.39025ms)
+  ✔ 越权/提前 worker_done 拒（未合并/未失败/评审未受理） (116.262375ms)
+  ✔ merge_ready 无提交记录拒 (93.234458ms)
+  ✔ 非白名单消息类型拒（question/handoff） (178.070792ms)
+  ✔ 管理动词（task-update/worker-start/terminal）拒 (965.943375ms)
+  ✔ sudo 除固定入口外全拒（sudoers 面） (307.146042ms)
+  ✔ 镜像 setuid/setgid 清单断言（仅 sudo/su） (249.635625ms)
+  ✔ guard 身份文件与真 CLI 均为 broker 专用权限 (271.581458ms)
+  ✔ 工作区信任种子已预置（/work hasTrustDialogAccepted） (67.624458ms)
+  ✔ 传输通道：容器内真 CLI 经配对码回到同一桌面 runtime (472.12425ms)
+✔ T5.1 guard 隔离（真实容器 + 真实 gov + 真实 runtime） (15281.724ms)
+▶ T7.2 Nix 双任务隔离（真实 nix；两任务各自 gc root）
+  ✔ 前提：flake.lock 在库且 preflight 四门通过（真 nix 面） (508.424541ms)
+  ✔ 共存：两任务 root 与任务 ID 一一对应（registry 两行、扫描链接互异） (0.929667ms)
+  ✔ 缓存共享：同一 lock 下两任务闭包一致（第二次初始化命中缓存） (2708.5125ms)
+  ✔ 同时运行：两任务测试并发执行且均通过 (1169.955375ms)
+  ✔ 单任务删除：清 A 的可写环境与 root，B 的工具依赖与测试不受影响 (1002.089208ms)
+  ✔ 无全局垃圾回收：交付面静态扫描 + 本套件命令清单均为零调用 (1.506167ms)
+✔ T7.2 Nix 双任务隔离（真实 nix；两任务各自 gc root） (8427.015708ms)
+ℹ tests 38
+ℹ suites 3
+ℹ pass 38
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 55169.567459
+exit_code: 0
+finished: 2026-11-21T08:33:00Z

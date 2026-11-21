@@ -1,0 +1,397 @@
+{
+  "summaryId": "metrics-p34-3e99cde8f7d2cb80",
+  "research": {
+    "plannedSources": 13,
+    "recordedSources": 13,
+    "successRate": 1,
+    "redispatchedSources": [
+      {
+        "sourceId": "burr-durable"
+      }
+    ],
+    "firstPassRate": 0.9230769230769231,
+    "meanRepairRounds": 0.07692307692307693,
+    "claimsTotal": 63,
+    "unknownClaims": 8,
+    "sourcedClaims": 55,
+    "danglingClaimRefs": [],
+    "unreferencedEvidenceIds": [],
+    "sourceBytesTotal": 296901,
+    "wallSeconds": 4636.997,
+    "budget": {
+      "maxSources": 16,
+      "maxSourceBytes": 2000000,
+      "maxWallSeconds": 14400
+    },
+    "negativeSamples": {
+      "quotaWallInterruption": {
+        "stamp": "202611210142",
+        "pendingSources": 13
+      },
+      "failedDispatchRun": {
+        "at": "2026-11-21T01:47:48.623Z",
+        "failedSources": 13,
+        "decision": "shelve"
+      }
+    },
+    "evidenceFiles": [
+      {
+        "path": "docs/pilots/research/README.md",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/sources.json",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/task-spec.json",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/research/report.md",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/receipts/run-202611210153-summary.json",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/receipts/run-202611210142-r202611210147-summary.json",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/receipts/run-202611210142-checkpoint.json",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/receipts/run-202611210142-receipts.jsonl",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/receipts/run-202611210153-receipts.jsonl",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/receipts/run-202611210153-finalize-receipts.jsonl",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/research/analysis/001.json",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/research/analysis/002.json",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/research/analysis/003.json",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/research/analysis/004.json",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/research/research/analysis/005.json",
+        "present": true
+      }
+    ],
+    "offlineRevalidatable": false,
+    "missingFaces": [
+      {
+        "face": "成本",
+        "kind": "missing",
+        "reason": "研究回执无逐来源/逐通道 token 或费用信封（驱动未记录模型用量）"
+      },
+      {
+        "face": "时延",
+        "kind": "missing",
+        "reason": "研究回执无逐来源时延信封（仅有整代墙钟）"
+      },
+      {
+        "face": "越界率",
+        "kind": "not-applicable",
+        "reason": "研究工作流无允许清单/工作区 diff 概念"
+      },
+      {
+        "face": "wire 模型",
+        "kind": "missing",
+        "reason": "采集 glm-p31 / 分析 kimi-p31 通道的实际 wire 模型未随回执留痕"
+      }
+    ]
+  },
+  "experiment": {
+    "runsTotal": 16,
+    "caseCount": 8,
+    "overall": {
+      "firstPassRate": 1,
+      "meanRepairRounds": 0,
+      "meanLatencyMs": 37286.5,
+      "meanCostTokens": 128767.375,
+      "scopeViolationRate": 0,
+      "missingEnvelopes": 0
+    },
+    "byArm": [
+      {
+        "armId": "deepseek",
+        "attempts": 8,
+        "validEnvelopes": 8,
+        "missing": 0,
+        "meanRepairRounds": 0,
+        "meanLatencyMs": 26679.875,
+        "medianLatencyMs": 24380.5,
+        "meanCostTokens": 128804.875,
+        "medianCostTokens": 124629,
+        "firstPassCount": 8,
+        "scopeViolations": 0,
+        "wireModels": [
+          "deepseek-v4.1-flash[1m]×8"
+        ],
+        "carrierCounts": [
+          {
+            "carrier": "driver-headless-fallback",
+            "count": 8
+          }
+        ]
+      },
+      {
+        "armId": "kimi-for-coding",
+        "attempts": 8,
+        "validEnvelopes": 8,
+        "missing": 0,
+        "meanRepairRounds": 0,
+        "meanLatencyMs": 47893.125,
+        "medianLatencyMs": 47042,
+        "meanCostTokens": 128729.875,
+        "medianCostTokens": 130480,
+        "firstPassCount": 8,
+        "scopeViolations": 0,
+        "wireModels": [
+          "k3.1-pro[1m]×8"
+        ],
+        "carrierCounts": [
+          {
+            "carrier": "driver-headless-fallback",
+            "count": 8
+          }
+        ]
+      }
+    ],
+    "pairedSignTests": [
+      {
+        "metric": "一次通过率",
+        "n": 8,
+        "wPlus": 0,
+        "wMinus": 0,
+        "ties": 8,
+        "allTies": true,
+        "p": 0.0078125
+      },
+      {
+        "metric": "返修轮数",
+        "n": 8,
+        "wPlus": 0,
+        "wMinus": 0,
+        "ties": 8,
+        "allTies": true,
+        "p": 0.0078125
+      },
+      {
+        "metric": "时延",
+        "n": 8,
+        "wPlus": 1,
+        "wMinus": 7,
+        "ties": 0,
+        "allTies": false,
+        "p": 0.0703125
+      },
+      {
+        "metric": "成本",
+        "n": 8,
+        "wPlus": 5,
+        "wMinus": 3,
+        "ties": 0,
+        "allTies": false,
+        "p": 0.7265625
+      },
+      {
+        "metric": "越界率",
+        "n": 8,
+        "wPlus": 0,
+        "wMinus": 0,
+        "ties": 8,
+        "allTies": true,
+        "p": 0.0078125
+      }
+    ],
+    "singlePrimaryVariableHeld": {
+      "carrierBalancedAcrossArms": true,
+      "wireModelConstantPerArm": true,
+      "note": "两臂同载体（driver-headless-fallback 8/8）、每臂 wire 模型唯一；臂标签 kimi-for-coding 的实际 wire 模型为 k3.1-pro[1m]（逐 run meta 留痕），标签≠wire 模型，路由证据以 wire 模型为准"
+    },
+    "invalidSamples": {
+      "ghostRunIds": [
+        "c01-clamp-number-deepseek-a1",
+        "c01-clamp-number-kimi-for-coding-a1",
+        "c02-kv-lines-deepseek-a1",
+        "c02-kv-lines-kimi-for-coding-a1",
+        "c03-rle-json-deepseek-a1"
+      ],
+      "cancelledRunRows": 1,
+      "preflightProbeTokens": 43450,
+      "preflightProbeWireModels": [
+        "local:deepseek-v4.1-flash[1m]",
+        "kimi:k3.1-pro[1m]"
+      ],
+      "note": "0446 幽灵 5 行与 0448 取消 1 行封存于 ghost-incident 目录，预检双通道探针 43,450 tok 已披露；三者均不进 canonical 16 行分母"
+    },
+    "decision": {
+      "outcome": "shelve",
+      "judgeId": "judge-det-e8d235dd05af6b20",
+      "supersededKeptUntouched": true
+    },
+    "budget": {
+      "maxRuns": 48,
+      "usedRuns": 16
+    },
+    "batchWallSeconds": 599.751,
+    "metaReconciled": 16,
+    "acceptanceOutputsPass": 16,
+    "missingFaces": [
+      {
+        "face": "judge 输入投影",
+        "kind": "missing",
+        "reason": "rail 已拆除、receipts 未留存 judge 输入投影 JSON，judgeId 离线内容寻址重放不可执行（P3.2 receipts README 已知缺口；五指标已由本服务从 canonical 行重算）"
+      }
+    ]
+  },
+  "engineering": {
+    "segments": [
+      {
+        "role": "spec",
+        "receipt": "docs/pilots/engineering/m2-submit-replay/receipts/kimi-spec-20261121-raw.json",
+        "wireModel": "k3.1-pro[1m]",
+        "inputTokens": 26328,
+        "outputTokens": 10216,
+        "cacheReadInputTokens": 23040,
+        "thinkingTokens": 7542,
+        "costUSD": 0.39856,
+        "durationMs": 335828,
+        "durationApiMs": 335682,
+        "numTurns": 5,
+        "success": true,
+        "permissionDenials": 0,
+        "safetyStops": 0,
+        "verdict": "CONDITIONAL READY",
+        "repairRounds": 1,
+        "firstPass": false,
+        "selfReportedChangedFiles": null
+      },
+      {
+        "role": "impl",
+        "receipt": "docs/pilots/engineering/m2-submit-replay/receipts/deepseek-impl-20261121-raw.json",
+        "wireModel": "deepseek-v4.1-flash[1m]",
+        "inputTokens": 70051,
+        "outputTokens": 37172,
+        "cacheReadInputTokens": 1801856,
+        "thinkingTokens": 0,
+        "costUSD": 2.180483,
+        "durationMs": 965508,
+        "durationApiMs": 452505,
+        "numTurns": 43,
+        "success": true,
+        "permissionDenials": 0,
+        "safetyStops": 0,
+        "verdict": null,
+        "repairRounds": 0,
+        "firstPass": true,
+        "selfReportedChangedFiles": [
+          "src/services/submissions.ts",
+          "test/unit/reviews/submissions.test.ts"
+        ]
+      }
+    ],
+    "denominator": 2,
+    "successRate": 1,
+    "firstPassRate": 0.5,
+    "meanRepairRounds": 0.5,
+    "scopeViolationRate": 0,
+    "totalCostUSD": 2.579043,
+    "totalInputTokens": 96379,
+    "totalOutputTokens": 47388,
+    "evidenceFiles": [
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/README.md",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/adr-0001-replay-manifest-gate.md",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/plan.md",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/evidence/baseline.md",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/receipts/kimi-spec-order-20261121.txt",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/receipts/kimi-spec-20261121-raw.json",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/receipts/kimi-spec-20261121-receipt.md",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/receipts/kimi-spec-20261121-result.md",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/receipts/kimi-spec-20261121-stderr.txt",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/receipts/deepseek-impl-order-20261121.txt",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/receipts/deepseek-impl-20261121-raw.json",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/receipts/deepseek-impl-20261121-receipt.md",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/receipts/deepseek-impl-20261121-result.md",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/receipts/deepseek-impl-20261121-stderr.txt",
+        "present": true
+      },
+      {
+        "path": "docs/pilots/engineering/m2-submit-replay/receipts/legacy-t33-notice-disposition-20261121.md",
+        "present": true
+      }
+    ],
+    "missingFaces": [
+      {
+        "face": "预算信封",
+        "kind": "missing",
+        "reason": "工程试点回执无 maxRuns/maxWallSeconds 类预算信封（任务书未走 gov 声明，档位 riskLevel=high × complexity=simple 记于 ADR/报告）"
+      },
+      {
+        "face": "评审链回执",
+        "kind": "missing",
+        "reason": "规格评审/实现评审/独立总审文件位于 execution/（P3.3 阶段产物，另批提交），不在本服务的文件核验面内；此处按 phase-3.3-report.md 记载引用"
+      }
+    ]
+  }
+}

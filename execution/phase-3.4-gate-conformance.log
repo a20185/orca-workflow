@@ -1,0 +1,29 @@
+command: pnpm run test:conformance
+repo: /Users/souler/Documents/daqian/playground/orca-dev-workflow-impl
+head: eaa5f58a9e7674cc582ae42c8f4c034e17acd37e
+started: 2026-11-21T08:33:04Z
+
+> gov@0.0.0 test:conformance /Users/souler/Documents/daqian/playground/orca-dev-workflow-impl
+> node --test --test-reporter=spec --test-concurrency=1 "test/conformance/**/*.test.ts"
+
+✔ cfm-s1 [state] 合法全链状态机：七个状态逐级迁移、事件序完整、认领 RELEASED、资源零残留 (7171.245916ms)
+✔ cfm-s2 [state] 非法迁移与认领唯一性：重复认领/令牌错绑/终态后动作按错误码拒绝；取消后全量清理回执 (4001.570584ms)
+✔ cfm-i1 [identity] 评审者身份三拒：声明者/历史认领者/当前认领者逐个换人，新鲜候选可用，令牌门拒绝越权 (9693.6435ms)
+✔ cfm-e1 [evidence] 签核证据门矩阵：五类缺陷逐项拒绝、评审不失效，补齐后同会话通过并落证据行 (6109.567209ms)
+✔ cfm-v1 [versioning] 目标漂移：requiresRebase → rebase 新版本 → 全链 APPROVED → 签核后漂移失效回 CHANGES_REQUESTED (6702.671458ms)
+✔ cfm-v1b [versioning] APPROVED 后目标移动：completeTask 拒绝合并、旧签核失效回 CHANGES_REQUESTED (5833.201583ms)
+✔ cfm-v2 [versioning] 提交后修改：退回恢复时工作副本偏离受审提交 → WORKSPACE_DIVERGED，不恢复写入 (6142.1925ms)
+✔ cfm-r1 [recovery] 认领链不确定退出 → UNCERTAIN 阻断 → 查明 DONE → confirm 复用资源续跑 → 全链完成 (10233.522125ms)
+✔ cfm-x1 [isolation] 环境隔离边界：评审期开发环境冻结（pause+exec 拒绝）、容器非特权 1000:1000、恢复/销毁有回执 (6146.643667ms)
+✔ cfm-c1 [cleanup] task fail 全量清理：回执齐全、资源归零、重复清理幂等（零新外部调用） (4014.385791ms)
+✔ cfm-c2 [cleanup] REVIEW_REQUESTED 人工取消：在飞评审随取消销毁（中止路径无需结论），全量清理回执 (5544.253875ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 11
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 82228.073375
+exit_code: 0
+finished: 2026-11-21T08:34:26Z
