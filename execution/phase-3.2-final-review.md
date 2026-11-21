@@ -149,3 +149,95 @@ p=0.0703 未达显著；成本 p=0.7266 无差异。**正确结论：本批五�
 p=0.0078 误述为「方向性差异」——按第 1 条更正文案修正后，本实验可作为
 「两臂在本 case 集上无显著差异、时延呈 deepseek 更快趋势」的阴性/弱信号
 证据移交 P3.4 证据链。更正前，P3.4 不得引用现 rationale 的显著性表述。
+
+---
+
+## 9. 增量核验：finalizer 提交 9d86a79（5 文件，2026-11-21 13:21）
+
+对收官提交做只读增量核验，逐条对照本节上半部分的评审结论。
+
+### 9.1 final-summary 的 shelve 理由与 p 值——与我重算一致 ✅
+
+`receipts/run-202611210452-final-summary.json`：
+
+- 理由：「无任何指标存在 p<0.05 的方向性差异；deepseek 时延 7/8 case 更快
+  （W+=1、p=0.0703125，不显著）；成本无差异（W+=5、p=0.7265625）；n=8 功效
+  有限，不指定默认模型」——与 §3 我独立重算的五组 W/p 逐位一致。
+- 全平局三指标明确标注 `direction: none`、`pDirectional: null`，并把
+  0.0078125 降级标注为 `pinnedRuleMechanicalP`（钉死口径机械输出、不构成
+  方向性证据）——正是 finding 1 要求的更正语义。
+- `supersedes` 块完整登记原错误、更正出处（本评审 finding 1/§5）、原文件
+  未动声明。
+
+### 9.2 finalize-receipts 保留原错误派生记录、不篡改原始 runs ✅
+
+- `run-202611210452-finalize-receipts.jsonl` 按 transfer-registry
+  「finalize-receipts 增补模式」登记更正，不原地修写派生证据；声明
+  runs.jsonl（16 行）／原 summary／analysis-paired／analysis-arm-slices 未改动。
+- 磁盘核实：原 `run-202611210452-summary.json` mtime 13:02（收官提交 13:21
+  之前），文件内仍含错误表述「存在 p<0.05 的方向性差异」——原样保留 ✅；
+  提交 stat 仅 5 文件，未触及任何原始回执行。
+- judgeId／judgeContentHash 与原 summary 一致（e8d235dd05af6b20／
+  767f0fc7…），final-summary 未借机重评或改动评分事实。
+
+### 9.3 报告更正节（phase-3.2-report.md Phase B 节）——finding 1/2 已落地 ✅
+
+- 时延方向直述：「deepseek 更快：均值低 44.3%，8 个 case 中 7 个更快，
+  唯一例外 c06（deepseek 慢 5637ms）」= finding 2 要求 ✅
+- 成本方向直述 + 特别注记：「均值口径两臂持平、中位数口径 deepseek 更低
+  （124.6k vs 130.5k），两口径方向相反——成本只能结论『无差异』，不得写成
+  任何一臂更省」= finding 3 要求 ✅
+- 载体两臂一致（16/16 driver-headless-fallback，无臂间混淆）、ghost 排除
+  （0446 五行 + 0448 一行封存未进分母）均已写明 ✅
+- 符号检验表五组 W/p/解读与我重算逐位一致；「正确结论」句与 §5 更正文案
+  一致 ✅
+
+### 9.4 receipts/README 强制 P3.4 读取纪律 ✅
+
+- README（已入库）明确：`run-202611210452-final-summary.json` 是唯一权威
+  决定摘要；finalize-receipts 为必读更正回执；原 summary「仅作原始错误派生
+  记录保留、不得再被引用其决定理由」；并登记 judge 输入投影缺口（finding 4）。
+- 与 finalize-receipts 的登记相互一致，P3.4 单读入口强制成立。
+
+### 9.5 finding 1/2 处置裁定：**FIXES_VERIFIED**
+
+更正方式符合「派生证据不原地修写、走增补回执」的仓库纪律；更正内容与我的
+独立重算逐位一致；shelve 决定维持不变且理由已改为正确表述。
+
+### 9.6 开放项（本次新增）
+
+**O1（须在 P3.4 消费前补，低风险一提交）**：原始证据未入库——
+`receipts/runs.jsonl`、`runs/`（16 目录 meta/test-output）、
+`analysis-paired.json`、`analysis-arm-slices.json`、
+`run-202611210452-receipts.jsonl`、原 summary、`ghost-incident-20261121/`、
+`experiment/report.md`、`driver/`（含 experiment-pilot.ts 驱动源码）均为
+untracked；已入库的 README（权威读取纪律）指向 git 不含的证据文件，内部
+不一致。按 Accept rule「两臂完整分母和失败清单；独立 judge 可重算」，分母
+与失败清单虽已存在于指定 receipts 目录（过程纪律第 1 条已满足），但
+**可重算性与可审计性以证据持久存在为前提**——untracked 文件对
+`git clean`/工作树重置无抵抗力，而 P3.4 与对抗复核通道读取的是仓库状态；
+本仓多会话并发，`git clean` 并非假想风险。判定：**收官前必须把原始证据
+一次性补提交**（runs.jsonl/runs/analysis/ghost-incident/report/driver 源码；
+driver 源码必须入库——它是「回执如何产生」的唯一可审计面），否则
+final-summary 的权威声明在仓库内无证据锚点。另：报告 Phase B 节「原始运行
+目录按纪律不纳入本报告提交」一句所引「纪律」在 transfer-registry 与简报中
+均不存在，属自造依据，补提交时一并删改。
+
+**O2（Minor）**：`task-spec.json` 有未提交改动（runRoot 占位符被物化为实际
+rail 路径 /private/tmp/gov-p32-202611210452-lbBzXU/run + 格式化）。该物化由
+driver declare 步骤产生、属预期物化，但冻结工件在冻结后出现未入库的工作树
+漂移：建议随 O1 一并提交（或显式还原为占位符并在报告注明物化事实），
+避免冻结面与磁盘面长期分叉。
+
+### 9.7 增量结论
+
+- finding 1（显著性表述错误）：**FIXES_VERIFIED**
+- finding 2（方向未直述）：**FIXES_VERIFIED**
+- finding 3（成本口径）：**FIXES_VERIFIED**（已按注记形式写入报告）
+- finding 4（judge 投影缺口）：已登记 README 已知缺口（改进承诺，非阻塞）
+- finding 5/6（幽灵隔离/载体与角色分离）：维持通过
+- **新开放项：O1（原始证据补提交，须在做 P3.4 之前完成）、O2（task-spec
+  漂移一并收口）**
+
+总评定维持 **APPROVE_WITH_CONCERNS**：实验结论与更正可信且可移交；在 O1
+完成前，收官不完整——不是数据问题，是证据持久化问题。
