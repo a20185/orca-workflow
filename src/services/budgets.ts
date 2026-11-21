@@ -67,15 +67,48 @@ export function countActiveTasks(db: DatabaseSync): number {
  * accept 进 IN_REVIEW；其后任何任务的 accept 都被 assertReviewAcceptAdmission
  * 拦住，IN_REVIEW 恒不超过 maxActiveReviews（iter1 只堵创建门时，两任务依次
  * 建评审、依次 accept 可同时 IN_REVIEW 突破上限）。
+ *
+ * codex-loop iter3 口径补全（取消不提前释放）：cancel 路径只翻 CANCELLED +
+ * 登记清理意图，在飞评审 worker 的 stop/结算由 T3.3 清理执行器完成——只认
+ * IN_REVIEW 会让名额在 worker 实际停止前释放，另一任务 accept 即超发。补计：
+ * CANCELLED 且其**最新评审行**（与 fullResourceRefs/consumeCleanupIntents 的
+ * 收尾范围同源，按 rowid 取最新）未出结论（verdict=aborted 占位）、带派工、
+ * 且该派工的 dispatch 清理项未到 done（含未登记——登记即消费 cleanup_intent）。
+ * 释放通道 = runCleanup 执行 dispatch 项置 done；派工行状态 failed 同样不
+ * 释放（fail-closed，清理可重试）。非取消路径不补计：结论落地即按 iter2 口径
+ * 释放，评审位与 worker 拆卸的先后与既有收尾语义一致。
  */
 export function countActiveReviews(db: DatabaseSync, excludeTaskId?: string): number {
-  const row =
-    excludeTaskId === undefined
-      ? db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'IN_REVIEW'").get()
-      : db
-          .prepare("SELECT COUNT(*) AS c FROM tasks WHERE status = 'IN_REVIEW' AND task_id <> ?")
-          .get(excludeTaskId);
-  return Number(row?.c ?? 0);
+  const excludeParams = excludeTaskId === undefined ? [] : [excludeTaskId];
+  const inReview = db
+    .prepare(
+      `SELECT COUNT(*) AS c FROM tasks WHERE status = 'IN_REVIEW'${
+        excludeTaskId === undefined ? '' : ' AND task_id <> ?'
+      }`,
+    )
+    .get(...excludeParams);
+  const cancelledInFlight = db
+    .prepare(
+      `SELECT COUNT(*) AS c
+         FROM tasks t
+         JOIN reviews r
+           ON r.rowid = (SELECT MAX(r2.rowid) FROM reviews r2
+                           JOIN submissions s2 ON s2.submission_id = r2.submission_id
+                           JOIN claims c2 ON s2.claim_id = c2.claim_id
+                          WHERE c2.task_id = t.task_id)
+        WHERE t.status = 'CANCELLED'
+          AND r.verdict = 'aborted'
+          AND r.dispatch_id IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM cleanup_items ci
+                            WHERE ci.task_id = t.task_id
+                              AND ci.kind = 'dispatch'
+                              AND ci.ref_id = r.dispatch_id
+                              AND ci.status = 'done')${
+            excludeTaskId === undefined ? '' : ' AND t.task_id <> ?'
+          }`,
+    )
+    .get(...excludeParams);
+  return Number(inReview?.c ?? 0) + Number(cancelledInFlight?.c ?? 0);
 }
 
 /**

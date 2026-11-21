@@ -9,12 +9,19 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { GovError } from '../../../src/domain/errors.ts';
-import { OrcaAdapterError, type WorkerStartReceipt } from '../../../src/adapters/orca.ts';
-import type { OrcaPort } from '../../../src/services/ports.ts';
+import {
+  OrcaAdapterError,
+  type WorkerSettleReceipt,
+  type WorkerShowReceipt,
+  type WorkerStartReceipt,
+} from '../../../src/adapters/orca.ts';
+import type { OrcaPort, OrcaSettlementPort } from '../../../src/services/ports.ts';
 import { insertClaim, insertTask, openMigratedMemoryDb } from '../state/testing.ts';
 import { createFakeHost, declareSampleTask, sampleSpec } from '../claims/testing.ts';
 import { createClaimService } from '../../../src/services/claims.ts';
 import { createReviewService } from '../../../src/services/reviews.ts';
+import { archiveTask, consumeCleanupIntents, runCleanup } from '../../../src/services/cleanup.ts';
+import { createHandlerRegistry, registerCoreHandlers, type ActionContext } from '../../../src/api.ts';
 import {
   assertReviewAdmission,
   assertTaskClaimAdmission,
@@ -24,7 +31,17 @@ import {
   MAX_ACTIVE_TASKS,
   PRODUCTION_CONCURRENCY_LIMITS,
 } from '../../../src/services/budgets.ts';
-import { createReviewHost, setupActiveTask, submitForReview, sampleReviewSpec, approveManual, fullReviewEvidence } from '../reviews/testing.ts';
+import {
+  createReviewHost,
+  FakeReviewOrca,
+  makeReviewService,
+  makeSubmissionService,
+  setupActiveTask,
+  submitForReview,
+  sampleReviewSpec,
+  approveManual,
+  fullReviewEvidence,
+} from '../reviews/testing.ts';
 
 // ---------------------------------------------------------------------------
 // 计数口径与准入断言
@@ -306,6 +323,173 @@ test('评审 accept 并发门：两任务各建评审 session 后第二个 accep
       session: sessionB.reviewerCapabilityId ?? 'reviewer',
     });
     assert.equal(acceptedB.taskStatus, 'IN_REVIEW');
+  } finally {
+    h.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// codex-loop iter3：取消不提前释放评审位（countActiveReviews 口径）与
+// review-accept 生产装配接线（api.ts 注册的 handler 带并发门）
+// ---------------------------------------------------------------------------
+
+/** 结算面可用的假 Orca：dispatch 清理项需要 workerStop/workerRelease 回执。 */
+class SettleReviewOrca extends FakeReviewOrca implements OrcaSettlementPort {
+  readonly workerReleaseCalls: string[] = [];
+  private readonly settleReceipt = (dispatch: string): WorkerSettleReceipt => ({
+    dispatchId: dispatch,
+    state: 'settled',
+    alreadySettled: true,
+    processAction: 'none',
+  });
+
+  override async workerStop(dispatch: string): Promise<{ ok: true; raw: WorkerSettleReceipt }> {
+    return { ok: true, raw: this.settleReceipt(dispatch) };
+  }
+
+  async workerShow(dispatch: string): Promise<{ ok: true; raw: WorkerShowReceipt }> {
+    throw new Error(`本测试不应调用 workerShow: ${dispatch}`);
+  }
+
+  async workerAbandon(dispatch: string): Promise<{ ok: true; raw: WorkerSettleReceipt }> {
+    throw new Error(`本测试不应调用 workerAbandon: ${dispatch}`);
+  }
+
+  async workerRelease(dispatch: string): Promise<{ ok: true; raw: WorkerSettleReceipt }> {
+    this.workerReleaseCalls.push(dispatch);
+    return { ok: true, raw: this.settleReceipt(dispatch) };
+  }
+}
+
+test('取消带在跑评审的任务：评审名额不提前释放，清理结算后释放（codex-loop iter3）', async () => {
+  const h = createReviewHost();
+  try {
+    const taskA = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-cancel-slot-a' }));
+    const taskB = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-cancel-slot-b' }));
+    await submitForReview(h, taskA);
+    await submitForReview(h, taskB);
+    const reviews = createReviewService({
+      db: h.db,
+      config: h.config,
+      orca: h.orca,
+      jj: h.jj,
+      env: h.env,
+      stepTimeoutMs: h.stepTimeoutMs,
+      concurrency: PRODUCTION_CONCURRENCY_LIMITS,
+    });
+    // 双方建 session 时无人 IN_REVIEW（排队态不占位，iter1 口径），都放行。
+    const sessionA = await reviews.onMergeReady({ taskId: taskA.taskId, session: 'gov-poll' });
+    const sessionB = await reviews.onMergeReady({ taskId: taskB.taskId, session: 'gov-poll' });
+    await reviews.reviewAccept({
+      taskId: taskA.taskId,
+      reviewId: sessionA.reviewId,
+      tokenReviewId: sessionA.reviewId,
+      session: sessionA.reviewerCapabilityId ?? 'reviewer',
+    });
+
+    // 取消 A：任务翻 CANCELLED、只登记清理意图——评审 worker 尚未被 stop。
+    await makeSubmissionService(h).cancel({ taskId: taskA.taskId, session: 'gov-op', reason: 'op-cancel' });
+
+    // 缺口复现点：iter3 前 countActiveReviews 只认 IN_REVIEW，A 离开 IN_REVIEW
+    // 即释放名额（实际评审 worker 仍在跑）。
+    assert.equal(countActiveReviews(h.db), 1, '取消后评审位仍被在飞评审占用');
+    assert.equal(countActiveReviews(h.db, taskA.taskId), 0, '自排除口径不变');
+    await assert.rejects(
+      reviews.reviewAccept({
+        taskId: taskB.taskId,
+        reviewId: sessionB.reviewId,
+        tokenReviewId: sessionB.reviewId,
+        session: sessionB.reviewerCapabilityId ?? 'reviewer',
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof GovError);
+        assert.equal(err.code, 'E_BUDGET_EXCEEDED');
+        assert.ok(err.message.includes('保持等待'), '拒绝是等待信号');
+        return true;
+      },
+    );
+    assert.equal(
+      String(h.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskB.taskId)?.status),
+      'REVIEW_REQUESTED',
+      'B 保持排队，治理状态不变',
+    );
+
+    // 释放通道 = T3.3 真实链路：消费 cleanup_intent 登记台账 → 归档（认领侧
+    // 门控前置）→ runCleanup 执行 → 评审派工项 done。
+    const orca = new SettleReviewOrca();
+    const cleanupDeps = { db: h.db, config: h.config, jj: h.jj, env: h.env, orca };
+    consumeCleanupIntents(cleanupDeps, { taskId: taskA.taskId, actor: 'gov-op' });
+    await archiveTask(cleanupDeps, { taskId: taskA.taskId, actor: 'gov-op' });
+    const receipt = await runCleanup(cleanupDeps, { taskId: taskA.taskId, actor: 'gov-op' });
+    assert.equal(receipt.failed + receipt.pending, 0, `清理项应全部 done: ${JSON.stringify(receipt.items)}`);
+    assert.equal(countActiveReviews(h.db), 0, '评审派工清理结算后名额释放');
+
+    const acceptedB = await reviews.reviewAccept({
+      taskId: taskB.taskId,
+      reviewId: sessionB.reviewId,
+      tokenReviewId: sessionB.reviewId,
+      session: sessionB.reviewerCapabilityId ?? 'reviewer',
+    });
+    assert.equal(acceptedB.taskStatus, 'IN_REVIEW');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('生产装配 review-accept：api.ts 注册的 handler 携带并发门（codex-loop iter3）', async () => {
+  const h = createReviewHost();
+  try {
+    const taskA = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-api-accept-a' }));
+    const taskB = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-api-accept-b' }));
+    await submitForReview(h, taskA);
+    await submitForReview(h, taskB);
+    // 铺轨用未注入并发的服务直连（门随装配注入是本仓口径）。
+    const sessionA = await makeReviewService(h).onMergeReady({ taskId: taskA.taskId, session: 'gov-poll' });
+    const sessionB = await makeReviewService(h).onMergeReady({ taskId: taskB.taskId, session: 'gov-poll' });
+
+    // 生产装配形状：registerCoreHandlers 以 reviewDeps.concurrency 注册全部评审
+    // 动作——iter3 前该装配漏传 review-accept 的并发配置，生产 accept 无门。
+    const registry = createHandlerRegistry();
+    registerCoreHandlers(registry, {
+      config: h.config,
+      configPath: '',
+      reviewDeps: {
+        orca: h.orca,
+        jj: h.jj,
+        env: h.env,
+        stepTimeoutMs: h.stepTimeoutMs,
+        concurrency: PRODUCTION_CONCURRENCY_LIMITS,
+      },
+    });
+    const acceptHandler = registry.lookup('review-accept');
+    assert.ok(acceptHandler !== undefined, 'review-accept 应已注册');
+    const reviewCtx = (taskId: string, reviewId: string): ActionContext => ({
+      db: h.db,
+      dbPath: ':memory:',
+      config: h.config,
+      configPath: '',
+      token: {
+        capabilityId: `rev-cap-${reviewId}`,
+        role: 'reviewer',
+        taskId,
+        claimId: null,
+        reviewId,
+        actions: ['review-accept'],
+        expiresAt: null,
+      },
+      payload: { taskId },
+    });
+
+    const acceptedA = (await acceptHandler(reviewCtx(taskA.taskId, sessionA.reviewId))) as {
+      taskStatus: string;
+    };
+    assert.equal(acceptedA.taskStatus, 'IN_REVIEW');
+    // A 在审时，经生产注册的 handler accept B 必须被 assertReviewAcceptAdmission 拦。
+    await assert.rejects(acceptHandler(reviewCtx(taskB.taskId, sessionB.reviewId)), (err: unknown) => {
+      assert.ok(err instanceof GovError);
+      assert.equal(err.code, 'E_BUDGET_EXCEEDED');
+      return true;
+    });
   } finally {
     h.dispose();
   }

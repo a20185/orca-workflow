@@ -92,9 +92,12 @@ const hostRootSchema = z
   .refine((p) => p.startsWith('/'), { message: '必须是绝对路径' });
 
 /**
- * 临时区前缀（runRoot 的合法落点）：os.tmpdir() 及其 realpath，加上 UNIX 兼容
- * /tmp 的字面与 realpath 两种写法（macOS /tmp → /private/tmp 符号链接归一）。
- * 只以「路径以某前缀开头」判定，不要求目录已存在。
+ * 惯用临时位置全集（artifactRoot 持久性否决专用）：os.tmpdir() 及其 realpath，
+ * 加上 UNIX 兼容 /tmp 的字面与 realpath 两种写法（macOS /tmp → /private/tmp
+ * 符号链接归一）。只以「路径以某前缀开头」判定，不要求目录已存在。
+ *
+ * 注意：本集合只供 isWithinTempArea（否决面——交付目录落在任何惯用临时位置
+ * 都视为不持久）；放行面（runRoot/删除守卫）不得使用，见 tempAreaRootAliases。
  */
 export function tempAreaPrefixes(): string[] {
   const prefixes = new Set<string>();
@@ -113,28 +116,51 @@ export function tempAreaPrefixes(): string[] {
   return [...prefixes];
 }
 
+/**
+ * 临时区根（单一放行根，codex-loop iter3）：本进程的临时区根只有 TMPDIR
+ * （os.tmpdir()）声明的那个目录。返回值是**同一目录**的两种拼写（resolve 字面
+ * 形与 realpath 形——macOS /var → /private/var、/tmp → /private/tmp 符号链接
+ * 归一），仅用于路径拼写归一，不是多个放行根。
+ *
+ * iter1/iter2 的缺陷源：tempAreaPrefixes 把 /tmp 字面值与 TMPDIR 并列为候选、
+ * 任一前缀匹配即放行——TMPDIR=/tmp/shared 时 /tmp/gov-run-1（在真实临时区
+ * 之外）经 /tmp 前缀获准进入三处删除守卫；TMPDIR=/tmp/shared/nested 时祖先
+ * /tmp/shared 同样获准。配置（GovConfig）不声明临时区根，环境推导只用于确定
+ * 「哪个目录是根」，不做多重放行。
+ */
+export function tempAreaRootAliases(): string[] {
+  const aliases = new Set<string>();
+  const configured = tmpdir();
+  aliases.add(resolve(configured));
+  try {
+    aliases.add(realpathSync(configured));
+  } catch {
+    // tmpdir 不存在或不可解析（异常环境）：仅以字面拼写判定。
+  }
+  return [...aliases];
+}
+
+/** artifactRoot 否决面：落在任何惯用临时位置（含未选为根的 /tmp）都视为不持久。 */
 export function isWithinTempArea(hostPath: string): boolean {
   const p = resolve(hostPath);
   return tempAreaPrefixes().some((prefix) => p === prefix || p.startsWith(`${prefix}/`));
 }
 
 /**
- * runRoot 专用（严格子目录）：必须是临时区**下**的子目录——等于临时区根本身
- * （/tmp、resolve(tmpdir())）时为假。runRoot 会被认领回滚与终态清理递归删除，
- * 落在根上等于把整个临时区交给 rmSync（codex-loop iter1 BLOCKING：此前
- * 「在前缀内或等于前缀」都放行）。删除守卫（workspaces/cleanup）同用本口径。
- *
- * codex-loop iter2：前缀集合可互相嵌套（TMPDIR=/tmp/shared 时集合同时含
- * /tmp 与 /tmp/shared）——等于任一前缀的路径是某个临时区根本身，即使它
- * 严格位于另一前缀之下也不放行，否则三处删除守卫仍可 rmSync 整个 TMPDIR。
+ * runRoot 专用（严格子目录）：必须是临时区根（TMPDIR，见 tempAreaRootAliases）
+ * **下**的子目录——等于根本身的任一拼写（resolve 形/realpath 形）都为假。
+ * runRoot 会被认领回滚与终态清理递归删除，落在根上等于把整个临时区交给
+ * rmSync（codex-loop iter1 BLOCKING：此前「在前缀内或等于前缀」都放行）。
+ * 删除守卫（validateResourceRoots/workspaces/cleanup）同用本单一根口径
+ * （codex-loop iter3：多前缀任一匹配放行正式废止）。
  */
 export function isInsideTempArea(hostPath: string): boolean {
-  const prefixes = tempAreaPrefixes();
+  const aliases = tempAreaRootAliases();
   const p = resolve(hostPath);
-  if (prefixes.some((prefix) => p === prefix)) {
+  if (aliases.some((alias) => p === alias)) {
     return false;
   }
-  return prefixes.some((prefix) => p.startsWith(`${prefix}/`));
+  return aliases.some((alias) => p.startsWith(`${alias}/`));
 }
 
 /** 结构性路径校验：绝对、无 .. 段、无空段（首个 / 产生的空前缀除外）、不以 / 结尾、不是根。 */

@@ -443,7 +443,17 @@ export function registerCoreHandlers(registry: HandlerRegistry, deps: CoreHandle
     );
     registry.registerHandler(
       'review-accept',
-      createReviewAcceptHandler({ config: deps.config, orca: rd.orca, jj: rd.jj, env: rd.env, ...timeoutOpts }),
+      // 与 review-request 同源注入 concurrency（codex-loop iter3 HIGH）：漏传时
+      // 生产 accept 跳过 assertReviewAcceptAdmission——服务层单测注入过 deps
+      // 而全绿，生产/测试装配分叉，两任务可同时 IN_REVIEW 突破上限。
+      createReviewAcceptHandler({
+        config: deps.config,
+        orca: rd.orca,
+        jj: rd.jj,
+        env: rd.env,
+        ...timeoutOpts,
+        ...concurrencyOpts,
+      }),
     );
     registry.registerHandler(
       'review-submit',
