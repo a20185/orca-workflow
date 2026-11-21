@@ -10,6 +10,10 @@ import { strict as assert } from 'node:assert';
 import { after, test } from 'node:test';
 import { insertClaim, insertTask } from '../state/testing.ts';
 import { bootHost, call, createHostPaths, expectError, expectOk, type TestHost } from '../api/testing.ts';
+import { assembleProductionCoreDeps } from '../../../src/server.ts';
+import type { GovConfig } from '../../../src/config.ts';
+import { DETERMINISTIC_METRIC_NAMES } from '../../../src/services/judge-deterministic.ts';
+import type { JudgeDesignView, JudgeOutput } from '../../../src/services/judge.ts';
 
 let shared: TestHost | undefined;
 
@@ -237,6 +241,53 @@ test('status 动作：T6.2 起返回 nextStep 与 notifications，原字段保�
   assert.equal(typeof result['nextStep'], 'string');
   assert.ok(String(result['nextStep']).length > 0);
   assert.ok(Array.isArray(result['notifications']));
+});
+
+test('P3.2 生产装配：experimentDeps 注入确定性 judge（接线锁定 + 独立路径重算一致）', async () => {
+  // 纯构造装配（适配器构造函数零 IO），不启服务器、不触 daemon。
+  const config: GovConfig = {
+    schemaVersion: 1,
+    repos: [{ repoId: 'demo', hostPath: '/srv/repos/demo', targets: ['main'] }],
+    archiveRoot: '/tmp/gov-unit-assembly-archive',
+  };
+  const deps = assembleProductionCoreDeps(config, '/tmp/gov-unit-assembly-config.json');
+  const judge = deps.experimentDeps?.judge;
+  assert.ok(judge !== undefined, '生产装配必须注入确定性 judge（删除注入本测试必须红）');
+  assert.ok(deps.researchDeps !== undefined && deps.claimDeps !== undefined, '其余装配面保持完整');
+
+  // 接线行为锁定：同一评分输入，装配 judge 的输出在指标目录内逐指标合法，
+  // 且 judgeId 为输入内容寻址（离线复核路径与 P3.2 试点 judge 一致）。
+  const design: JudgeDesignView = {
+    baseline: 'deepseek 通道',
+    metrics: [...DETERMINISTIC_METRIC_NAMES],
+    primaryVariable: '模型通道',
+    fixedInputs: ['同一 case 序列'],
+    sampleStrategy: '8 case × 2 臂配对',
+    stoppingRule: 'case 序列跑完或预算耗尽',
+    arms: [
+      { armId: 'deepseek', isBaseline: true, value: 'deepseek' },
+      { armId: 'kimi-for-coding', isBaseline: false, value: 'kimi-for-coding' },
+    ],
+  };
+  const runs = [
+    {
+      runId: 'probe-1',
+      armId: 'deepseek',
+      outcome: 'completed' as const,
+      summary: JSON.stringify({ costTokens: 100, latencyMs: 1000, attempt: 1, scopeViolation: false }),
+      exitCode: 0,
+      contentHash: null,
+    },
+  ];
+  const output = (await judge.evaluate({ design, runs })) as JudgeOutput;
+  assert.equal(output.metrics.length, DETERMINISTIC_METRIC_NAMES.length);
+  for (const metric of output.metrics) {
+    assert.equal(metric.denominator, 1);
+    assert.equal(metric.scored + metric.missing + metric.degraded + metric.failed, 1, `${metric.metric} 四分类齐全`);
+  }
+  assert.ok(output.judgeId.startsWith('judge-det-'), 'judgeId 内容寻址前缀');
+  const replay = (await judge.evaluate({ design, runs })) as JudgeOutput;
+  assert.deepEqual(replay, output, '同一评分输入重算逐字一致');
 });
 
 after(async () => {

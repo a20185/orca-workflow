@@ -20,7 +20,7 @@
 - [ ] 回执场景结束即拷入 docs/pilot/receipts/（I1：s2 PASS 提交内不可复核）。
 - [ ] 回执写入层掩码 govt_* 令牌（I2）。
 - [ ] 配额排窗把通道限额当一等约束（rev5 双 FAIL 教训）。
-- [ ] judge 生产实现接线（P2.2 Concern①：契约已冻结、缺省失败关闭）。
+- [x] judge 生产实现接线（P2.2 Concern①：契约已冻结、缺省失败关闭）——P3.2 Phase A 落地（2026-11-21）：确定性回执评分器 `src/services/judge-deterministic.ts`（五指标目录冻结 + 内容寻址 judgeId + 信封缺答口径），`src/server.ts` 生产装配注入（未注入装配失败关闭语义不变，专测保持）；装配级锁定测试 + 独立路径重算一致单测 9 例，见 execution/phase-3.2-report.md。
 
 ## P3.1 增量评审开放项（登记级，2026-11-21）
 - [ ] research-pilot.ts:1166 的 PARK 分支仍有 1 行尾记写在 copyReceipts 后；下次 driver 触碰时调整，影响未来 PARK 运行的边际回执完整性。

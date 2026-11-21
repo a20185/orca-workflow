@@ -39,6 +39,7 @@ import { createOrcaAdapter } from './adapters/orca.ts';
 import { createJjAdapter } from './adapters/jj.ts';
 import { createEnvironmentAdapter } from './adapters/environment.ts';
 import { createDefaultTrustProvision } from './services/workspaces.ts';
+import { createDeterministicJudge } from './services/judge-deterministic.ts';
 import { PRODUCTION_CONCURRENCY_LIMITS } from './services/budgets.ts';
 
 export const DEFAULT_PORT = 7788;
@@ -69,8 +70,12 @@ export interface StartServerOptions {
  * jj 适配器锁定单仓根（T2.2 契约：runJj 的默认 cwd 与 op log 回执都锚定
  * repoRoot），因此生产配置当前只接受单仓；多仓需要按 repoId 路由的装配层，
  * 属后续任务，不在本装配内私造。
+ *
+ * 导出理由（P3.2）：装配级测试锁定——experimentDeps 的 judge 注入若在未来
+ * 重构中被删除，装配测试必须红（P2.2 评审 Minor 1 同型缺口不在 judge 接线
+ * 上重演）；装配本身是纯构造（适配器构造函数零 IO），导出不构成新调用面。
  */
-function assembleProductionCoreDeps(config: GovConfig, configPath: string): CoreHandlerDeps {
+export function assembleProductionCoreDeps(config: GovConfig, configPath: string): CoreHandlerDeps {
   if (config.repos.length !== 1) {
     throw new GovError(
       'E_CONFIG_INVALID',
@@ -98,9 +103,20 @@ function assembleProductionCoreDeps(config: GovConfig, configPath: string): Core
     // P2.1 研究流程装配：research 任务的 declare/claim/cancel 经 api.ts 路由到达
     // 研究服务（同一组适配器；不新增第二套服务层）。
     researchDeps: { config, orca, jj, env, trustProvision, concurrency: PRODUCTION_CONCURRENCY_LIMITS },
-    // P2.2 实验流程装配：experiment 任务同三动作路由到实验服务（同一组适配器；
-    // judge 不注入——生产评测通道属试点装配面，缺省时 evaluateRuns 明确未实现）。
-    experimentDeps: { config, orca, jj, env, trustProvision, concurrency: PRODUCTION_CONCURRENCY_LIMITS },
+    // P2.2 实验流程装配：experiment 任务同三动作路由到实验服务（同一组适配器）。
+    // P3.2 judge 生产接线（transfer-registry 前置必修）：注入确定性回执评分器
+    // （judge-deterministic.ts，机械指标目录冻结、输出仍经 validateJudgeOutput
+    // 双层校验）。服务层缺省失败关闭语义不变——任何未注入 judge 的装配
+    // （测试/未来宿主）evaluateRuns 仍是 E_ACTION_UNIMPLEMENTED。
+    experimentDeps: {
+      config,
+      orca,
+      jj,
+      env,
+      trustProvision,
+      concurrency: PRODUCTION_CONCURRENCY_LIMITS,
+      judge: createDeterministicJudge(),
+    },
     concurrency: PRODUCTION_CONCURRENCY_LIMITS,
   };
 }
