@@ -4,9 +4,10 @@
 # 限制仍由 Docker 双层挂载 + create.sh 固定参数承担（deploy/README.md）。
 # 本 flake 不做任何 chmod/ulimit/权限语义，也不进入容器镜像。
 #
-# 工具面与 deploy/docker/Dockerfile 的容器工具面对齐（node 24、git），外加
-# gov 工作流文档声明的 jj 与 ripgrep。增删工具 = 显式改 toolPackageNames
-# （单一真源），随后在有 nix 的宿主上重锁 flake.lock 并提交。
+# 工具面是宿主侧任务工具锁定：nodejs_24 与容器 Node 24 主版本对齐，git/jj/
+# ripgrep 为 gov 工作流宿主侧新增（超集而非镜像）。容器镜像工具面的真源是
+# deploy/docker/Dockerfile，两者独立演进、不联动。增删工具 = 显式改
+# toolPackageNames（单一真源），随后在有 nix 的宿主上重锁 flake.lock 并提交。
 #
 # nixpkgs 用分支 ref + 提交入库的 flake.lock 锁定 rev：评估始终吃锁定
 # 版本，不追分支头；升级走显式 `nix flake update`（见 README）。

@@ -45,6 +45,13 @@ export const VM_RECIPE_ID = 'gov-local-docker';
 /** SSH 密钥根目录（与 create.sh / destroy.sh 的 GOV_VM_KEYROOT 默认值一致；临时资源只在 /tmp）。 */
 export const DEFAULT_VM_KEY_ROOT = '/tmp/gov-vm-keys';
 
+/** Nix 工具面入口目录（gov-nix 所在；与 deploy/nix/README.md 的接线点一致）。 */
+export const DEFAULT_NIX_DIR_NAME = 'deploy/nix';
+
+/** 多用户 Nix 安装的 profile bin 常见落点：存在才补进 gov-nix 子进程 PATH
+ *（Determinate/macOS 官方安装器；瘦 PATH 的调用进程仍能找到 nix）。 */
+export const NIX_PROFILE_BIN_CANDIDATES = ['/nix/var/nix/profiles/default/bin'] as const;
+
 /** 错误原文进 detail 前的截断上限（与 Orca/jj 适配层同规：4 KiB）。 */
 const OUTPUT_DETAIL_LIMIT_BYTES = 4 * 1024;
 
@@ -215,6 +222,8 @@ export interface CreateReceipt {
   readonly envInstanceId: string;
   readonly connection: EnvConnectionReceipt;
   readonly raw: EnvRecipeReceipt;
+  /** create 尾声的 gov-nix gc-root 登记结果（I2 接线；见 NixRootReceipt）。 */
+  readonly nixRoot?: NixRootReceipt;
 }
 
 export interface SuspendReceipt {
@@ -236,6 +245,26 @@ export interface DestroyReceipt {
   readonly resourceId: string;
   readonly existed: boolean;
   readonly hostModeRestored?: boolean;
+  /** destroy 尾声的 gov-nix gc-root 清理结果（I2 接线；见 NixRootReceipt）。 */
+  readonly nixRoot?: NixRootReceipt;
+}
+
+/**
+ * gov-nix gc-root 子命令回执（I2 接线）。create/destroy 的核心契约是容器面，
+ * 工具锁定面失败不阻断容器生命周期（nix-missing 是已文档化的开发宿主态），
+ * 但结果原样上浮——ok:false + stage 供上层与观测面判断，绝不静默吞掉。
+ */
+export interface NixRootReceipt {
+  readonly ok: boolean;
+  readonly stage: string;
+  readonly taskId?: string;
+  readonly scanName?: string;
+  readonly root?: string;
+  readonly scanLink?: string;
+  readonly storePath?: string;
+  readonly replaced?: number;
+  readonly removed?: number;
+  readonly message?: string;
 }
 
 export interface SwitchReceipt {
@@ -296,6 +325,8 @@ export interface EnvironmentAdapterOptions {
   readonly repoRoot?: string;
   /** 生命周期脚本目录，默认 <repoRoot>/scripts/orca-vm。 */
   readonly scriptsDir?: string;
+  /** gov-nix 入口目录，默认 <repoRoot>/deploy/nix（create/destroy 的 gc root 接线）。 */
+  readonly nixDir?: string;
   /** 预构建镜像名（透传 create.sh 的 GOV_VM_IMAGE；缺省本地构建）。 */
   readonly imageName?: string;
   /** 单次脚本/docker 调用 wall-clock 上限（默认 120 秒；create 固定放宽到 ≥300 秒容纳首次镜像构建）。 */
@@ -370,6 +401,8 @@ export function createEnvironmentAdapter(options: EnvironmentAdapterOptions = {}
   const jjPath = options.jjPath ?? resolveExecutable(DEFAULT_JJ_CANDIDATES, 'jj');
   const repoRoot = options.repoRoot ?? process.cwd();
   const scriptsDir = options.scriptsDir ?? join(repoRoot, 'scripts', 'orca-vm');
+  const nixDir = options.nixDir ?? join(repoRoot, DEFAULT_NIX_DIR_NAME);
+  const govNixPath = join(nixDir, 'gov-nix');
   const defaultTimeoutMs = options.execTimeoutMs ?? 120_000;
 
   const scriptPaths = {
@@ -456,6 +489,69 @@ export function createEnvironmentAdapter(options: EnvironmentAdapterOptions = {}
       throw new GovError('E_REQUEST_INVALID', `缺少必填参数: ${name}`);
     }
     return value;
+  }
+
+  /** 解析 gov-nix 的单行 JSON 回执（取最后一个非空行；解析不出给哨兵 stage）。 */
+  function parseGovNixReceipt(stdout: string): NixRootReceipt {
+    const lines = stdout.split('\n').filter((l) => l.length > 0);
+    const last = lines[lines.length - 1] ?? '';
+    try {
+      const raw = JSON.parse(last) as Record<string, unknown>;
+      const str = (k: string): string | undefined => (typeof raw[k] === 'string' ? (raw[k] as string) : undefined);
+      const num = (k: string): number | undefined => (typeof raw[k] === 'number' ? (raw[k] as number) : undefined);
+      const taskId = str('taskId');
+      const scanName = str('scanName');
+      const root = str('root');
+      const scanLink = str('scanLink');
+      const storePath = str('storePath');
+      const message = str('message');
+      const replaced = num('replaced');
+      const removed = num('removed');
+      return {
+        ok: raw['ok'] === true,
+        stage: typeof raw['stage'] === 'string' ? (raw['stage'] as string) : 'gov-nix-receipt',
+        ...(taskId !== undefined ? { taskId } : {}),
+        ...(scanName !== undefined ? { scanName } : {}),
+        ...(root !== undefined ? { root } : {}),
+        ...(scanLink !== undefined ? { scanLink } : {}),
+        ...(storePath !== undefined ? { storePath } : {}),
+        ...(message !== undefined ? { message } : {}),
+        ...(replaced !== undefined ? { replaced } : {}),
+        ...(removed !== undefined ? { removed } : {}),
+      };
+    } catch {
+      return { ok: false, stage: 'gov-nix-receipt', message: truncateToDetailLimit(stdout) };
+    }
+  }
+
+  /**
+   * I2 接线：create 成功后 gc-root-register、destroy 成功后 gc-root-remove
+   *（接线点 deploy/nix/README.md 已文档化）。taskId = envInstanceId（容器名，
+   * create/destroy 同值闭环，registry 按此 1:1）。失败不抛——容器面是核心契约，
+   * nix-missing 为已文档化的开发宿主态——回执原样上浮由调用方判断。
+   */
+  async function runGovNix(subcommand: 'gc-root-register' | 'gc-root-remove', taskId: string): Promise<NixRootReceipt> {
+    const base = scriptEnv();
+    const nixBins = NIX_PROFILE_BIN_CANDIDATES.filter((p) => existsSync(join(p, 'nix')));
+    const env: NodeJS.ProcessEnv = { ...base, PATH: [...nixBins, base['PATH'] ?? ''].filter((p) => p.length > 0).join(':') };
+    // register 首跑要构建工具闭包，与 create 同宽的 300s 下限；remove 纯簿记。
+    const timeoutMs = subcommand === 'gc-root-register' ? Math.max(defaultTimeoutMs, 300_000) : defaultTimeoutMs;
+    try {
+      const { stdout } = await execFileAsync(govNixPath, [subcommand, taskId], {
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: 'utf8',
+        env,
+      });
+      return parseGovNixReceipt(stdout);
+    } catch (err) {
+      const e = err as { stdout?: string; message?: string };
+      const fromReceipt = e.stdout !== undefined ? parseGovNixReceipt(e.stdout) : undefined;
+      if (fromReceipt !== undefined && fromReceipt.stage !== 'gov-nix-receipt') {
+        return fromReceipt;
+      }
+      return { ok: false, stage: 'gov-nix-invocation', taskId, message: truncateToDetailLimit(`${e.message ?? ''}\n${e.stdout ?? ''}`.trim()) };
+    }
   }
 
   function validateProbe(probe: ProbeSpec): void {
@@ -558,6 +654,7 @@ export function createEnvironmentAdapter(options: EnvironmentAdapterOptions = {}
     jjExecutable: jjPath,
     repoRoot: repoRoot,
     scriptPaths: scriptPaths,
+    govNixPath: govNixPath,
     vmRecipeId: VM_RECIPE_ID,
 
     /**
@@ -734,7 +831,8 @@ export function createEnvironmentAdapter(options: EnvironmentAdapterOptions = {}
         containerRel: rel,
         ...(raw.userData.containerId !== undefined ? { containerId: raw.userData.containerId } : {}),
       });
-      return { ok: true, envInstanceId: raw.userData.resourceId, connection: raw.connection, raw };
+      const nixRoot = await runGovNix('gc-root-register', raw.userData.resourceId);
+      return { ok: true, envInstanceId: raw.userData.resourceId, connection: raw.connection, raw, nixRoot };
     },
 
     /**
@@ -857,12 +955,15 @@ export function createEnvironmentAdapter(options: EnvironmentAdapterOptions = {}
         }
         registry.delete(envId);
       }
+      // 容器面已销毁后才清理 gc root（顺序与 README 接线点一致：环境在，root 在）。
+      const nixRoot = await runGovNix('gc-root-remove', envId);
       return {
         ok: true,
         destroyed: raw.destroyed,
         resourceId: raw.resourceId,
         existed: raw.existed,
         ...(hostModeRestored !== undefined ? { hostModeRestored } : {}),
+        nixRoot,
       };
     },
 

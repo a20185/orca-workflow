@@ -77,9 +77,9 @@ root）是后续阶段的装配点；本阶段交付入口与记录面，不改�
 - **首次生成 / 升级**：在有 nix（≥2.13）的宿主上，本目录内执行
   `nix flake lock`（升级用 `nix flake update`），把生成的 `flake.lock`
   提交入库。
-- **当前状态**：本仓开发宿主（macOS）未安装 nix，`flake.lock` 尚未生成
-  ——preflight 在此宿主按 `nix-missing` 失败关闭，这是设计内行为。
-  首个有 nix 的宿主上生成并提交 lock 后，失败关闭面自动解除。
+- **当前状态**：开发宿主（macOS，Determinate Nix 2.35.6）已安装 nix，
+  `flake.lock` 已生成并提交（`f907706`）；preflight 四门实测通过。
+  真实验证序列的实测记录见 `execution/phase-0.6-p05-verify.log`（P0.6）。
 - 修改 `toolPackageNames` 后必须重锁；旧 lock 下新工具名会在
   `package-missing` 门被点名拦截。
 
@@ -96,10 +96,14 @@ deploy/nix/gov-nix gc-root-list                     # 两条登记，与任务 I
 deploy/nix/gov-nix gc-root-remove gt-a && deploy/nix/gov-nix gc-root-list   # gt-b 原样存活
 ```
 
-工具版本一致性由 lock 的 rev + narHash 决定（同 lock 同输出）；
-本开发宿主无 nix，以上真实 nix 验证未运行（见 `execution/phase-0.5-report.md`），
-已验证的是失败关闭面与生命周期簿记逻辑（`test/unit/nix-env.test.ts`，
-以显式标注的 nix 测试替身驱动；替身只在测试临时目录存在，不进交付面）。
+工具版本一致性由 lock 的 rev + narHash 决定（同 lock 同输出）；以上序列已在
+开发宿主（Determinate Nix 2.35.6）实测，记录见
+`execution/phase-0.6-p05-verify.log`。多用户 macOS 安装的注意点：nix 官方
+GC 扫描目录（`/nix/var/nix/gcroots/per-user/<user>` 与 `/nix/var/nix/gcroots`）
+若均 root 属主不可写，register 按 `gcroot-scan-dir` 失败关闭——用
+`GOV_NIX_GCROOTS_SCAN_DIR` 显式指定落点，或由管理员一次性
+`sudo mkdir -p /nix/var/nix/gcroots/per-user/<user> && sudo chown <user>` 开通。
+逻辑面另有 `test/unit/nix-env.test.ts` 与 `test/isolation/nix/`（双任务隔离）。
 
 ## 环境要求
 

@@ -50,7 +50,7 @@ case "$*" in
     echo "nix (Nix) 2.28.3" ;;
   *'config show system'*)
     echo "system = aarch64-darwin" ;;
-  *'probe.packageNames'*)
+  *'probe.toolPackageNames'*)
     if [ "\${GOV_STUB_EVAL_MODE:-}" = stale ]; then
       echo "error: flake input requires lock file changes (use -r to recreate)" >&2; exit 1
     fi
@@ -296,7 +296,7 @@ test('构建失败（stub）：gcroot-build 失败关闭，不留 registry 行�
   await rm(e.base, { recursive: true, force: true });
 });
 
-test('扫描目录不可写（stub）：失败关闭于 gcroot-scan-dir', async () => {
+test('扫描目录不可写（stub）：失败关闭于 gcroot-scan-dir 且 out-link 无残留', async () => {
   const e = await makeEnv({ withLock: true });
   const blocker = join(e.base, 'blocker');
   await writeFile(blocker, 'x'); // 常规文件占住父路径，mkdir -p 必败
@@ -306,16 +306,41 @@ test('扫描目录不可写（stub）：失败关闭于 gcroot-scan-dir', async 
   });
   assert.equal(r.code, 1);
   assert.equal(parseReceipt(r.stdout, 'register-scan').stage, 'gcroot-scan-dir');
+  // I1 同口径：扫描目录失败时本次建立的 out-link 必须回收。
+  assert.deepEqual(await readdir(join(e.state, 'gcroots.d')), [], 'gcroots.d 不应有残留 out-link');
   await rm(e.base, { recursive: true, force: true });
 });
 
-test('registry 损坏行（stub）：register 与 remove 均失败关闭于 registry', async () => {
+test('registry 损坏行（stub）：register 失败关闭于 registry 且无孤儿残留；remove 同样失败关闭', async () => {
   const e = await makeEnv({ withLock: true });
   await writeFile(join(e.state, 'registry.jsonl'), 'not-json\n');
   const rr = await runGovNix(e.script, ['gc-root-register', 'gt-corrupt'], e.env);
   assert.equal(parseReceipt(rr.stdout, 'register-corrupt').stage, 'registry');
+  // P0.5 评审 I1：upsert 失败分支必须补偿清理本次建立的 out-link 与扫描链接，
+  // 不留 registry 视野之外的孤儿 gc root（此前只断言 stage，未断言无残留）。
+  assert.deepEqual(await readdir(e.scan), [], '扫描目录不应有残留链接');
+  assert.deepEqual(await readdir(join(e.state, 'gcroots.d')), [], 'gcroots.d 不应有残留 out-link');
   const rd = await runGovNix(e.script, ['gc-root-remove', 'gt-corrupt'], e.env);
   assert.equal(parseReceipt(rd.stdout, 'remove-corrupt').stage, 'registry');
+  await rm(e.base, { recursive: true, force: true });
+});
+
+test('registry 损坏 + 重复登记（stub）：replaced 路径保留上一轮有效 root 不误删', async () => {
+  const e = await makeEnv({ withLock: true });
+  const first = await runGovNix(e.script, ['gc-root-register', 'gt-keep'], e.env);
+  assert.equal(parseReceipt(first.stdout, 'first').ok, true);
+  const root = String(parseReceipt(first.stdout, 'first').root);
+  const scanLink = String(parseReceipt(first.stdout, 'first').scanLink);
+  // 在已有有效登记之后追加损坏行：upsert 必失败，但旧链接属上一轮有效登记，
+  // 补偿清理不得波及（registry 旧行仍在，gc-root-remove 可正常处置）。
+  const reg = join(e.state, 'registry.jsonl');
+  await writeFile(reg, `${await readFile(reg, 'utf8')}not-json\n`);
+  const second = await runGovNix(e.script, ['gc-root-register', 'gt-keep'], e.env);
+  assert.equal(parseReceipt(second.stdout, 'second').stage, 'registry');
+  const rootStat = await lstat(root);
+  assert.ok(rootStat.isSymbolicLink(), '上一轮 out-link 必须保留');
+  const scanStat = await lstat(scanLink);
+  assert.ok(scanStat.isSymbolicLink(), '上一轮扫描链接必须保留');
   await rm(e.base, { recursive: true, force: true });
 });
 
@@ -337,7 +362,7 @@ test('env -c（stub）：直通执行子命令，develop 带 --no-update-lock-fi
   const receipt = JSON.parse(r.stderr.split('\n').filter((l) => l.length > 0)[0]!) as { stage: string };
   assert.equal(receipt.stage, 'env');
   const calls = await readFile(e.log, 'utf8');
-  assert.match(calls, /develop \.#gov --no-update-lock-file -c node --version/, 'develop 参数面按锁文件');
+  assert.match(calls, /develop \.#gov --no-update-lock-file -c sh -c node --version/, 'develop 参数面按锁文件（-c 经 sh 解释复合命令）');
   await rm(e.base, { recursive: true, force: true });
 });
 

@@ -15,7 +15,8 @@
 #
 # 用法：
 #   gov-nix preflight                     # 只做环境与锁文件校验，不构建
-#   gov-nix env [-c CMD...]               # 按锁文件进入 devShell（-c 直通执行）
+#   gov-nix env [-c 'CMD...']             # 按锁文件进入 devShell；-c 收 shell
+#                                          # 命令行（复合命令经 sh 解释）直通执行
 #   gov-nix gc-root-register <taskId>     # 登记任务级 gc root（幂等 upsert）
 #   gov-nix gc-root-remove <taskId>       # 删除该任务 root（已不存在视为成功）
 #   gov-nix gc-root-list                  # 列出已登记 root 与存活状态
@@ -62,6 +63,7 @@ run_nix() {
 PY_OUT=""
 run_py() {
   local tmpf
+  PY_OUT="" # 失败时不得残留上一次的值（调用方按返回码短路）
   command -v python3 >/dev/null 2>&1 || return 127
   tmpf="$(mktemp "${TMPDIR:-/tmp}/gov-nix-py-XXXXXX")" || return 1
   if ! python3 "$@" > "$tmpf"; then
@@ -83,7 +85,9 @@ gate_nix_present() {
   command -v nix >/dev/null 2>&1 || fail nix-missing "nix 不在 PATH：本机未安装 Nix。gov-nix 不回退系统包，请先安装 Nix（见 deploy/nix/README.md）"
   local raw version major minor packed
   raw="$(nix --version 2>/dev/null)" || fail nix-version "nix --version 执行失败"
-  version="$(printf '%s' "$raw" | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)"
+  # 版本号取最后一个数字段：Determinate 发行版输出 "nix (Determinate Nix 3.24.3) 2.35.6"，
+  # 首段是发行版产品版本，真正的 nix 版本在末尾（官方安装器 "nix (Nix) 2.28.3" 同为末段）。
+  version="$(printf '%s' "$raw" | grep -oE '[0-9]+(\.[0-9]+)+' | tail -n1)"
   if [ -z "$version" ]; then
     fail nix-version "无法从 'nix --version' 输出解析版本号：$raw"
   fi
@@ -105,43 +109,52 @@ gate_lock_present() {
   fi
 }
 
-# 评估探针：成功把 JSON 落 EVAL_OUT；失败按 stderr 线索分类（lock 不新鲜/
-# store 不可达/评估失败），全部失败关闭，分类只为回执可诊断。
+# 评估探针：成功把 JSON 落 EVAL_OUT（纯 stdout——stderr 分开捕获，nix 版本
+# 更迭在成功评估时向 stderr 打警告不得污染 JSON）；失败按 stdout+stderr 线索
+# 分类（lock 不新鲜/store 不可达/评估失败），全部失败关闭，分类只为回执可诊断。
 EVAL_OUT=""
 eval_probe() {
-  local attr="$1" out rc=0
-  out="$(cd "$SCRIPT_DIR" && run_nix eval --json --no-update-lock-file "$attr" 2>&1)" || rc=1
+  local attr="$1" out errf err rc=0
+  errf="$(mktemp "${TMPDIR:-/tmp}/gov-nix-eval-XXXXXX")" || fail eval "mktemp 失败（eval stderr 暂存）"
+  if ! out="$(cd "$SCRIPT_DIR" && run_nix eval --json --no-update-lock-file "$attr" 2>"$errf")"; then
+    rc=1
+  fi
+  err="$(cat "$errf" 2>/dev/null || true)"
+  rm -f "$errf"
   if [ "$rc" -ne 0 ]; then
-    if printf '%s' "$out" | grep -qi 'lock file'; then
-      fail lock-stale "flake.lock 与 flake.nix 的 inputs 不匹配：$out"
+    local combined="$out $err"
+    if printf '%s' "$combined" | grep -qi 'lock file'; then
+      fail lock-stale "flake.lock 与 flake.nix 的 inputs 不匹配：$combined"
     fi
-    if printf '%s' "$out" | grep -qiE 'daemon|could not connect|socket'; then
-      fail nix-store "nix store/daemon 不可达：$out"
+    if printf '%s' "$combined" | grep -qiE 'daemon|could not connect|socket'; then
+      fail nix-store "nix store/daemon 不可达：$combined"
     fi
-    fail eval "flake 评估失败：$out"
+    fail eval "flake 评估失败：$combined"
   fi
   EVAL_OUT="$out"
 }
 
 # ---------------------------------------------------------------------------
-# 门 3：probe.packageNames 可评估（lock 一致性 + flake 语法）；
+# 门 3：probe.toolPackageNames 可评估（lock 一致性 + flake 语法）；
 # 门 4：probe.results.<system> 里每个工具属性名都存在于锁定的 nixpkgs。
 # 二者都不实例化任何包（无构建、无 IFD）。
 # ---------------------------------------------------------------------------
 gate_probe() {
   local system missing
-  eval_probe '.#probe.packageNames'
-  run_py - "$EVAL_OUT" <<'PYEOF' || fail eval "probe.packageNames 校验失败（python3 或 JSON 解析）"
+  eval_probe '.#probe.toolPackageNames'
+  run_py - "$EVAL_OUT" <<'PYEOF' || fail eval "probe.toolPackageNames 校验失败（python3 或 JSON 解析）"
 import json, sys
 try:
     v = json.loads(sys.argv[1])
 except Exception as e:
-    sys.exit(f"probe.packageNames 不是合法 JSON: {e}")
+    sys.exit(f"probe.toolPackageNames 不是合法 JSON: {e}")
 if not (isinstance(v, list) and v and all(isinstance(x, str) and x for x in v)):
-    sys.exit("probe.packageNames 应为非空字符串数组")
+    sys.exit("probe.toolPackageNames 应为非空字符串数组")
 PYEOF
 
-  system="$(run_nix config show system 2>/dev/null | sed -nE 's/^system[[:space:]]*=[[:space:]]*//p' | head -n1)" || true
+  # 输出格式随 nix 版本漂移：nix ≥2.2x 对单配置项只打印值（aarch64-darwin），
+  # 旧版打印 `system = 值`——两种都收（实测 2.35.6 为裸值形态）。
+  system="$(run_nix config show system 2>/dev/null | head -n1 | sed -E 's/^system[[:space:]]*=[[:space:]]*//')" || true
   if [ -z "$system" ]; then
     fail nix-config "无法读取 'nix config show system'"
   fi
@@ -195,7 +208,11 @@ validate_task_id() {
 scan_name_for() {
   local task_id="$1" sanitized digest
   sanitized="$(printf '%s' "$task_id" | tr -c 'A-Za-z0-9._-' '_' | tr -d '\n')"
-  run_py -c 'import hashlib,sys; sys.stdout.write(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8])' "$task_id"
+  # run_py 失败必须短路返回：否则函数返回码取决于最后的 printf（恒 0），
+  # 调用点的 || fail 不可达，digest 还会取到 PY_OUT 残留值。
+  if ! run_py -c 'import hashlib,sys; sys.stdout.write(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:8])' "$task_id"; then
+    return 1
+  fi
   digest="$PY_OUT"
   printf 'gov-nix-%s-%s' "$sanitized" "$digest"
 }
@@ -226,10 +243,12 @@ discover_scan_dir() {
 registry_file() { printf '%s/registry.jsonl' "$STATE_DIR"; }
 
 # registry.jsonl 按 taskId 原值 upsert（单行 JSONL；损坏行=失败关闭）。
+# 失败只返回非零、不在此处 fail——调用点需先补偿清理本次建立的 root/扫描链接
+# 再退出（否则留下 registry 视野之外的孤儿 gc root）。
 registry_upsert() {
   local entry="$1"
-  mkdir -p "$STATE_DIR" 2>/dev/null || fail registry "状态目录不可创建：$STATE_DIR"
-  run_py - "$(registry_file)" "$entry" <<'PYEOF' || fail registry "registry upsert 失败"
+  mkdir -p "$STATE_DIR" 2>/dev/null || return 1
+  run_py - "$(registry_file)" "$entry" <<'PYEOF' || return 1
 import json, os, sys
 reg_path, new_line = sys.argv[1], sys.argv[2]
 entry = json.loads(new_line)
@@ -305,8 +324,10 @@ cmd_env() {
   if [ "${1:-}" = "-c" ] && [ "$#" -ge 2 ]; then
     shift
     cd "$SCRIPT_DIR"
+    # -c 收 shell 命令行（README 验证序列的 'node --version; jj --version' 这类
+    # 复合命令）：nix develop -c 是直接 exec、不吃分号，必须经 sh 解释。
     exec nix --extra-experimental-features "nix-command flakes" \
-      develop .#gov --no-update-lock-file -c "$@"
+      develop .#gov --no-update-lock-file -c sh -c "$*"
   fi
   cd "$SCRIPT_DIR"
   exec nix --extra-experimental-features "nix-command flakes" \
@@ -339,18 +360,38 @@ cmd_gc_root_register() {
 
   # 间接 root：扫描目录里的符号链接指向 out-link（官方 GC roots 机制）。
   # 先 rm 再 ln：-n 在 BSD ln 不可移植，且重登记时闭包已由 out-link 保住。
-  scan_dir="$(discover_scan_dir)" || fail gcroot-scan-dir "找不到可写的 nix GC 扫描目录（per-user 与 /nix/var/nix/gcroots 均不可用）。用 GOV_NIX_GCROOTS_SCAN_DIR 显式指定"
+  # 失败路径与 I1 同口径补偿：本次新建的 out-link 回收（replaced=1 时链接属
+  # 上一轮有效登记，保留交由 gc-root-remove 处置），不留 registry 外孤儿。
+  if ! scan_dir="$(discover_scan_dir)"; then
+    if [ "$replaced" -eq 0 ]; then
+      rm -f "$out_link"
+    fi
+    fail gcroot-scan-dir "找不到可写的 nix GC 扫描目录（per-user 与 /nix/var/nix/gcroots 均不可用）。用 GOV_NIX_GCROOTS_SCAN_DIR 显式指定"
+  fi
   scan_link="$scan_dir/$scan_name"
   rm -f "$scan_link"
-  ln -s "$out_link" "$scan_link" 2>/dev/null || fail gcroot-scan-dir "无法在扫描目录创建符号链接：$scan_link"
-  if [ ! -L "$scan_link" ]; then
+  if ! ln -s "$out_link" "$scan_link" 2>/dev/null || [ ! -L "$scan_link" ]; then
+    if [ "$replaced" -eq 0 ]; then
+      rm -f "$out_link"
+    fi
+    rm -f "$scan_link"
     fail gcroot-scan-dir "扫描目录符号链接未生效：$scan_link"
   fi
 
-  registry_upsert "$(printf '{"registeredAt":%s,"taskId":%s,"scanName":%s,"root":%s,"scanLink":%s,"storePath":%s}' \
+  # if ! 前置：registry_upsert 失败必须走补偿分支而不是被 set -e 直接终止
+  #（否则留下未登记的 out-link+扫描链接且无回执）。
+  if ! registry_upsert "$(printf '{"registeredAt":%s,"taskId":%s,"scanName":%s,"root":%s,"scanLink":%s,"storePath":%s}' \
     "$(json_str "$(date -u +%Y-%m-%dT%H:%M:%SZ)")" \
     "$(json_str "$task_id")" "$(json_str "$scan_name")" "$(json_str "$out_link")" \
-    "$(json_str "$scan_link")" "$(json_str "$store_path")")"
+    "$(json_str "$scan_link")" "$(json_str "$store_path")")"; then
+    # 补偿清理（P0.5 评审 I1）：登记失败时回收本次建立的 out-link 与扫描链接，
+    # 不留 registry 视野之外的孤儿 gc root。replaced=1 时链接属上一轮有效登记
+    #（registry 旧行仍在），保留原状交由 gc-root-remove 处置。
+    if [ "$replaced" -eq 0 ]; then
+      rm -f "$out_link" "$scan_link"
+    fi
+    fail registry "registry upsert 失败（taskId=${task_id}）"
+  fi
 
   printf '{"schemaVersion":1,"ok":true,"stage":"gc-root-register","taskId":%s,"scanName":%s,"root":%s,"scanLink":%s,"storePath":%s,"replaced":%s}\n' \
     "$(json_str "$task_id")" "$(json_str "$scan_name")" "$(json_str "$out_link")" "$(json_str "$scan_link")" "$(json_str "$store_path")" "$replaced"
