@@ -32,3 +32,14 @@
 - 不做 daemon 侧查询终验：编排调用翻转全局绑定的事故裁定仍然适用，
   且当前处于 M2 实现后/评审前的窗口，daemon 只读也避开。
 - 若后续仍有同 run 通知到达，按本台账格式续记，处置口径不变。
+
+## 续记 2026-11-21 16:2x（第四、五笔）
+
+| # | run | msg | worker | taskId | dispatchId | outcome | 判定 |
+|---|---|---|---|---|---|---|---|
+| 4 | run_2a336694f973 | msg_f4cbb9ec9d99 | structworker_d87e6a06 | task_b9c20cc9fdf7 | ctx_e0cd1db37ed4 | succeeded | 历史 legacy，仅记录 |
+| 5 | run_2a336694f973 | msg_f6ba85a7d2c5 | structworker_b449dbb2 | task_53544942e1fa | ctx_52df02d5c1ae | succeeded | 历史 legacy，仅记录 |
+
+到达窗口：P3.4 实现者在飞期间。处置：同簇续滴，逐笔判历史、不进任何
+P3.x 分母、不重开旧阶段；处置时点在 P3.4 提交（c488de4）之后落账，
+避免混入其提交范围。处置口径与首节一致。

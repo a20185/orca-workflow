@@ -56,3 +56,9 @@ team-lead 转交 Orca 通知「gov T3.3 集成测试自然完成」（task_58297
 2. `driveToChangesRequested` 测试助手：文件内私有，复用 makeReviewService 公共服务路径驱动 ACTIVE→CHANGES_REQUESTED，未改任何共享夹具；请评审确认其复用方式无隐藏状态泄漏。
 3. raced 分支守卫只能靠直接单测 + 锚点接线核验兜底（无端到端实证面，规格段已裁定接受此口径）；若评审认为不足，升级路径是规格段增补而非实现段返工。
 4. KIMI 方案段 wire 模型为 k3.1-pro[1m] 而非 kimi-for-coding——终审如对「KIMI 方案」效度有异议，属控制器事项，实现者不裁。
+
+## T6 清理回执（plan T6 节收尾，控制器补记 11-21）
+
+- 快进合并：N/A——P3.3 未在 gov 声明任何任务（见上文历史通知处置节），实现两笔（22bd16e/6a5c8a0＋eaa5f58 台账）直接提交 gov/workflow-profiles-impl，无任务工作区/分支需要快进回并；merges.ts 合并面不适用。
+- deployment_decision_pending：设计内人工决定点（review-gates.ts:20-21 注释、merges.ts/status.ts 事件流），合并后不自动部署。当前保持 pending；部署与否属用户显式授权事项，提请归 P3.5 最终总结，本阶段不处置、不部署。
+- 清点：分支＝无新分支；workspace＝无独立任务工作区；临时目录＝四门日志 execution/phase-3.3-final-*.log 按证据惯例保留不删，无其他临时产物；注册项＝gov 无注册（上节）；遗留进程＝终审 C 步核验无（phase-3.3-final-review.md）。
