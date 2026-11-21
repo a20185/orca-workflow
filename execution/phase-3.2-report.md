@@ -1,7 +1,10 @@
 # Phase P3.2（执行对照实验试点）执行报告
 
-- 状态：**Phase A DONE**（judge 生产接线 + 可冻结实验设计；不含真实双臂运行、
-  不占用共享 daemon；设计冻结与真实模型窗口由控制器另放）
+- 状态：**Phase A + Phase B DONE，已收官**（2026-11-21：judge 生产接线 + 冻结
+  设计 + 真实双臂 16 行配对运行 + 分析报告 + 独立最终评估；独立评估 verdict
+  APPROVE_WITH_CONCERNS，其 finding 1 的决定理由更正已按 finalize-receipts
+  增补模式落地，最终权威摘要 =
+  `docs/pilots/experiment/receipts/run-202611210452-final-summary.json`）
 - 分支 `gov/workflow-profiles-impl`；前任实现者开工时基线 `b3a4657`（P3.1 收官），
   其间 P0.6 收官串行插入（374fb57→a952bf6→fc21d28），Phase A 主体提交
   `eb929f0` 的实际父提交为 `fc21d28`；本报告的接手核验与修正见「接手审查结论」节
@@ -159,3 +162,91 @@ case 验收质量核验（Phase A 已做，临时目录不进仓）：8 个 case
   `cases/` 与 `task-spec.json` 同版锁定。后续只允许按冻结设计执行；任何设计
   变更必须取消后以新任务重新声明，不得在 Phase B 运行中修改。
 - 过程注记：ffd1f42 的 amend 未影响任何已推送历史，按评审记录保留，不再次改写。
+
+## Phase B 交付物与运行结果（2026-11-21 收官）
+
+### 1. 交付物指针
+
+| 工件 | 位置 | 说明 |
+|---|---|---|
+| 运行驱动 | `docs/pilots/experiment/driver/experiment-pilot.ts`（+ ghost 对照件） | 按 DESIGN §4/§12 契约执行双臂；原始运行目录按纪律不纳入本报告提交 |
+| 实验锁与分析报告 | `docs/pilots/experiment/experiment/{design.json,report.md}` | report.md 为 DESIGN §7 固定节机械推导报告 |
+| 运行回执 | `docs/pilots/experiment/receipts/`（runs.jsonl 16 行、逐 run 证据、analysis-paired.json、analysis-arm-slices.json） | canonical 16 行，幽灵/取消行封存于 `ghost-incident-20261121/` |
+| 独立最终评估 | `execution/phase-3.2-final-review.md` | 独立评审通道，verdict APPROVE_WITH_CONCERNS（0 须更正 blocking 项已落地更正） |
+| **最终权威决定摘要** | `docs/pilots/experiment/receipts/run-202611210452-final-summary.json` | **P3.4 及后续唯一读取入口**（见下「决定更正」节） |
+| 决定更正增补回执 | `docs/pilots/experiment/receipts/run-202611210452-finalize-receipts.jsonl` | 按 transfer-registry「finalize-receipts 增补文件模式」登记 |
+| receipts 读取纪律 | `docs/pilots/experiment/receipts/README.md` | 原 summary 降级为原始错误派生记录；登记 judge 输入投影缺口 |
+
+### 2. 运行完整性（16 = 8 case × 2 臂配对）
+
+- canonical `runs.jsonl` 恰 16 行：c01–c08 每 case 恰有 deepseek / kimi-for-coding
+  两行，runId 唯一、无重复、无缺失、无跨 rail 行。
+- 各臂 8/8 有效信封（costTokens/latencyMs/attempt/scopeViolation 四字段全有）；
+  **missing=0、返修=0（attempt 全 1，无 a2/a3）、越界=0**；16/16 completed，
+  16 份验收输出全 `fail 0`；信封 attempt 与 runId `a1` 后缀逐行对账一致。
+- 生效模型逐 run `meta-a1.json` 留痕：deepseek 通道 → `deepseek-v4.1-flash[1m]`×8；
+  kimi-for-coding 通道 → `k3.1-pro[1m]`×8；通道=唯一主要变量成立。
+- **载体两臂一致**：16/16 `driver-headless-fallback`（Orca `agent_unconfigured`
+  拒绝后按 R2 登记形态回落），两臂各 8/8 同载体，无臂间载体混淆。
+- **ghost 排除**：0446 授权幽灵批 5 行（runId 带主题后缀形态）与 0448 取消批 1 行
+  全部封存于 `ghost-incident-20261121/`，未进 canonical 分母；preflight 双通道探测
+  （22331+21119 tok，声明前发生）已披露未进分母。
+
+### 3. 五指标结果（judge 合并分母 16 + 臂级切片）
+
+| 指标 | judge 全量 | deepseek 臂 | kimi-for-coding 臂 | 方向（直述） |
+|---|---|---|---|---|
+| 一次通过率 | 1 | 8/8 | 8/8 | 并列（全零差异） |
+| 平均返修轮数 | 0 | 0 | 0 | 并列 |
+| 平均时延 ms | 37286.500 | 26679.875（中位 24380.5） | 47893.125（中位 47042.0） | **deepseek 更快**：均值低 44.3%，8 个 case 中 7 个更快，唯一例外 c06（deepseek 慢 5637ms） |
+| 平均成本 tokens | 128767.375 | 128804.875（中位 124629.0） | 128729.875（中位 130480.0） | **成本无差异**：均值差 +75 tok（≈+0.06%），无意义 |
+| 越界率 | 0 | 0/8 | 0/8 | 并列 |
+
+- 成本方向特别注记：deepseek 成本被 c06（163255，较臂内次高 +22700）显著右偏
+  拉高，**均值口径两臂持平、中位数口径 deepseek 更低（124.6k vs 130.5k），两口径
+  方向相反**——成本只能结论「无差异」，不得写成任何一臂更省。时延方向在
+  均值/中位数两口径下一致（deepseek 更快）。
+
+### 4. 双侧精确符号检验（§12-2 钉死口径）正确值
+
+口径：n=8，平局计入 n 不删、不计入任一方向占优数；W+ = 配对差中 deepseek 值
+更高的 case 数；X~Binomial(8, 0.5)，双侧 p=2·min(P(X≤W),P(X≥W)) 截断于 1。
+
+| 指标 | 配对差（deepseek − kimi） | W+ | 平局 | n | 双侧精确 p | 解读 |
+|---|---|---|---|---|---|---|
+| 一次通过率 | 8/8 全 0 | 0 | 8 | 8 | 0.0078125 | **全平局无方向** |
+| 返修轮数 | 8/8 全 0 | 0 | 8 | 8 | 0.0078125 | **全平局无方向** |
+| 时延 | 7 负 1 正（c06 +5637） | 1 | 0 | 8 | **0.0703125** | deepseek 更快趋势，**未达显著** |
+| 成本 | 5 正 3 负 | 5 | 0 | 8 | 0.7265625 | 无差异 |
+| 越界率 | 8/8 全 0 | 0 | 8 | 8 | 0.0078125 | **全平局无方向** |
+
+- 三个 p=0.0078125 的指标恰是配对差全部为零的指标：p 值是钉死口径在全平局下
+  的机械输出（平局计 n=8 使全平局与「8 战全负」产出同一 p），**不是方向性证据**。
+- **正确结论：本 8 case 集中无任何指标存在 p<0.05 的方向性差异；唯一可见信号
+  是 deepseek 时延 7/8 更快的一致性趋势（p=0.0703125，不显著）。**
+
+### 5. 决定更正与最终摘要
+
+- 原 `run-202611210452-summary.json` 的 `decision.rationale`（「五指标配对符号检验
+  存在 p<0.05 的方向性差异」）**显著性表述错误**，原文件按纪律**保留不动**、仅作
+  原始错误派生记录。
+- 更正后决定（shelve 本身维持不变）的**唯一权威表述**：
+  **本 8 case 集中无任何指标存在 p<0.05 的方向性差异；deepseek 时延 7/8 case
+  更快为一致性趋势，双侧精确符号检验 p=0.0703125，不显著；成本无差异；n=8 功效
+  有限，不指定默认模型，移交 P3.4 证据链。**
+- 更正落地物：`receipts/run-202611210452-final-summary.json`（权威摘要）+
+  `receipts/run-202611210452-finalize-receipts.jsonl`（更正增补回执）+
+  `receipts/README.md`（P3.4 读取纪律）；依据
+  `execution/phase-3.2-final-review.md` finding 1/§5。
+- n=8 功效限制、不指定默认模型、设计者/驱动构建者/最终评估三者分离：均已声明
+  并满足（见独立评估 §6）。
+
+### 6. 移交与已知缺口
+
+- 移交 P3.4 证据链：两臂在本 case 集上无显著差异、时延呈 deepseek 更快弱趋势、
+  成本无差异；不作为默认模型路由依据。
+- **judge 输入投影未随 rail 留存**（rail 已拆除、receipts 未存投影 JSON），
+  judgeId 离线内容寻址重放暂不可离线执行；后续试点须随 receipts 留存 judge
+  输入投影 JSON（独立评估 finding 4，已登记 receipts/README.md）。
+- 本阶段不重跑模型、不启动 daemon、不推送；实验是否获最终 APPROVE 以独立
+  final-reviewer 核验为准。

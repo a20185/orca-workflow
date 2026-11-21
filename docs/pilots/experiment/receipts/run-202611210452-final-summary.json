@@ -1,0 +1,65 @@
+{
+  "at": "2026-11-21T05:18:59.000Z",
+  "taskId": "gt-p32-experiment-pilot",
+  "workflow": "DECIDED",
+  "judgeId": "judge-det-e8d235dd05af6b20",
+  "judgeContentHash": "767f0fc7f21862cf7fa595debb7ed3e828120e52cfd66f9d4361c59e8e79b493",
+  "runsEvaluated": 16,
+  "runsJsonlRows": 16,
+  "decision": {
+    "outcome": "shelve",
+    "rationale": "本 8 case 集中无任何指标存在 p<0.05 的方向性差异；deepseek 时延 7/8 case 更快为一致性趋势，双侧精确符号检验 W+=1、p=0.0703125，不显著；成本无差异（W+=5、p=0.7265625）；一次通过率/返修轮数/越界率三指标 8 case 全部并列、无方向；n=8 功效有限，不指定默认模型，移交 P3.4 证据链"
+  },
+  "signTests": {
+    "一次通过率": {
+      "n": 8,
+      "pairedDiff": "8/8 全 0（全平局）",
+      "direction": "none",
+      "pDirectional": null,
+      "pinnedRuleMechanicalP": 0.0078125,
+      "note": "全平局无方向；0.0078125 为 §12-2 钉死口径（平局计 n 不删）在全平局的机械输出，不构成方向性证据"
+    },
+    "返修轮数": {
+      "n": 8,
+      "pairedDiff": "8/8 全 0（全平局）",
+      "direction": "none",
+      "pDirectional": null,
+      "pinnedRuleMechanicalP": 0.0078125,
+      "note": "全平局无方向；0.0078125 为 §12-2 钉死口径（平局计 n 不删）在全平局的机械输出，不构成方向性证据"
+    },
+    "时延": {
+      "n": 8,
+      "wPlus": 1,
+      "wMinus": 7,
+      "ties": 0,
+      "p": 0.0703125,
+      "direction": "deepseek 更快（7/8 case，唯一例外 c06 deepseek 慢 5637ms）",
+      "significant": false
+    },
+    "成本": {
+      "n": 8,
+      "wPlus": 5,
+      "wMinus": 3,
+      "ties": 0,
+      "p": 0.7265625,
+      "direction": "none（均值差 +75 tok ≈ +0.06%，无意义）",
+      "significant": false
+    },
+    "越界率": {
+      "n": 8,
+      "pairedDiff": "8/8 全 0（全平局）",
+      "direction": "none",
+      "pDirectional": null,
+      "pinnedRuleMechanicalP": 0.0078125,
+      "note": "全平局无方向；0.0078125 为 §12-2 钉死口径（平局计 n 不删）在全平局的机械输出，不构成方向性证据"
+    }
+  },
+  "headline": "16 行配对（8 case × 2 臂）无缺无失败；唯一可见信号为 deepseek 时延 7/8 更快的弱趋势（p=0.0703125，不显著）；成本无差异；决定 shelve、不指定默认模型",
+  "supersedes": {
+    "file": "run-202611210452-summary.json",
+    "keptUntouched": true,
+    "originalError": "decision.rationale 称「五指标配对符号检验存在 p<0.05 的方向性差异」——三个 p<0.05 指标（一次通过率/返修轮数/越界率）8 case 配对差全零，观测差异方向不存在；p=0.0078125 是 §12-2 钉死口径在全平局下的机械输出，非方向性证据",
+    "correctedBy": "execution/phase-3.2-final-review.md（独立最终评估，verdict APPROVE_WITH_CONCERNS，finding 1 与 §5）",
+    "correctionReceipt": "run-202611210452-finalize-receipts.jsonl"
+  }
+}
