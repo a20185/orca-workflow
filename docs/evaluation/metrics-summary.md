@@ -2,7 +2,7 @@
 
 - **依据**：`execution/phase-3.4-brief.md`（任务全文＋控制器三条补充约束）
 - **输入**：三个试点已入库的原始回执（`docs/pilots/research/`、`docs/pilots/experiment/`、`docs/pilots/engineering/`），不含手工转录数值
-- **确定性摘要**：`docs/evaluation/metrics-summary.json`（summaryId `metrics-p34-3e99cde8f7d2cb80`，全部输入回执内容寻址）
+- **确定性摘要**：`docs/evaluation/metrics-summary.json`（summaryId `metrics-p34-0e14b9432a827b26`，全部输入回执内容寻址；输入集含工程试点 legacy 通知处置台账，其 2a04ca9 续记后重新生成，指标值逐字段不变）
 - **重算方法**：`src/services/metrics.ts` 从原始回执机械重算全部指标；`test/unit/metrics/` 断言重算结果与落盘 JSON 逐字段一致，并与各试点落盘权威值（0153 summary、analysis-arm-slices.json、run-202611210452-final-summary.json、两段 *-raw.json 信封）逐位相符
 - **P3.2 结论口径**：一律采用终评更正后的权威表述（`receipts/run-202611210452-final-summary.json`，P3.4 唯一读取入口）——五指标无方向性差异；三个 p=0.0078125 是钉死口径在 W=0 全平局的机械输出，不是方向性证据；deepseek 时延 7/8 更快但不显著（p=0.0703125）；成本无差异（p=0.7265625）
 
@@ -41,7 +41,7 @@
 | glm（研究采集通道 glm-p31） | **未记录**（缺数据面） | P3.1 采集 | 13 源 | 13/13 RECORDED（经驱动本地子进程回落承载） |
 | kimi（研究分析通道 kimi-p31） | **未记录**（缺数据面） | P3.1 分析 | 1 段 | 5 件分析笔记 63 主张，双向互查干净 |
 
-**标签≠wire 模型**：P3.2 臂标签为 `kimi-for-coding`，但 16 份 meta 留痕证明该臂 8/8 实际 wire 模型为 `k3.1-pro[1m]`（与 P3.3 方案段同模型）。任何路由证据必须以 wire 模型＋通道（relay/settings）为键，不得以通道标签为键。
+**标签≠wire 模型**：P3.2 臂标签为 `kimi-for-coding`，但 16 份 meta 留痕、其中 8 份（该臂逐 run meta）直接证明其 wire 模型为 `k3.1-pro[1m]`（与 P3.3 方案段同模型）。任何路由证据必须以 wire 模型＋通道（relay/settings）为键，不得以通道标签为键。
 
 ## 4. complexity × riskLevel × 评审链对照
 
@@ -98,7 +98,7 @@
 ## 9. 重算与验证
 
 ```bash
-# 重算并重新落盘确定性摘要（幂等；summaryId 应保持 metrics-p34-3e99cde8f7d2cb80 不变）
+# 重算并重新落盘确定性摘要（输入不变时幂等；任何触碰 docs/pilots/** 的提交必须同步重跑本命令，summaryId 随输入内容变化）
 node --input-type=module -e "import { writeEvaluationSummary } from './src/services/metrics.ts'; writeEvaluationSummary(process.cwd())"
 # 断言重算=落盘（含逐位核对三试点权威值与失败关闭行为）
 node --test --test-reporter=spec "test/unit/metrics/*.test.ts"

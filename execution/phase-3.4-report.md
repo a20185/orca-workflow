@@ -9,7 +9,7 @@
 
 | 文件 | 内容 |
 |---|---|
-| `src/services/metrics.ts` | 确定性试点指标服务（沿用 judge-deterministic 结构模式：失败关闭 GovError、纯函数重算、内容寻址 id、零模型依赖）。装载器只读 `docs/pilots/**` 已入库回执（研究 13 源三代谱系＋5 件分析笔记；实验 canonical runs.jsonl 16 行＋逐 run meta/test-output＋分析产物＋final-summary＋ghost 封存＋预检探针；工程两段 *-raw.json 信封）；计算器重算七列指标并就地与落盘权威值互证（臂级切片字段不一致即抛 E_REQUEST_INVALID）。`summaryId`=`metrics-p34-<sha256(全部输入文件内容) 前 16 位>`，当前 `metrics-p34-3e99cde8f7d2cb80` |
+| `src/services/metrics.ts` | 确定性试点指标服务（沿用 judge-deterministic 结构模式：失败关闭 GovError、纯函数重算、内容寻址 id、零模型依赖）。装载器只读 `docs/pilots/**` 已入库回执（研究 13 源三代谱系＋5 件分析笔记；实验 canonical runs.jsonl 16 行＋逐 run meta/test-output＋分析产物＋final-summary＋ghost 封存＋预检探针；工程两段 *-raw.json 信封）；计算器重算七列指标并就地与落盘权威值互证（臂级切片字段不一致即抛 E_REQUEST_INVALID）。`summaryId`=`metrics-p34-<sha256(全部输入文件内容) 前 16 位>`，当前 `metrics-p34-0e14b9432a827b26`（初版 `3e99cde8f7d2cb80`，2a04ca9 续记输入台账后返修重生成，见文末返修节） |
 | `test/unit/metrics/`（30 例） | 研究 7 例（成功率 13/13、主张重算=落盘 63/8/55、双向互查 0 悬挂 0 未引用、一次通过 12/13、阴性样本保留、缺数据面标注、证据件齐全）；实验 9 例（五指标重算=judge 口径 37286.5/128767.375/1/0/0、臂级切片=analysis-arm-slices 落盘值、符号检验重算=final-summary 权威值含精确二项独立锚点 2/256·18/256·186/256、无效样本 5+1+43450 tok、单变量成立与标签≠wire 披露、meta 对账 16/16）；工程 6 例（两段信封逐字段、CONDITIONAL READY 1 轮返修、越界 0/2、成本合计 2.579043 USD、证据件 15/15、四门计数钉为文档记载不进回执重算面）；汇总与失败关闭 8 例（重算===落盘 deepEqual、summaryId 稳定且输入变动即变、writeEvaluationSummary 幂等、缺回执/幽灵行混入/缺行/runId 重复/缺 modelUsage 五种形态全抛 E_REQUEST_INVALID） |
 | `docs/evaluation/metrics-summary.json` | 确定性摘要落盘（`writeEvaluationSummary` 生成；测试断言与重算逐字段一致） |
 | `docs/evaluation/metrics-summary.md` | 人读评估：七列统一指标表、阴性结果与无效样本保留表、通道×wire 模型对照、complexity×riskLevel×评审链对照、六项路由决定（D1–D6）、双闸门去留建议、缺数据面清单、不确定性与结论边界、重算命令 |
@@ -41,7 +41,7 @@ P3.1 逐来源成本/时延信封、采集/分析 wire 模型、原始件（灭�
 | `pnpm run test:isolation` | ✅ 38/38（3 suites） | phase-3.4-gate-isolation.log |
 | `pnpm run test:conformance` | ✅ 11/11 | phase-3.4-gate-conformance.log |
 
-四门串行执行（08:23–08:34 UTC 窗口），每门日志含 command/head/started 信封与 exit_code/finished 收尾。
+四门串行执行（08:24:00Z–08:34:26Z 窗口），每门日志含 command/head/started 信封与 exit_code/finished 收尾。
 
 ## 过程纪律
 
@@ -52,4 +52,12 @@ P3.1 逐来源成本/时延信封、采集/分析 wire 模型、原始件（灭�
 
 ## 提交
 
-- 单笔提交：`src/services/metrics.ts` + `test/unit/metrics/`×4 + `docs/evaluation/`×2 + 本报告 + 四门日志（execution/ 为全忽略目录，按 phase-0.6-gate-check.log 先例 `git add -f`）。
+- 主体提交：`src/services/metrics.ts` + `test/unit/metrics/`×4 + `docs/evaluation/`×2 + 本报告 + 四门日志（execution/ 为全忽略目录，按 phase-0.6-gate-check.log 先例 `git add -f`）。
+
+## 返修（评审 I-1 + 两 Minor，2026-11-21）
+
+- **I-1（评审发现，非主体提交缺陷）**：后继台账提交 `2a04ca9` 给 `legacy-t33-notice-disposition-20261121.md` 追加 +11 行续记——该文件在 metrics.ts 内容寻址输入集内，但该提交未同步重生成摘要，致 HEAD 重算 summaryId=`metrics-p34-0e14b9432a827b26` ≠ 落盘旧值，deepEqual 闭环测试红（29/30）。返修：重跑 `writeEvaluationSummary` 重新落盘；新旧摘要逐字段 diff 确认**全部指标值不变**、仅 summaryId 变化；md 与本报告的旧 ID 引用同步更新；§9 重算说明改为「输入不变时幂等；任何触碰 docs/pilots/** 的提交必须同步重跑」。
+- **Minor-1**：本报告四门窗口 08:23 起为笔误，按日志信封改为 08:24:00Z–08:34:26Z。
+- **Minor-2**：评估文件 §3「16 份 meta 留痕证明该臂 8/8」改为「16 份 meta 留痕、其中 8 份（该臂逐 run meta）直接证明」。
+- 返修验证：重跑 `pnpm run check` 全绿（503 = 502 过 + 1 skip + 0 败）；integration/isolation/conformance 三门不重跑——返修只动 docs/evaluation 摘要文件与两份文档文字，三门套件均不触及该路径，且 metrics 套件已随 check 重跑覆盖摘要一致性断言。
+- 流程纪律（控制器将在 P3.5 固化）：任何触碰 `docs/pilots/**` 的提交都必须同步重跑 `writeEvaluationSummary`，否则内容寻址摘要即告过期、deepEqual 门变红。
