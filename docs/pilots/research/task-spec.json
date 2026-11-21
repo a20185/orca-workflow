@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 2,
+  "taskId": "gt-p31-research-pilot",
+  "problem": "调研可比 agent 编排/工作流系统的预算准入、停车与证据保留、结局分类与恢复入口设计，为 gov 研究流程（beforeSource 准入、PARKED 保留证据、UNCERTAIN 阻断、operation-resume）与 recovery.ts 必修批提供业界对照。",
+  "inScope": [
+    "框架官方文档与设计文档（LangGraph/Temporal/CrewAI/AutoGen/Airflow/Prefect/Argo Workflows/Burr 等）",
+    "多智能体系统失败分类学论文（arXiv）",
+    "预算准入/停车保留/结局分类/恢复入口四轴的事实提取"
+  ],
+  "outOfScope": [
+    "营销材料与未发布传闻",
+    "与编排中断恢复无关的框架功能面",
+    "泛工作流引擎入门教程"
+  ],
+  "nonGoals": [
+    "不做实现或代码变更",
+    "不以对照实验为出口",
+    "不覆盖无公开文档的闭源系统内部机制"
+  ],
+  "workType": "research",
+  "complexity": "medium",
+  "stageChannels": {
+    "collector": "glm-p31",
+    "analyzer": "kimi-p31"
+  },
+  "sourceScope": [
+    "官方文档",
+    "设计文档/ADR",
+    "arXiv 论文",
+    "工程博客"
+  ],
+  "runRoot": "/private/tmp/gov-p31-202611210153-BUb1vU/run",
+  "artifactRoot": "/Users/souler/Documents/daqian/playground/orca-dev-workflow-impl/docs/pilots/research",
+  "agentPolicy": {
+    "executor": "opencode",
+    "reviewer": "claude"
+  },
+  "budget": {
+    "maxSources": 16,
+    "maxSourceBytes": 2000000,
+    "maxWallSeconds": 14400
+  }
+}

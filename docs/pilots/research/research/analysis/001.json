@@ -1,0 +1,94 @@
+{
+  "taskId": "gt-p31-research-pilot",
+  "topic": "预算准入形态",
+  "recordedBy": "p31-exec",
+  "recordedAt": "2026-11-21T03:10:21.313Z",
+  "claims": [
+    {
+      "text": "Temporal 在 StartWorkflowOptions 声明 Execution、Run、Task 三类 Workflow 超时；Workflow 默认不重试且官方一般不建议设置 Workflow 超时，只有显式 RetryPolicy 才启用重试。",
+      "sourceEvidenceIds": [
+        "gwe_OYt_Chy8rsD7gesz",
+        "gwe_SRYef_pi9EyepkxT"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Temporal Activity 有 Schedule-To-Close、Start-To-Close、Schedule-To-Start 与 Heartbeat 超时，必须设置 Start-To-Close 或 Schedule-To-Close 之一；默认重试为 1 秒起步、系数 2、最大间隔 100 秒、次数不限且 NonRetryableErrorTypes 为空。",
+      "sourceEvidenceIds": [
+        "gwe_OYt_Chy8rsD7gesz",
+        "gwe_SRYef_pi9EyepkxT"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Temporal 将单次 Workflow Event History 限为 50,000 事件或 50 MB，每 10,000 事件或 10 MB 告警，参数与返回值都计入历史，超限会导致执行失败。",
+      "sourceEvidenceIds": [
+        "gwe_4_Y6AxrBZdD82wte"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Airflow 的 execution_timeout 限制每次执行，reschedule sensor 的 timeout 限制走向成功的总时长且重试不重置；SFTPSensor 示例把 60 秒单次上限、3600 秒总上限和 retries=2 组合使用。",
+      "sourceEvidenceIds": [
+        "gwe_4Rl9iXxTx0a_40IA"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Airflow 的 retries 始终是重试硬上限；ExceptionRetryPolicy 按顺序首条匹配并给出 RETRY、FAIL 或 DEFAULT，策略可提前失败但不能突破 retries，上限之外的延迟仍由既有重试参数与策略结果共同决定。",
+      "sourceEvidenceIds": [
+        "gwe_4Rl9iXxTx0a_40IA"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Prefect 在 flow/task 上分别声明 retries、retry_delay_seconds、jitter 与 retry_condition_fn，支持列表和指数退避及全局默认值；父 flow 重试时新建 child run 会有独立重试预算。",
+      "sourceEvidenceIds": [
+        "gwe_CAQ4NHfCMOobVMDR"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Argo Workflows 在模板 retryStrategy 中声明 limit、retryPolicy、expression 与 backoff；策略在每次尝试后重评，expression 与 retryPolicy 取逻辑与，版本与是否显式给 policy 会改变默认策略。",
+      "sourceEvidenceIds": [
+        "gwe_ACr40yDDsgtj52_P"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "LangGraph durability 文档未给出超时、字节、墙钟或费用预算；exit/async/sync 是持久性与性能权衡而非预算上限，drain 也不会抢占正在进行的节点重试循环。",
+      "sourceEvidenceIds": [
+        "gwe_tQcJegci9FlwUXg1"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "CrewAI Flows 页未声明资源预算，其明确准入条件是 OPENAI_API_KEY、pyproject.toml 的 type=flow 自动检测以及 crewai run 的版本门槛 0.103.0。",
+      "sourceEvidenceIds": [
+        "gwe_WrUkXM1mqP96Fxv3"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "AutoGen Core 示例在 agent 业务逻辑中以消息计数大于 3 发布带 reason 的 Termination，而非框架统一预算；该页没有超时、墙钟、字节、费用或重试次数限制。",
+      "sourceEvidenceIds": [
+        "gwe_VDYUnoeSeihKw9A9"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Apache Burr 汇总文档未覆盖资源预算；with_state_persister 当前仅支持逐步持久化间隔，示例 max_concurrency=10 是并行执行器并发上限而非超时或重试预算。",
+      "sourceEvidenceIds": [
+        "gwe_Ms9wKjsYOWGTxXEq"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "MAST 的 ChatDev 干预案例使用 maximum iteration cutoff 防止无限循环；每轨迹平均 1.8 美元是 LLM 注释的事后成本而非运行准入费用上限，论文未给出通用 MAS 超时、字节或费用准入机制。",
+      "sourceEvidenceIds": [
+        "gwe_zCeW_r7PajG_DrWZ"
+      ],
+      "unknown": false
+    }
+  ]
+}

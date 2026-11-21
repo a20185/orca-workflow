@@ -1,0 +1,77 @@
+{
+  "topic": "同类 agent 编排系统的预算准入与中断恢复语义",
+  "question": "可比的 LLM-agent 编排/工作流系统如何设计多阶段任务的预算准入（调用数/token/字节/墙钟）、单步卡住或超时时的停车与证据保留、以及「确定失败 vs 结局不确定」的区分与恢复入口？",
+  "extractionAxes": [
+    "A 预算与准入：超时/重试上限/字节/墙钟/费用等限制如何声明与执行",
+    "B 停车与保留：达到限制或执行中断时系统停在什么状态、哪些中间结果被保留",
+    "C 结局分类：系统如何区分「确定失败」与「结局不确定」（如心跳超时/结果未知），各自的处理",
+    "D 恢复入口：恢复/重试/续跑的触发方式与幂等语义（谁触发、从哪个状态、重复触发的行为）"
+  ],
+  "sources": [
+    {
+      "id": "langgraph-durability",
+      "title": "LangGraph 概念：durable execution（持久化执行/检查点）",
+      "url": "https://langchain-ai.github.io/langgraph/concepts/durable_execution/"
+    },
+    {
+      "id": "langgraph-human-in-loop",
+      "title": "LangGraph 概念：human-in-the-loop（interrupt 与恢复入口）",
+      "url": "https://langchain-ai.github.io/langgraph/concepts/human_in_the_loop/"
+    },
+    {
+      "id": "temporal-timeouts",
+      "title": "Temporal 开发文档：workflow/activity 超时分层",
+      "url": "https://docs.temporal.io/develop/go/timeouts"
+    },
+    {
+      "id": "temporal-retry-policy",
+      "title": "Temporal 开发文档：重试策略与失败分类",
+      "url": "https://docs.temporal.io/develop/go/failure-detection"
+    },
+    {
+      "id": "temporal-continue-as-new",
+      "title": "Temporal 概念：Continue-As-New（受限续跑/历史长度预算）",
+      "url": "https://docs.temporal.io/concepts/what-is-continue-as-new"
+    },
+    {
+      "id": "temporal-durable-execution",
+      "title": "Temporal 概念：durable execution（事件溯源恢复语义）",
+      "url": "https://docs.temporal.io/concepts/what-is-durable-execution"
+    },
+    {
+      "id": "crewai-flows",
+      "title": "CrewAI 概念：Flows（状态、重试装饰器、结构化编排）",
+      "url": "https://docs.crewai.com/concepts/flows"
+    },
+    {
+      "id": "autogen-core-cancellation",
+      "title": "AutoGen Core：cancellation 与 intervention handler",
+      "url": "https://microsoft.github.io/autogen/stable/user-guide/core-user-guide/framework/cancellation-and-intervention.html"
+    },
+    {
+      "id": "airflow-task-retries",
+      "title": "Apache Airflow：任务重试与执行超时（经典 DAG 编排对照）",
+      "url": "https://airflow.apache.org/docs/apache-airflow/stable/howto/operator-retries.html"
+    },
+    {
+      "id": "prefect-retries",
+      "title": "Prefect：flow/task 重试与超时（对照）",
+      "url": "https://docs.prefect.io/v3/concepts/retries"
+    },
+    {
+      "id": "argowf-retry-strategy",
+      "title": "Argo Workflows：retryStrategy 与 backoff（k8s 工作流引擎对照）",
+      "url": "https://argo-workflows.readthedocs.io/en/stable/retries/"
+    },
+    {
+      "id": "burr-durable",
+      "title": "Burr（DAGWorks）：有状态应用/agent 的检查点恢复",
+      "url": "https://burr.dagworks.io/"
+    },
+    {
+      "id": "paper-mast",
+      "title": "论文：Why Do Multi-Agent LLM Systems Fail?（MAST 失败分类学，arXiv 2503.13657）",
+      "url": "https://arxiv.org/abs/2503.13657"
+    }
+  ]
+}

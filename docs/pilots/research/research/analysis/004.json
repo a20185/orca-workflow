@@ -1,0 +1,107 @@
+{
+  "taskId": "gt-p31-research-pilot",
+  "topic": "恢复入口与幂等",
+  "recordedBy": "p31-exec",
+  "recordedAt": "2026-11-21T03:10:21.316Z",
+  "claims": [
+    {
+      "text": "LangGraph 故障或 drain 后以相同 thread_id 和 None 输入恢复，前提是 checkpointer、thread_id 以及把非确定性和副作用操作包入 task；HITL 则通过 Command 携带恢复值。",
+      "sourceEvidenceIds": [
+        "gwe_tQcJegci9FlwUXg1"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "LangGraph 恢复从停止节点或 entrypoint 开头重放而非从中断代码行继续，已完成 task 结果从持久层取回，未完成 task 重跑，因此需要幂等键或检查已有结果防止重复副作用。",
+      "sourceEvidenceIds": [
+        "gwe_tQcJegci9FlwUXg1"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "LangGraph interrupt 的唯一 invoke/stream 恢复输入是 Command(resume=...)，必须使用同 thread ID 且整个节点从头重跑；多中断按 interrupt ID 映射恢复值，普通中断按索引严格匹配，非法输入可用纠正后的 Command 重试。",
+      "sourceEvidenceIds": [
+        "gwe_sKX8M-VrV6klYCVN"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Temporal Activity 由系统按 RetryPolicy 自动重试，可从心跳 details 的失败点续跑，NextRetryDelay 可逐次覆盖重试间隔，外部客户端也能凭 taskToken 记录心跳；重复心跳或重试的通用幂等保证未被显式定义。",
+      "sourceEvidenceIds": [
+        "gwe_OYt_Chy8rsD7gesz",
+        "gwe_SRYef_pi9EyepkxT"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Temporal 的恢复由 Worker 轮询 Task Queue 触发，SDK 重放 Event History 重建 Workflow 状态；Workflow API 调用记录 Commands 而非直接执行副作用，Activity 代码不按 Workflow 方式重放，页面未给人工恢复入口或重复 Signal 幂等条款。",
+      "sourceEvidenceIds": [
+        "gwe_C-V5cpGeQmY1M3Yl"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Temporal Continue-As-New 由开发者在 Workflow 代码中显式调用，以同 Workflow Id、新 Run Id 和全新历史续跑，Cron 内部也使用它；概念页未说明重复调用行为。",
+      "sourceEvidenceIds": [
+        "gwe_4_Y6AxrBZdD82wte"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "CrewAI 失败或重启后的 flow 可在 @persist 启用时自动重载先前状态，运行入口为 kickoff() 或 crewai run；页面未说明重复 kickoff 是否跳过已完成步骤或如何避免副作用重复。",
+      "sourceEvidenceIds": [
+        "gwe_WrUkXM1mqP96Fxv3"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Airflow 对 up_for_retry 自动重新调度，心跳清理由系统按剩余次数选择 failed 或重试，重试不刷新 sensor 总时长预算；另有外部请求产生的 restarting 状态，但触发者与幂等细节未展开。",
+      "sourceEvidenceIds": [
+        "gwe_4Rl9iXxTx0a_40IA"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Prefect 由预声明配置自动从失败 run 重试，child 已持久化结果可复用，否则以新 ID 和独立预算重跑；该页未提供人工重试入口或从中间 task 断点续跑的机制。",
+      "sourceEvidenceIds": [
+        "gwe_CAQ4NHfCMOobVMDR"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Argo 由模板声明驱动系统自动重试并在每次尝试后重评策略；该页未说明自动重试之外的人工恢复、断点续跑或重复触发幂等语义。",
+      "sourceEvidenceIds": [
+        "gwe_ACr40yDDsgtj52_P"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Burr 由开发者在构建期调用 initialize_from，以 app_id、partition_key、sequence_id 定位状态并选择 resume_at_next_action 或 default_entrypoint，也可 fork 历史时点；缺省加载最近完全完成步且持久记录以复合键唯一标识。",
+      "sourceEvidenceIds": [
+        "gwe_Ms9wKjsYOWGTxXEq"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Burr 子应用 ID 是父 ID 与子索引的稳定哈希，要求顺序恒定才能重复续接同一子应用；另有 reset_to_entrypoint、指定 sequence position、update_state 和本地跟踪重载等入口。",
+      "sourceEvidenceIds": [
+        "gwe_Ms9wKjsYOWGTxXEq"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "MAST 描述不一致时 agent 重试、SUGGESTED NEXT SPEAKER 再入口、低置信度暂停和仅 Verifier 或上级 agent 可终止；反复 Continue 可无进展，论文未给系统级恢复幂等定义。",
+      "sourceEvidenceIds": [
+        "gwe_zCeW_r7PajG_DrWZ"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "AutoGen Core 终止示例只有 runtime.start 与 runtime.stop_when，未覆盖停止后的恢复、重试、续跑或幂等入口。",
+      "sourceEvidenceIds": [
+        "gwe_VDYUnoeSeihKw9A9"
+      ],
+      "unknown": false
+    }
+  ]
+}

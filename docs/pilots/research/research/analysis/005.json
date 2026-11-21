@@ -1,0 +1,80 @@
+{
+  "taskId": "gt-p31-research-pilot",
+  "topic": "对 gov 现状的可借鉴点",
+  "recordedBy": "p31-exec",
+  "recordedAt": "2026-11-21T03:10:21.317Z",
+  "claims": [
+    {
+      "text": "参考材料呈现多种进度证据粒度：LangGraph 的可调检查点、Temporal 的 Event History 与心跳 details、Burr 的每 action 后状态记录、Prefect 的持久化 child 结果，以及 MAST 的完整注释轨迹。",
+      "sourceEvidenceIds": [
+        "gwe_tQcJegci9FlwUXg1",
+        "gwe_OYt_Chy8rsD7gesz",
+        "gwe_C-V5cpGeQmY1M3Yl",
+        "gwe_Ms9wKjsYOWGTxXEq",
+        "gwe_CAQ4NHfCMOobVMDR",
+        "gwe_zCeW_r7PajG_DrWZ"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "外部系统的重试准入可组合单次时长、总时长、次数硬上限、异常类型、动态条件与表达式；Airflow 明确展示重试不重置总时长，Temporal 则区分 Workflow 与 Activity 的默认重试姿态。",
+      "sourceEvidenceIds": [
+        "gwe_4Rl9iXxTx0a_40IA",
+        "gwe_OYt_Chy8rsD7gesz",
+        "gwe_SRYef_pi9EyepkxT",
+        "gwe_CAQ4NHfCMOobVMDR",
+        "gwe_ACr40yDDsgtj52_P"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "人工或外部恢复示例依赖持久身份和已保存状态：LangGraph 使用 thread_id 与 Command(resume)，Burr 使用应用身份键和 initialize_from，Temporal 外部心跳使用 taskToken，且三者对重放或幂等的明确程度不同。",
+      "sourceEvidenceIds": [
+        "gwe_sKX8M-VrV6klYCVN",
+        "gwe_Ms9wKjsYOWGTxXEq",
+        "gwe_OYt_Chy8rsD7gesz"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "把外部超时、重试、历史大小或消息计数机制映射到 gov beforeSource 的来源数、来源字节、墙钟三资源预算，其适配度、迁移成本与实现复杂度均未被 facts 覆盖。",
+      "sourceEvidenceIds": [],
+      "unknown": true
+    },
+    {
+      "text": "gov 超额或卡住进入 PARKED 后仍接收迟到来源的行为，在外部事实中没有可直接确认的对应机制，其协议兼容性与改造成本未知。",
+      "sourceEvidenceIds": [],
+      "unknown": true
+    },
+    {
+      "text": "以检查点、Event History、心跳 details 或 action 后 persister 补充 gov 已完成证据保留，能否保持现有审计语义及所需存储、回放和运行开销未被 facts 覆盖。",
+      "sourceEvidenceIds": [],
+      "unknown": true
+    },
+    {
+      "text": "Temporal 和 Airflow 把心跳超时归为 failed 的做法是否兼容 gov 的 UNCERTAIN 结局，以及会不会削弱结果未知语义，事实材料无法判定。",
+      "sourceEvidenceIds": [],
+      "unknown": true
+    },
+    {
+      "text": "外部机制能否满足 gov UNCERTAIN 阻断第二认领且不清理资源的约束，没有直接证据；所需认领 fencing、并发与资源泄漏验证成本未知。",
+      "sourceEvidenceIds": [],
+      "unknown": true
+    },
+    {
+      "text": "把 LangGraph、Temporal、Burr 等恢复入口统一收敛到 gov operation-resume 唯一恢复面后的 API 兼容性、重复触发幂等和第二认领阻断能力未被 facts 覆盖。",
+      "sourceEvidenceIds": [],
+      "unknown": true
+    },
+    {
+      "text": "各外部系统相对 gov 的适配度评级、迁移成本高低与复杂度评级只能作为待验证假设，facts 不含 gov 代码、部署拓扑、性能基线或迁移实验数据。",
+      "sourceEvidenceIds": [],
+      "unknown": true
+    },
+    {
+      "text": "引入自动重试、历史轮换或多恢复入口对 gov 现有状态机、审计链与操作员流程的影响未被 facts 覆盖，需要专门的兼容性和故障注入实验。",
+      "sourceEvidenceIds": [],
+      "unknown": true
+    }
+  ]
+}

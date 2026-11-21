@@ -1,0 +1,228 @@
+{
+  "at": "2026-11-21T03:10:22.064Z",
+  "taskId": "gt-p31-research-pilot",
+  "workflow": "DONE",
+  "merges": 0,
+  "sources": [
+    {
+      "evidenceId": "gwe_tQcJegci9FlwUXg1",
+      "record": {
+        "kind": "source",
+        "summary": "起始URL重定向至docs.langchain.com后抓取成功。核心事实：checkpointer+thread_id启用持久化；exit/async/sync三种durability模式决定检查点写入时机与崩溃可恢复性；恢复=同thread_id输入None，从停止节点/entrypoint开头重放，已完成task结果从持久层取回；未完成task恢复时重跑，副作用须幂等；graceful shutdown经RunControl.request_drain()在superstep边界协作停车并存可恢复检查点。预算限额声明本源未覆盖。",
+        "uri": "https://docs.langchain.com/oss/python/langgraph/durable-execution",
+        "sourceBytes": 12096,
+        "contentHash": "debfe111537b86ba4343c22b97f479195abfd9ea0f14ec33d190317a441e6e07"
+      }
+    },
+    {
+      "evidenceId": "gwe_sKX8M-VrV6klYCVN",
+      "record": {
+        "kind": "source",
+        "summary": "起始URL重定向至docs.langchain.com的Interrupts页。interrupt()在调用点挂起，checkpointer保存完整图状态（错误态亦可恢复），无限期等待，无超时/重试预算；恢复时整个节点从头重跑，幂等性由调用方保障；同thread_id加Command(resume=)为唯一恢复入口，多中断按ID映射恢复；本源未覆盖确定失败与结局不确定的分类。raw.md与facts.md已写入；sha256因执行环境拦截全部哈希命令（shasum/openssl/python均被拒）无法实测，留空未编造。",
+        "uri": "https://docs.langchain.com/oss/python/langgraph/interrupts",
+        "sourceBytes": 33806,
+        "contentHash": "96a245c5e21f55758883c15faf2d43ade994d74916675374db4c7074a6a09401"
+      }
+    },
+    {
+      "evidenceId": "gwe_OYt_Chy8rsD7gesz",
+      "record": {
+        "kind": "source",
+        "summary": "原URL 404；实抓官方重构后的 workflows/timeouts 与 activities/timeouts 两页。WF三类超时且默认不建议设置；Activity 必设 Start/Schedule-To-Close 超时之一；心跳超时判 Activity 失败，最后 details 随 TimeoutError 返回 Workflow；Schedule-To-Start 超时按设计不可重试；Activity 重试默认自动，可凭心跳 details 断点续跑，NextRetryDelay 可逐次覆盖重试间隔。contentHash 因哈希命令均被权限拒绝无法计算，可对 raw.md 复算。",
+        "uri": "https://docs.temporal.io/develop/go/workflows/timeouts, https://docs.temporal.io/develop/go/activities/timeouts",
+        "sourceBytes": 12881,
+        "contentHash": "00cd2a9883abff9b57cc070bbeeaf3a284a4e37ae656d7f9f51de5c2484a0f0d"
+      }
+    },
+    {
+      "evidenceId": "gwe_SRYef_pi9EyepkxT",
+      "record": {
+        "kind": "source",
+        "summary": "Temporal Go SDK 失败检测文档：Workflow 三种超时（Execution/Run/Task）经 StartWorkflowOptions 声明且默认不重试；Activity 三种超时（ScheduleToClose/StartToClose/ScheduleToStart，必须设前两者之一）与默认 RetryPolicy（InitialInterval 1s、系数 2、MaximumAttempts=0 不限、NonRetryableErrorTypes 空）；心跳超时判 Activity 失败并按策略可能调度新 Task，心跳 details 保留进度供重试经 GetHeartbeatDetails 从失败点续跑，TimeoutError(Heartbeat) 携带最后 details；NextRetryDelay 可覆盖重试间隔；外部可经 RecordActivityHeartbeat 记录心跳。",
+        "uri": "https://docs.temporal.io/develop/go/failure-detection",
+        "sourceBytes": 10404,
+        "contentHash": "d8ad45821ab486851eae9a4892440dc2cc9c195672cf80b3316b06210417759a"
+      }
+    },
+    {
+      "evidenceId": "gwe_4_Y6AxrBZdD82wte",
+      "record": {
+        "kind": "source",
+        "summary": "Temporal将Event History限制为50,000事件/50MB，每10,000事件/10MB告警，超限即执行失败；参数与返回值均计入历史。Cluster在Namespace保留期内存完整历史；Worker故障时全量历史经Workflow Task移交新Worker，历史过大加载慢。Continue-As-New由开发者调用，原子地完成当前执行并以同Workflow Id、新Run Id、全新历史开启新执行，传递最新相关状态；Cron Job内部即用此机制。结局不确定分类与重复触发幂等语义本源未覆盖。",
+        "uri": "https://docs.temporal.io/concepts/what-is-continue-as-new",
+        "sourceBytes": 1641,
+        "contentHash": "ea3598bd95c1b5a66b7cb2c11a1fda4d9b4adb6b28a96c2ed75094d53994a90b"
+      }
+    },
+    {
+      "evidenceId": "gwe_C-V5cpGeQmY1M3Yl",
+      "record": {
+        "kind": "source",
+        "summary": "起始URL已重定向至Encyclopedia索引，改抓官方承接页How Temporal works（自述durable execution机制核心）。事实：状态全量写库、存于Event History；Workflow等待Activity/Timer时停车，中间结果以事件保留；Activity失败按retry设置决定重试或传播至Workflow；Workflow经完成/失败/取消/终止/continue-as-new单向open→closed不再重开；恢复由Worker轮询Task Queue触发，SDK重放Event History重建状态续跑；Workflow代码记录Commands而非直接执行，Activity代码不重放。A轴仅弱覆盖，C轴无结局不确定类别。",
+        "uri": "https://docs.temporal.io/encyclopedia/architecture/how-temporal-works.md",
+        "sourceBytes": 11569,
+        "contentHash": "aac0e0418818b2fbb63f1b49fffece87af56267322e230cb366fa89daad81006"
+      }
+    },
+    {
+      "evidenceId": "gwe_WrUkXM1mqP96Fxv3",
+      "record": {
+        "kind": "source",
+        "summary": "CrewAI Flows官方文档：@start/@listen/@router事件驱动编排，结构化/非结构化state均自动生成UUID；@persist类级或方法级持久化，默认SQLite后端，失败或重启后可自动重载先前状态；kickoff()或crewai run(0.103.0+)运行；未声明超时/重试/费用等预算，未覆盖结局不确定区分与幂等语义；页面代码块未被捕获。",
+        "uri": "https://docs.crewai.com/concepts/flows",
+        "sourceBytes": 21534,
+        "contentHash": "02293f5ddbc8475a46e0d0c87070956784bfe782c2cd3fb3fe8d69fb14239f19"
+      }
+    },
+    {
+      "evidenceId": "gwe_VDYUnoeSeihKw9A9",
+      "record": {
+        "kind": "source",
+        "summary": "起始 URL 404，经一次 WebSearch 改抓 AutoGen Core 官方 cookbook『Termination using Intervention Handler』。A：终止预算由 agent 业务逻辑声明（消息计数>3 即发布含 reason 的 Termination 消息），无框架级超时/费用限制；B：以 runtime.stop_when(lambda: has_terminated) 停止 runtime，终止消息保留于 handler 内部 _termination_value 可停后读取；C、D 两轴本源未覆盖（无失败/不确定结局区分，无恢复重试幂等语义）。",
+        "uri": "https://microsoft.github.io/autogen/stable/user-guide/core-user-guide/cookbook/termination-with-intervention.html",
+        "sourceBytes": 3318,
+        "contentHash": "7607118296c2f0ddf4249dedb6862c5bfd8966b578c2cb951eddf31595af3663"
+      }
+    },
+    {
+      "evidenceId": "gwe_4Rl9iXxTx0a_40IA",
+      "record": {
+        "kind": "source",
+        "summary": "原URL已404；经一次WebSearch改抓官方stable文档Tasks页(3.3.2)。事实：execution_timeout限单次执行，超时抛AirflowTaskTimeout可重试；sensor timeout限总时长，超时抛AirflowSensorTimeout不重试且重试不重置预算；retries为重试硬上限；retry_policy按异常类型三值裁决RETRY/FAIL/DEFAULT；心跳超时僵尸实例被周期清理为failed或按剩余重试次数恢复重试。",
+        "uri": "https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/tasks.html",
+        "sourceBytes": 17249,
+        "contentHash": "08e03e4451625719057d9c8d88d947887c5d4c268865a968aab0fc197e48e68a"
+      }
+    },
+    {
+      "evidenceId": "gwe_CAQ4NHfCMOobVMDR",
+      "record": {
+        "kind": "source",
+        "summary": "起始URL /v3/concepts/retries 已失效（重定向至首页），经官方llms.txt定位到现行重试指南并抓取。事实：flow/task 以 retries 参数声明自动重试上限，flow 抛异常或返回 Failed 态即触发；retry_delay_seconds 支持标量/列表/指数退避并可加 jitter；retry_condition_fn 动态判定，False 则以异常退出；PREFECT_TASKS_DEFAULT_RETRIES 等设全局默认。父 flow 重试时复用已持久化子 flow 结果，否则新建子 run（新 flow-run ID、独立重试预算，旧 run 保留状态与历史，task cache 不延续）。超时限制、结局不确定分类、手动恢复入口本源未覆盖。",
+        "uri": "https://www.prefect.io/docs/v3/how-to-guides/workflows/retries.md",
+        "sourceBytes": 5260,
+        "contentHash": "7e887e0c72f2a8cf244283cbeea762782f19b213ad7cc58f8c0032bcd9ad304c"
+      }
+    },
+    {
+      "evidenceId": "gwe_ACr40yDDsgtj52_P",
+      "record": {
+        "kind": "source",
+        "summary": "Argo Workflows 在 WorkflowSpec 模板层声明 retryStrategy：limit 以字符串限重试次数；retryPolicy（Always/OnFailure/OnError/OnTransientError）划定可重试的失败类型，默认 OnFailure，v3.5+ 同时给 expression 时默认 Always；v3.2+ 可用 expression（可读 lastRetry.exitCode/status(Error|Failed)/duration/message）并与 retryPolicy 逻辑与；backoff 配置重试间延迟；策略在每次尝试后重新评估。B 轴（达到限制后的停车状态与中间结果保留）及 D 轴的其余部分（spec 自动重试之外的恢复入口、幂等语义）本源未覆盖；C 轴仅按 Failed/Error/瞬态错误分类，无结局不确定类区分。",
+        "uri": "https://argo-workflows.readthedocs.io/en/stable/retries/",
+        "sourceBytes": 3740,
+        "contentHash": "7a242ad9a4ee9764732c2d619a37fef0b64c2b1b1cdb68fef663b71d3acd7845"
+      }
+    },
+    {
+      "evidenceId": "gwe_Ms9wKjsYOWGTxXEq",
+      "record": {
+        "kind": "source",
+        "summary": "Apache Burr 官方文档（起始页+state-persistence/persister/application/parallelism/tracking/hooks/streaming 等子页聚合）。事实：状态经 post-step PersisterHook 每 action 后落库，save 含 status completed/failed 两值、failed 保留动作前状态，load 缺省回最近完全完成步；恢复入口为构建期 initialize_from（resume_at_next_action/default_entrypoint/fork_from_*），身份键 app_id+partition_key+sequence_id；并行子应用级联 persister 并以稳定哈希 ID 续跑。超时/重试/字节/费用预算及不确定结局（心跳/结果未知）机制本源未覆盖。",
+        "uri": "https://burr.dagworks.io/",
+        "sourceBytes": 60984,
+        "contentHash": "8cb3344283b3311f6bcf940d86fd97dfe396a8aaeac30df0cfb2a3c4bc75abf7"
+      }
+    },
+    {
+      "evidenceId": "gwe_zCeW_r7PajG_DrWZ",
+      "record": {
+        "kind": "source",
+        "summary": "MAST论文(arXiv 2503.13657)HTML全文，截断至100KB止于附录N.10中部。四轴事实：A轴迭代上限仅见于ChatDev干预案例(maximum iteration cutoff)，注释成本$1.8/条事后计量；B轴1642条执行轨迹全量保留为数据集，停止态含'Wait for user response'与无限Continue循环，FM-2.1/1.4致中间结果丢失；C轴失败定义为未达任务目标，人评(HE)与LLM标注(LA)分离，致命/非致命失败分级；D轴不一致触发重试、SUGGESTED NEXT SPEAKER为再入口，仅Verifier/上级agent可终止，无系统级幂等语义定义。",
+        "uri": "https://arxiv.org/html/2503.13657v3",
+        "sourceBytes": 102419,
+        "contentHash": "66d64d9ea88c85f774081cb499bff8fd9c8f025c700465711a04d506fa1ba765"
+      }
+    }
+  ],
+  "claimsTotal": 63,
+  "unknownClaims": 8,
+  "decisionEvents": [
+    {
+      "outcome": "continue-experiment",
+      "rationale": "分析器草稿明示建议 continue-experiment（worker 运行结束回执 stdoutTail：'建议continue-experiment'）；按该建议决定（已采 13 源，主张互查索引见事件）",
+      "evidenceId": "gwe_JrSjgIqde8qptCtL",
+      "decidedBy": "p31-coordinator"
+    }
+  ],
+  "outcomes": [
+    {
+      "sourceId": "langgraph-durability",
+      "status": "RECORDED",
+      "evidenceId": "gwe_tQcJegci9FlwUXg1",
+      "bytes": 12096
+    },
+    {
+      "sourceId": "langgraph-human-in-loop",
+      "status": "RECORDED",
+      "evidenceId": "gwe_sKX8M-VrV6klYCVN",
+      "bytes": 33806
+    },
+    {
+      "sourceId": "temporal-timeouts",
+      "status": "RECORDED",
+      "evidenceId": "gwe_OYt_Chy8rsD7gesz",
+      "bytes": 12881
+    },
+    {
+      "sourceId": "temporal-retry-policy",
+      "status": "RECORDED",
+      "evidenceId": "gwe_SRYef_pi9EyepkxT",
+      "bytes": 10404
+    },
+    {
+      "sourceId": "temporal-continue-as-new",
+      "status": "RECORDED",
+      "evidenceId": "gwe_4_Y6AxrBZdD82wte",
+      "bytes": 1641
+    },
+    {
+      "sourceId": "temporal-durable-execution",
+      "status": "RECORDED",
+      "evidenceId": "gwe_C-V5cpGeQmY1M3Yl",
+      "bytes": 11569
+    },
+    {
+      "sourceId": "crewai-flows",
+      "status": "RECORDED",
+      "evidenceId": "gwe_WrUkXM1mqP96Fxv3",
+      "bytes": 21534
+    },
+    {
+      "sourceId": "autogen-core-cancellation",
+      "status": "RECORDED",
+      "evidenceId": "gwe_VDYUnoeSeihKw9A9",
+      "bytes": 3318
+    },
+    {
+      "sourceId": "airflow-task-retries",
+      "status": "RECORDED",
+      "evidenceId": "gwe_4Rl9iXxTx0a_40IA",
+      "bytes": 17249
+    },
+    {
+      "sourceId": "prefect-retries",
+      "status": "RECORDED",
+      "evidenceId": "gwe_CAQ4NHfCMOobVMDR",
+      "bytes": 5260
+    },
+    {
+      "sourceId": "argowf-retry-strategy",
+      "status": "RECORDED",
+      "evidenceId": "gwe_ACr40yDDsgtj52_P",
+      "bytes": 3740
+    },
+    {
+      "sourceId": "burr-durable",
+      "status": "RECORDED",
+      "evidenceId": "gwe_Ms9wKjsYOWGTxXEq",
+      "bytes": 60984
+    },
+    {
+      "sourceId": "paper-mast",
+      "status": "RECORDED",
+      "evidenceId": "gwe_zCeW_r7PajG_DrWZ",
+      "bytes": 102419
+    }
+  ]
+}

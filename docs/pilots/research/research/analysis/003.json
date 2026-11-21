@@ -1,0 +1,93 @@
+{
+  "taskId": "gt-p31-research-pilot",
+  "topic": "确定失败 vs 结局不确定",
+  "recordedBy": "p31-exec",
+  "recordedAt": "2026-11-21T03:10:21.316Z",
+  "claims": [
+    {
+      "text": "LangGraph 没有显式的确定失败与结局不确定分类；它把已开始但未成功完成的 task 在恢复时重跑，并承认副作用可能已部分发生，崩溃后的可恢复性还取决于 durability 模式。",
+      "sourceEvidenceIds": [
+        "gwe_tQcJegci9FlwUXg1"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Temporal 将心跳超时直接判为 Activity 失败并按 RetryPolicy 可能重试，Schedule-To-Start 超时按设计不可重试，NonRetryableErrorTypes 声明不重试错误；这些页面没有一般性的结果未知类别。",
+      "sourceEvidenceIds": [
+        "gwe_OYt_Chy8rsD7gesz",
+        "gwe_SRYef_pi9EyepkxT"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Temporal Activity 失败后按 retry 设置重试或向 Workflow 传播；Workflow 可由完成、failure、cancellation、termination、continue-as-new 从 open 单向进入 closed 且不重开，机制总览页未区分结局不确定。",
+      "sourceEvidenceIds": [
+        "gwe_C-V5cpGeQmY1M3Yl"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Temporal Continue-As-New 概念页把 Event History 超限视为确定失败并以新执行规避，但未提供结局不确定分类或重复触发的幂等语义。",
+      "sourceEvidenceIds": [
+        "gwe_4_Y6AxrBZdD82wte"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Airflow 的 AirflowFailException 忽略剩余重试且不再咨询策略，sensor 总时长超时不重试，而单次 AirflowTaskTimeout 可在 retries 内重试；代码也可显式产生 skipped 或 failed 终局。",
+      "sourceEvidenceIds": [
+        "gwe_4Rl9iXxTx0a_40IA"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Airflow 将 running 但关联作业已不活动的心跳超时实例周期清理为 failed 或在有余量时重试，即把操作上的不确定状态收敛到失败处理；其 retry policy 同时提供 RETRY、FAIL、DEFAULT 三值裁决并记录决策日志。",
+      "sourceEvidenceIds": [
+        "gwe_4Rl9iXxTx0a_40IA"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Prefect 以异常或 Failed 状态触发自动重试，retry_condition_fn 返回 False 则以异常退出且不再重试；该页未覆盖心跳丢失、崩溃或结果未知的不确定结局。",
+      "sourceEvidenceIds": [
+        "gwe_CAQ4NHfCMOobVMDR"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Argo 按主容器 Failed、controller 或 init/wait 容器 Error、transient 错误划分重试范围，expression 可读上次状态与退出码；它没有确定失败对结果未知的分类。",
+      "sourceEvidenceIds": [
+        "gwe_ACr40yDDsgtj52_P"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Burr 持久层只有 completed 与 failed 两种 status，failed 对应动作前状态；无转移可走被标为未定义行为并告警，子动作优雅失败尚属后续考虑，文档没有不确定结局机制。",
+      "sourceEvidenceIds": [
+        "gwe_Ms9wKjsYOWGTxXEq"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "CrewAI 的 success/failed router 字符串是用户自定义分支，不是系统结局判定；失败与重启都可触发先前状态重载，但页面未定义失败标准或不确定结局。",
+      "sourceEvidenceIds": [
+        "gwe_WrUkXM1mqP96Fxv3"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "AutoGen Core 示例仅以携带 reason 的 Termination 消息表达终止，未描述确定失败、心跳超时、结果未知或其处置分类。",
+      "sourceEvidenceIds": [
+        "gwe_VDYUnoeSeihKw9A9"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "MAST 以未达到任务目标定义失败，将人工成败判定与人工或 LLM 失败模式标注分离，并区分致命和非致命失败模式；成功运行也可含失败模式，论文未给出心跳超时或结果未知的系统机制。",
+      "sourceEvidenceIds": [
+        "gwe_zCeW_r7PajG_DrWZ"
+      ],
+      "unknown": false
+    }
+  ]
+}

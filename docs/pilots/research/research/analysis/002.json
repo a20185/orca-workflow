@@ -1,0 +1,107 @@
+{
+  "taskId": "gt-p31-research-pilot",
+  "topic": "停车与证据保留",
+  "recordedBy": "p31-exec",
+  "recordedAt": "2026-11-21T03:10:21.315Z",
+  "claims": [
+    {
+      "text": "LangGraph exit 仅在图退出时持久化且不能从执行中途崩溃恢复，async 在下一步执行时异步写入但有少量未落盘风险，sync 在下一步前同步写入、持久性最高且有性能开销。",
+      "sourceEvidenceIds": [
+        "gwe_tQcJegci9FlwUXg1"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "LangGraph drain 等当前 superstep 完成后保存可恢复检查点，尚有工作时抛带 reason 的 GraphDrained；子图 drain 可向上冒泡，自然完成则通过 drain_requested 与停车区分。",
+      "sourceEvidenceIds": [
+        "gwe_tQcJegci9FlwUXg1"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "LangGraph interrupt 在调用点挂起并由 checkpointer 保存精确图状态，错误态也可恢复且可无限期等待；JSON 可序列化 payload 会返回调用方，并行中断以各自 id 出现在待处理列表中。",
+      "sourceEvidenceIds": [
+        "gwe_sKX8M-VrV6klYCVN"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Temporal Server 将完整状态与 Event History 写入数据库；Workflow 等待 Activity、Timer 或 Signal 时停车，Activity 结果以事件保留，Worker 或机器失败后可依据历史安全重放续跑。",
+      "sourceEvidenceIds": [
+        "gwe_C-V5cpGeQmY1M3Yl"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Temporal Activity 心跳 details 可记录进度，心跳超时后最后 details 随 TimeoutError 返回 Workflow，重试可读取该进度从已完成索引的下一项继续；心跳可能被节流，取消也依赖心跳送达。",
+      "sourceEvidenceIds": [
+        "gwe_OYt_Chy8rsD7gesz",
+        "gwe_SRYef_pi9EyepkxT"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Temporal Cluster 在 Namespace 保留期保存完整历史，Worker 故障时需移交全量历史且大历史加载较慢；Continue-As-New 原子地完成旧执行并以同 Workflow Id、新 Run Id、全新历史及最新相关状态开启新执行。",
+      "sourceEvidenceIds": [
+        "gwe_4_Y6AxrBZdD82wte"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "CrewAI @persist 可在类级或方法级自动保存状态，默认 SQLite 后端，为结构化或非结构化 state 自动维持 UUID，并以事务更新、状态验证和错误消息支撑失败或重启后的状态重载。",
+      "sourceEvidenceIds": [
+        "gwe_WrUkXM1mqP96Fxv3"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "AutoGen Core 示例用 runtime.stop_when 等待 TerminationHandler.has_terminated 后停车，终止消息及 reason 保存在 handler 的 _termination_value 中供停后读取；该页未描述通用中间结果持久化。",
+      "sourceEvidenceIds": [
+        "gwe_VDYUnoeSeihKw9A9"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Airflow 以 up_for_retry、up_for_reschedule、awaiting_input 等状态区分等待形态；心跳超时的 zombie 实例可停在 running 后被周期清理为 failed 或重试，任务间数据依赖 XCom，但页面未说明达限时输出和日志的保留细节。",
+      "sourceEvidenceIds": [
+        "gwe_4Rl9iXxTx0a_40IA"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Prefect 父 flow 重试时复用已持久化的成功 child 结果，否则创建新 child run；旧 run 保留状态与历史，新 run 使用新 flow-run ID，基于该 ID 的 task cache 不延续。",
+      "sourceEvidenceIds": [
+        "gwe_CAQ4NHfCMOobVMDR"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Argo retry 文档未说明重试耗尽或执行中断时的停车状态及 Pod、产物保留，只提供 expression 可读取的 lastRetry.exitCode、status、duration、message。",
+      "sourceEvidenceIds": [
+        "gwe_ACr40yDDsgtj52_P"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Burr 通过 post-run step 的 PersisterHook 在每个 action 后保存带身份键、sequence_id、position、state、status 的记录；failed 保存动作前状态，load 缺省取最近完全完成 action 后的状态。",
+      "sourceEvidenceIds": [
+        "gwe_Ms9wKjsYOWGTxXEq"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "Burr 并行应用中途退出后父应用与所有子应用均可续跑，tracker、persister、loader 默认级联到子应用；LocalTrackingClient 另可默认写入本地 ~/.burr 文件系统。",
+      "sourceEvidenceIds": [
+        "gwe_Ms9wKjsYOWGTxXEq"
+      ],
+      "unknown": false
+    },
+    {
+      "text": "MAST 保留 1642 条带注释轨迹及理由，案例中既存在等待用户响应的停车，也存在无进展 Continue 循环；Conversation reset 与上下文截断会丢失进度或回退历史，论文还引用 TapeAgents 的结构化可重放日志。",
+      "sourceEvidenceIds": [
+        "gwe_zCeW_r7PajG_DrWZ"
+      ],
+      "unknown": false
+    }
+  ]
+}

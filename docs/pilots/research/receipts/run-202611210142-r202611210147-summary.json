@@ -1,0 +1,84 @@
+{
+  "at": "2026-11-21T01:47:48.623Z",
+  "taskId": "gt-p31-research-pilot",
+  "workflow": "DONE",
+  "merges": 0,
+  "sources": [],
+  "claimsTotal": 1,
+  "unknownClaims": 1,
+  "decisionEvents": [
+    {
+      "outcome": "shelve",
+      "rationale": "零来源完成，证据不足以支撑任何采用决定",
+      "evidenceId": "gwe_ahuCecfrrevNNf_z",
+      "decidedBy": "p31-coordinator"
+    }
+  ],
+  "outcomes": [
+    {
+      "sourceId": "langgraph-durability",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_aa9e2d52c235 --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "langgraph-human-in-loop",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_f0aaaf4c3821 --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "temporal-timeouts",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_bb2759e4fbe9 --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "temporal-retry-policy",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_66a1d37e23e8 --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "temporal-continue-as-new",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_802686d0329e --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "temporal-durable-execution",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_96d5829bd6d8 --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "crewai-flows",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_d814037beba7 --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "autogen-core-cancellation",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_e0278f765ca0 --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "airflow-task-retries",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_fed244ccff4a --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "prefect-retries",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_7b95521b7626 --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "argowf-retry-strategy",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_f40d755a81c3 --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "burr-durable",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_5ebef5839f6c --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    },
+    {
+      "sourceId": "paper-mast",
+      "status": "FAILED",
+      "note": "派发失败: E_ORCA_CALL_FAILED Command failed: /Applications/Orca.app/Contents/Resources/bin/orca orchestration worker-start --run run_75aef9645096 --task task_0f9c538a4c27 --worktree new-child --repo /private/tmp/gov-p31-202611210"
+    }
+  ]
+}

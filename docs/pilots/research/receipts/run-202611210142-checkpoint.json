@@ -1,0 +1,31 @@
+{
+  "stamp": "202611210142",
+  "reason": "quota-wall",
+  "taskId": "gt-p31-research-pilot",
+  "rail": {
+    "tmpRoot": "/private/tmp/gov-p31-202611210142-9bBXyX",
+    "repoReal": "/private/tmp/gov-p31-202611210142-9bBXyX/rail-repo",
+    "repoId": "f7814eab-9589-462e-a4ad-24bd58c85a63",
+    "displayName": "rail-repo",
+    "runId": "run_75aef9645096",
+    "dbPath": "/private/tmp/gov-p31-202611210142-9bBXyX/gov.db",
+    "configPath": "/private/tmp/gov-p31-202611210142-9bBXyX/gov.config.json"
+  },
+  "runRoot": "/private/tmp/gov-p31-202611210142-9bBXyX/run",
+  "completedSourceIds": [],
+  "pendingSourceIds": [
+    "langgraph-durability",
+    "langgraph-human-in-loop",
+    "temporal-timeouts",
+    "temporal-retry-policy",
+    "temporal-continue-as-new",
+    "temporal-durable-execution",
+    "crewai-flows",
+    "autogen-core-cancellation",
+    "airflow-task-retries",
+    "prefect-retries",
+    "argowf-retry-strategy",
+    "burr-durable",
+    "paper-mast"
+  ]
+}

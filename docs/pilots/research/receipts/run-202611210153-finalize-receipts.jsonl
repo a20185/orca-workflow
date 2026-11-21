@@ -1,0 +1,2 @@
+{"at":"2026-11-21T03:10:22.242Z","scenario":"p31","step":"rail 收尾（Orca 工作树/注册仓/临时目录）","kind":"note","detail":{"worktrees":[],"repoId":"2b72acca-9f19-4ae2-ae77-06a019e707c3","errors":[]}}
+{"at":"2026-11-21T03:10:22.243Z","scenario":"p31","step":"试点收尾（rail 拆除+残留核对）","kind":"note","detail":{"teardownErrors":[],"railTmpStillExists":false}}
