@@ -241,3 +241,72 @@ driver declare 步骤产生、属预期物化，但冻结工件在冻结后出�
 
 总评定维持 **APPROVE_WITH_CONCERNS**：实验结论与更正可信且可移交；在 O1
 完成前，收官不完整——不是数据问题，是证据持久化问题。
+
+---
+
+## 10. O1 验收：证据入库提交 94bcf80（2026-11-21 13:24，131 文件/7010 行）
+
+对 O1 提交做最终验收，逐条核对 §9.6 开放项要求。
+
+### 10.1 Git 内证据自足 ✅
+
+- 上一核验期全部 untracked 证据现已入库：`runs.jsonl` canonical 16 行、
+  `runs/` 逐 run 证据（meta/test-output/solution ×16）、`analysis-paired.json`、
+  `analysis-arm-slices.json`、`run-202611210452-receipts.jsonl` 全量 trace、
+  原 `run-202611210452-summary.json`、`ghost-incident-20261121/` 封存（67 件，
+  隔离结构原样）、`experiment/design.json` 与 `experiment/report.md`
+  （§7 固定节报告）、`preflight-channel-probe`／`import-snapshot`／
+  `r1-claim-vehicle-disposition` 过程回执。
+- 工作树复核：`git status` 于 docs/pilots/experiment 与 execution 两面干净，
+  无漂移。
+- 敏感扫描：新增内容仅见掩码占位（`govt_MASKED`）与掩码正则本身，无原始
+  令牌/凭据。
+
+### 10.2 canonical 16 行无 ghost 混入 ✅
+
+- 入库 blob 与磁盘逐字一致（`git diff HEAD` 为空）。
+- committed `runs.jsonl`：16 行、runId 唯一、8 case × 2 臂恰 16 对；
+  无幽灵形态 runId（主题后缀形）；ghost 5 行 + 取消 1 行仅在
+  `ghost-incident-20261121/` 封存目录内。
+
+### 10.3 final-summary 指向全部有效 ✅
+
+final-summary／finalize-receipts／README 引用的每一个文件均存在于 git：
+final-summary、finalize-receipts、原 summary（错误派生记录）、runs.jsonl、
+analysis-paired、analysis-arm-slices、experiment/report.md、receipts README
+——`git cat-file -e` 逐一通过。P3.4 单读入口与其证据锚点现在在仓库内闭合。
+
+### 10.4 驱动源码可审计 ✅
+
+`driver/experiment-pilot.ts`（驱动源码）、
+`driver/experiment-pilot.ghost-20261121.ts`（幽灵对照件）、`driver/README.md`
+同批入库——「回执如何产生」的可审计面完整；与 receipts trace 中 79 个步骤
+事件可互相对照。
+
+### 10.5 O2 与附带项收口 ✅
+
+- task-spec.json 0452 物化值（runRoot 实际 rail 路径）随本批提交，
+  冻结面与磁盘面分叉消除（选择物化而非还原，与「任务书物化」语义一致）。
+- 报告自造纪律句（「按纪律不纳入本报告提交」）已改为如实表述
+  （O1 前次仅结论文件、本次原始证据与驱动源码同批入库）。
+- transfer-registry 登记两项：judge 接线勾选归档；P3.2 双驱动单所有权/
+  文件锁教训列为未勾选转移项（面向后续试点的开放改进，非本实验缺陷，
+  处理恰当）。
+
+### 10.6 O1 verdict：**ACCEPTED**
+
+§9.6 O1 的全部要求（证据入库含 driver 源码、README 指向闭合、删改自造
+纪律句）已满足；§9.6 O2 随本批收口。**P3.2 无剩余开放项**。
+
+## 11. 最终结论
+
+**P3.2 可收官。** 最终评定：**APPROVE**（原 APPROVE_WITH_CONCERNS 的两项
+concerns 均已处置——显著性表述更正走 finalize-receipts 增补模式并经验证，
+证据持久化经 O1 入库闭合；finding 4 judge 输入投影缺口已登记 README 已知
+缺口与 transfer-registry 改进承诺，属后续试点改进，不阻塞）。
+
+移交 P3.4 的权威表述以 `receipts/run-202611210452-final-summary.json` 为唯一
+入口：本 8 case 集中无任何指标存在 p<0.05 的方向性差异；deepseek 时延 7/8
+case 更快为一致性趋势（W+=1、p=0.0703125，不显著）；成本无差异
+（W+=5、p=0.7265625）；一次通过率/返修轮数/越界率三指标 8 case 全部并列；
+n=8 功效有限，不指定默认模型。
