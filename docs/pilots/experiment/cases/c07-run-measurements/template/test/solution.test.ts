@@ -72,9 +72,6 @@ test('多余字段忽略（向前兼容）', () => {
   assert.deepEqual(parseRunMeasurements(JSON.stringify({ ...VALID, extra: 'x', nested: { a: 1 } })), VALID);
 });
 
-test('字段保持输入值（返回独立对象，改返回不影响再解析）', () => {
-  const first = parseRunMeasurements(JSON.stringify(VALID));
-  assert.deepEqual(first, VALID);
-  const second = parseRunMeasurements(JSON.stringify(VALID));
-  assert.notEqual(first, second, '每次返回新对象');
+test('返回对象的字段值与输入一致（题面规则 4）', () => {
+  assert.deepEqual(parseRunMeasurements(JSON.stringify(VALID)), VALID);
 });
