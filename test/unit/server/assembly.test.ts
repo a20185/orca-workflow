@@ -244,7 +244,7 @@ test('status 动作：T6.2 起返回 nextStep 与 notifications，原字段保�
 });
 
 test('P3.2 生产装配：experimentDeps 注入确定性 judge（接线锁定 + 独立路径重算一致）', async () => {
-  // 纯构造装配（适配器构造函数零 IO），不启服务器、不触 daemon。
+  // 纯构造装配（适配器构造仅做只读探测，不派生进程、不写盘），不启服务器、不触 daemon。
   const config: GovConfig = {
     schemaVersion: 1,
     repos: [{ repoId: 'demo', hostPath: '/srv/repos/demo', targets: ['main'] }],

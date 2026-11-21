@@ -1,7 +1,9 @@
 # P3.2 执行对照实验试点：deepseek × kimi-for-coding 明确规格开发任务
 
 - **任务**：workflow-profiles-plan P3.2（执行对照实验试点；简报见 `execution/phase-3.2-brief.md`）
-- **状态**：设计待冻结（Phase A 已落 judge 生产接线，见 `execution/phase-3.2-report.md`）
+- **状态**：Phase A 已提交（judge 生产接线落地，见 `execution/phase-3.2-report.md`）；
+  本设计随提交入库为**冻结候选**——冻结点=控制器批准（§9），Phase B 真实双臂
+  窗口由控制器另放
 - **日期**：2026-11-21（用户已授权 P3 全线真实模型试点，2026-11-21 09:2x）
 
 ## 1. 实验问题与结论边界

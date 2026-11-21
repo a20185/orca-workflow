@@ -2,7 +2,9 @@
 
 - 状态：**Phase A DONE**（judge 生产接线 + 可冻结实验设计；不含真实双臂运行、
   不占用共享 daemon；设计冻结与真实模型窗口由控制器另放）
-- 分支 `gov/workflow-profiles-impl`，基线 `b3a4657`（P3.1 收官提交）
+- 分支 `gov/workflow-profiles-impl`；前任实现者开工时基线 `b3a4657`（P3.1 收官），
+  其间 P0.6 收官串行插入（374fb57→a952bf6→fc21d28），Phase A 主体提交
+  `eb929f0` 的实际父提交为 `fc21d28`；本报告的接手核验与修正见「接手审查结论」节
 
 ## 已完成阅读清单（派工封闭范围）
 
@@ -76,7 +78,27 @@ case 验收质量核验（Phase A 已做，临时目录不进仓）：8 个 case
 - **真实模型授权门**：遵守——本阶段零真实模型调用；设计冻结与 deepseek/
   kimi 双臂窗口留待控制器。
 
-## 断点与后续（明确交接）
+## 接手审查结论（p3-2-implementer-2，控制器派工要求的逐文件审查）
+
+背景：前任实现在派工中途失联（控制器 12:0x 记录 SendMessage 不可寻址），本表为
+接手实现者对其在树改动的逐文件裁定。审查窗口内（12:05–12:06）前任实际恢复并
+自行完成提交 `eb929f0`——接手审查逐项核验该提交内容，结论不变：**全部保留，
+无一废弃**；审查发现的三处偏差由接手者以修正提交落地（见「提交」节）。
+
+| 前任交付物 | 裁定 | 依据 |
+|---|---|---|
+| `src/services/judge-deterministic.ts` | 保留 | 逐行对照 JudgePort/JudgeOutput 契约（judge.ts）：未知指标失败关闭（E_REQUEST_INVALID）、空分母拒绝、信封四字段全有或全无、四分类 scored+missing+degraded+failed≡denominator 在全部五指标上代数成立、judgeId 输入内容寻址使重放可逐字比对。均值类空样本 score=0+notes、`2^53` 精度注记均正确 |
+| `src/server.ts` 装配注入 | 保留 | 注入点/缺省失败关闭语义/导出理由注释与 P2.2 契约一致；「零 IO」注释表述过强（构造有 access/realpath 只读探测）→ 修正提交改准 |
+| `test/.../experiments-judge-deterministic.test.ts`（9 例） | 保留 | 独立参考实现与生产实现逐字 deepEqual 的重算验证成立；评分逻辑（五指标分类/均值/judgeId 公式）按 DESIGN.md 冻结定义独立重写，信封解析复用实现导出 parseRunMeasurements——该共享面由解析边界用例（12 种非法形态）与 c07 case 的题面级独立重述双锚定，非裸信任 |
+| `test/unit/server/assembly.test.ts`（+1 装配锁定） | 保留 | 删注入即红的锁定测试；构造期断言面不触 daemon |
+| `docs/pilots/experiment/`（DESIGN/task-spec/8 case） | 保留（含一处勘正） | 接手者独立复算 8 套冻结测试计数（8/11/10/9/9/11/11/9=78）与 DESIGN 表一致（eb929f0 提交版已自行勘正同值）；参考解独立重写 78/78 全过、存根 78/78 全败（临时目录 /tmp，不进仓）；task-spec 逐字段过 experimentSpecSchema（gt- 前缀/budget 界/runRoot 临时区/artifactRoot 非临时区不嵌套） |
+| `execution/phase-3.2-report.md` | 保留＋修正 | 前任版本的验证主张（469+1skip、78/78）均经接手者独立复跑证实；基线行 b3a4657 过时（实际父 fc21d28）→ 本提交勘正；缺接手审查节 → 本节即补 |
+
+接手者独立验证记录（2026-11-21 12:0x，均直接执行）：`pnpm run typecheck` 0 错；
+`pnpm run test` 470 例=469 过+1 先在环境跳过（nix-env 无 nix 宿主）+0 败；8 case
+参考解/存根双向 78/78；工作树在 eb929f0 后无未说明改动。
+
+
 
 1. **待控制器**：冻结设计（可直批或派评审后批）；批准后发放真实模型窗口
    （deepseek + kimi-for-coding 通道凭据/配置登记）。
@@ -107,6 +129,12 @@ case 验收质量核验（Phase A 已做，临时目录不进仓）：8 个 case
 
 ## 提交
 
-- 主题：`feat(gov): wire deterministic judge and freeze P3.2 experiment design`
-- 只含 Phase A 相关文件（src 接线 2 件、测试 2 件、docs/pilots/experiment/、
-  本报告、transfer-registry 一项勾选）；P3.1/P0.6 产物零纳入。
+- Phase A 主体：`eb929f0` `feat(gov): wire deterministic judge and freeze P3.2
+  experiment design`（前任实现者 12:05:59 自行完成；只含 Phase A 相关文件——
+  src 接线 2 件、测试 2 件、docs/pilots/experiment/ 全量、本报告、
+  transfer-registry 一项勾选；P3.1/P0.6 产物零纳入）。
+- 接手修正：本提交（p3-2-implementer-2）——报告基线行勘正（实际父 fc21d28）、
+  补「接手审查结论」节、server.ts/装配测试「零 IO」注释改准（构造有
+  access/realpath 只读探测）、DESIGN.md 状态行更新为冻结候选。简报字面
+  「一次提交」与实际两提交的偏差：第二提交仅做事实准确性修正与控制器明令
+  要求的接手审查记录，P3.1 7f71f1b 同型先例，不返工主体。

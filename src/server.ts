@@ -73,7 +73,8 @@ export interface StartServerOptions {
  *
  * 导出理由（P3.2）：装配级测试锁定——experimentDeps 的 judge 注入若在未来
  * 重构中被删除，装配测试必须红（P2.2 评审 Minor 1 同型缺口不在 judge 接线
- * 上重演）；装配本身是纯构造（适配器构造函数零 IO），导出不构成新调用面。
+ * 上重演）；装配本身是纯构造（适配器构造仅做可执行文件/路径的只读探测，
+ * 不派生进程、不写盘），导出不构成新调用面。
  */
 export function assembleProductionCoreDeps(config: GovConfig, configPath: string): CoreHandlerDeps {
   if (config.repos.length !== 1) {
