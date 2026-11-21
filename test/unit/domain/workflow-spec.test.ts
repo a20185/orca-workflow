@@ -325,6 +325,33 @@ test('runRoot 等于临时区根本身被拒（codex-loop iter1 BLOCKING）', ()
   parseWorkflowSpec(researchV2({ runRoot: join(tmpdir(), 'gov-ok-sub') }), config);
 });
 
+test('runRoot 等于嵌套临时区根被拒（TMPDIR=/tmp/shared，codex-loop iter2 BLOCKING）', () => {
+  // 前缀集合 = {/tmp/shared, /tmp}（+realpath 归一）：/tmp/shared 是 TMPDIR 根
+  // 本身，却严格位于 /tmp 之下——iter1 口径只查 startsWith(prefix + '/') 时它
+  // 经 /tmp 前缀放行，rmSync 即删掉整个 TMPDIR。
+  const prevTmpdir = process.env.TMPDIR;
+  process.env.TMPDIR = '/tmp/shared';
+  try {
+    expectCode('E_PATH_OUT_OF_SCOPE', () =>
+      parseWorkflowSpec(researchV2({ runRoot: '/tmp/shared' }), config),
+    );
+    // 另一临时区根 /tmp 同样必须拒（等于集合成员）。
+    expectCode('E_PATH_OUT_OF_SCOPE', () => parseWorkflowSpec(researchV2({ runRoot: '/tmp' }), config));
+    expectCode('E_PATH_OUT_OF_SCOPE', () =>
+      parseWorkflowSpec(experimentV2({ runRoot: '/tmp/shared' }), config),
+    );
+    // 临时区下的真子目录照常放行。
+    parseWorkflowSpec(researchV2({ runRoot: '/tmp/shared/gov-run-1' }), config);
+    parseWorkflowSpec(researchV2({ runRoot: '/tmp/gov-run-1' }), config);
+  } finally {
+    if (prevTmpdir === undefined) {
+      delete process.env.TMPDIR;
+    } else {
+      process.env.TMPDIR = prevTmpdir;
+    }
+  }
+});
+
 test('artifactRoot 位于系统临时区被拒（E_PATH_OUT_OF_SCOPE）', () => {
   expectCode('E_PATH_OUT_OF_SCOPE', () =>
     parseWorkflowSpec(researchV2({ artifactRoot: join(tmpdir(), 'delivery') }), config),

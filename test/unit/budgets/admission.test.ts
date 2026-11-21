@@ -24,7 +24,7 @@ import {
   MAX_ACTIVE_TASKS,
   PRODUCTION_CONCURRENCY_LIMITS,
 } from '../../../src/services/budgets.ts';
-import { createReviewHost, setupActiveTask, submitForReview, sampleReviewSpec } from '../reviews/testing.ts';
+import { createReviewHost, setupActiveTask, submitForReview, sampleReviewSpec, approveManual, fullReviewEvidence } from '../reviews/testing.ts';
 
 // ---------------------------------------------------------------------------
 // 计数口径与准入断言
@@ -235,6 +235,77 @@ test('双任务均 REVIEW_REQUESTED：createReviewSession 不互锁（排队态�
       assert.equal(err.code, 'E_BUDGET_EXCEEDED');
       return true;
     });
+  } finally {
+    h.dispose();
+  }
+});
+
+test('评审 accept 并发门：两任务各建评审 session 后第二个 accept 被拒，在审出结论后放行（codex-loop iter2）', async () => {
+  const h = createReviewHost();
+  try {
+    const taskA = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-accept-cap-a' }));
+    const taskB = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-accept-cap-b' }));
+    await submitForReview(h, taskA);
+    await submitForReview(h, taskB);
+
+    const reviews = createReviewService({
+      db: h.db,
+      config: h.config,
+      orca: h.orca,
+      jj: h.jj,
+      env: h.env,
+      stepTimeoutMs: h.stepTimeoutMs,
+      concurrency: PRODUCTION_CONCURRENCY_LIMITS,
+    });
+    // iter1 创建门只计 IN_REVIEW：双方建 session 时对方均未 accept，两 session
+    // 都放行（这正是缺口入口——session 已各自派发评审者）。
+    const sessionA = await reviews.onMergeReady({ taskId: taskA.taskId, session: 'gov-poll' });
+    const sessionB = await reviews.onMergeReady({ taskId: taskB.taskId, session: 'gov-poll' });
+
+    // A accept 进 IN_REVIEW 后，B 的 accept 必须被并发门拒（iter1 只堵创建门时
+    // B 亦可 accept，双 IN_REVIEW 突破 maxActiveReviews=1）。
+    await reviews.reviewAccept({
+      taskId: taskA.taskId,
+      reviewId: sessionA.reviewId,
+      tokenReviewId: sessionA.reviewId,
+      session: sessionA.reviewerCapabilityId ?? 'reviewer',
+    });
+    await assert.rejects(
+      reviews.reviewAccept({
+        taskId: taskB.taskId,
+        reviewId: sessionB.reviewId,
+        tokenReviewId: sessionB.reviewId,
+        session: sessionB.reviewerCapabilityId ?? 'reviewer',
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof GovError);
+        assert.equal(err.code, 'E_BUDGET_EXCEEDED');
+        assert.ok(err.message.includes('保持等待'), '拒绝是等待信号');
+        return true;
+      },
+    );
+    assert.equal(
+      String(h.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskB.taskId)?.status),
+      'REVIEW_REQUESTED',
+      'B 保持排队（评审 session 仍在，不改治理状态）',
+    );
+
+    // 自出口：A 出结论离开 IN_REVIEW 后，B 的重试 accept 放行——门只等待不死锁。
+    const md = approveManual(h, taskA.taskId, 'man-1');
+    await reviews.reviewSubmit({
+      taskId: taskA.taskId,
+      reviewId: sessionA.reviewId,
+      tokenReviewId: sessionA.reviewId,
+      session: 'rev-session',
+      payload: { verdict: 'approved', findings: [], evidence: fullReviewEvidence(md), reportRef: 'report://cap' },
+    });
+    const acceptedB = await reviews.reviewAccept({
+      taskId: taskB.taskId,
+      reviewId: sessionB.reviewId,
+      tokenReviewId: sessionB.reviewId,
+      session: sessionB.reviewerCapabilityId ?? 'reviewer',
+    });
+    assert.equal(acceptedB.taskStatus, 'IN_REVIEW');
   } finally {
     h.dispose();
   }

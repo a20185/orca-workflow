@@ -123,10 +123,18 @@ export function isWithinTempArea(hostPath: string): boolean {
  * （/tmp、resolve(tmpdir())）时为假。runRoot 会被认领回滚与终态清理递归删除，
  * 落在根上等于把整个临时区交给 rmSync（codex-loop iter1 BLOCKING：此前
  * 「在前缀内或等于前缀」都放行）。删除守卫（workspaces/cleanup）同用本口径。
+ *
+ * codex-loop iter2：前缀集合可互相嵌套（TMPDIR=/tmp/shared 时集合同时含
+ * /tmp 与 /tmp/shared）——等于任一前缀的路径是某个临时区根本身，即使它
+ * 严格位于另一前缀之下也不放行，否则三处删除守卫仍可 rmSync 整个 TMPDIR。
  */
 export function isInsideTempArea(hostPath: string): boolean {
+  const prefixes = tempAreaPrefixes();
   const p = resolve(hostPath);
-  return tempAreaPrefixes().some((prefix) => p.startsWith(`${prefix}/`));
+  if (prefixes.some((prefix) => p === prefix)) {
+    return false;
+  }
+  return prefixes.some((prefix) => p.startsWith(`${prefix}/`));
 }
 
 /** 结构性路径校验：绝对、无 .. 段、无空段（首个 / 产生的空前缀除外）、不以 / 结尾、不是根。 */

@@ -59,7 +59,14 @@ export function countActiveTasks(db: DatabaseSync): number {
  * 先把任务翻进 REVIEW_REQUESTED，两任务先后 submit 时若按 REVIEW_REQUESTED 计数，
  * 生产 maxActiveReviews=1 下 createReviewSession 互把对方计满，双双 E_BUDGET_EXCEEDED
  * 永久互锁（排队态无评审 session，没有自出口）。excludeTaskId 供该任务自身的
- * 评审创建路径排除自己（防御性自排除，现行状态序下创建时自身不在 IN_REVIEW）。
+ * 评审创建/接受路径排除自己（防御性自排除，两个状态下自身均不在 IN_REVIEW）。
+ *
+ * codex-loop iter2 口径补全：REVIEW_REQUESTED 且已建评审 session 的任务同样不
+ * 计入本计数（计数只认 IN_REVIEW 状态），但 createReviewSession 与 reviewAccept
+ * 双门合围——session 已建、任务尚未 accept 时另一任务可建 session，可第一个
+ * accept 进 IN_REVIEW；其后任何任务的 accept 都被 assertReviewAcceptAdmission
+ * 拦住，IN_REVIEW 恒不超过 maxActiveReviews（iter1 只堵创建门时，两任务依次
+ * 建评审、依次 accept 可同时 IN_REVIEW 突破上限）。
  */
 export function countActiveReviews(db: DatabaseSync, excludeTaskId?: string): number {
   const row =
@@ -92,6 +99,23 @@ export function assertReviewAdmission(db: DatabaseSync, taskId: string, limits: 
     throw new GovError(
       'E_BUDGET_EXCEEDED',
       `活动评审已达上限 ${limits.maxActiveReviews}(现行 ${active})，任务 ${taskId} 的评审创建保持等待：待在审评审出结论后重试；不自动更换评审者`,
+    );
+  }
+}
+
+/**
+ * 评审接受准入（codex-loop iter2 HIGH）：reviewAccept 把任务翻进 IN_REVIEW 前
+ * 检查同一上限。计数不含「已建 session 未 accept」的任务（见 countActiveReviews
+ * 口径注），故创建门放行的第二个评审 session 会在本门等待——两门合围保证
+ * IN_REVIEW 任务数恒不超过 maxActiveReviews。拒绝是等待信号：任务保持
+ * REVIEW_REQUESTED（评审 session 仍在），待在审评审出结论后重试 accept。
+ */
+export function assertReviewAcceptAdmission(db: DatabaseSync, taskId: string, limits: ConcurrencyLimits): void {
+  const active = countActiveReviews(db, taskId);
+  if (active >= limits.maxActiveReviews) {
+    throw new GovError(
+      'E_BUDGET_EXCEEDED',
+      `活动评审已达上限 ${limits.maxActiveReviews}(现行 ${active})，任务 ${taskId} 的评审接受保持等待：待在审评审出结论后重试 accept；不自动更换评审者`,
     );
   }
 }

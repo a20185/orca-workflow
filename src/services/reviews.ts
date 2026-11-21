@@ -47,7 +47,7 @@ import { isUncertainOutcome } from './ports.ts';
 import { loadDeclaredSpec, loadDeclaredSpecAny } from './tasks.ts';
 import { asEngineeringSpec } from '../domain/workflow-spec.ts';
 import { resolveStageAgentLaunch } from './model-channels.ts';
-import { assertReviewAdmission, type ConcurrencyLimits } from './budgets.ts';
+import { assertReviewAcceptAdmission, assertReviewAdmission, type ConcurrencyLimits } from './budgets.ts';
 import { recordExceptionNotification } from './status.ts';
 import {
   errorMessage,
@@ -799,6 +799,13 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     }
     if (isReviewDead(db, input.taskId, review.reviewId)) {
       throw new GovError('E_REQUEST_INVALID', `评审已被作废(需重建)，不可接受: ${input.reviewId}`);
+    }
+    // codex-loop iter2 HIGH：accept 是任务翻进 IN_REVIEW 的唯一入口，在此补并发
+    // 门——iter1 的创建门只计 IN_REVIEW，两任务先依次建评审 session（各自计数
+    // 时对方尚未 IN_REVIEW）、再依次 accept 即双双进入 IN_REVIEW 突破上限。拒绝
+    // 是等待信号：任务保持 REVIEW_REQUESTED，待在审评审出结论后重试。
+    if (deps.concurrency !== undefined) {
+      assertReviewAcceptAdmission(db, input.taskId, deps.concurrency);
     }
     const transition = applyTaskTransition(db, input.taskId, 'review_accept', {
       actor: input.session,

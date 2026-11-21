@@ -1,5 +1,6 @@
 /**
- * recovery 恢复面单测（codex-loop iter1 必修批 P1.3-I / P2.3-I1 的兑现验证）：
+ * recovery 恢复面单测（codex-loop iter1 必修批 P1.3-I / P2.3-I1 的兑现验证，iter2
+ * 补两处修复）：
  * - P1.3-I：v2 resume/换发重派解析 executor 阶段通道（loadDeclaredSpecAny +
  *   resolveStageAgentLaunch）——dispatchReplacementClaim 与 resumePreparation 两处
  *   的 workerStart 都以 `claude --settings <绝对路径>` 启动，attempt 事件带通道回执；
@@ -7,6 +8,10 @@
  *   时，confirm-done 收尾（finalizeResumedClaim 的 setWritable 之前）对 v2
  *   engineering medium/high 无 READY 结论即拒；操作员豁免（operator_exemptions）
  *   落记录后放行。
+ * - iter2 #3：replaceExecutor 的通道解析前移到任何状态变更之前——settings 缺失
+ *   在 FENCE 旧认领/撤销令牌之前被拒，修复后重试成功（不得死锁）；
+ * - iter2 #4：adoptDiscoveredDispatch 的规格门前移到 claim_worker_start 计数之前
+ *   ——NOT_READY 拒绝不消耗尝试计数，补豁免后重试收养成功。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -347,6 +352,93 @@ test('操作员豁免落记录后放行：confirm-done 等价收尾完成（ACTI
   });
   assert.ok(confirmed.action === 'confirm-done');
   assert.ok(h.host.env.setWritableCalls.length >= 1, '豁免后等价 accept 切可写');
+  assert.equal(String(h.host.db.prepare('SELECT status FROM claims WHERE claim_id = ?').get(claimId)?.status), 'ACTIVE');
+  assert.equal(String(h.host.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskId)?.status), 'ACTIVE');
+});
+
+// ---------------------------------------------------------------------------
+// codex-loop iter2 #3：换发通道解析前移（FENCE 之前 fail-fast）
+// ---------------------------------------------------------------------------
+
+test('换发 fail-fast：settings 缺失在 FENCE/撤销令牌之前被拒，修复后重试成功（codex-loop iter2）', async () => {
+  const h = host();
+  const taskId = 'gt-rec-replace-failfast';
+  const claim = await driveActive(h, taskId, 'low', 'chan-a');
+  const settingsPath = h.host.config.channels?.[0]?.settingsPath;
+  assert.ok(settingsPath !== undefined);
+
+  // 配置与声明之间 settings 文件被移除（resolveChannel 派发时点校验的既有场景）。
+  fs.rmSync(settingsPath);
+  await expectGovError(recovery(h).replaceExecutor({ taskId, session: 'cap-op' }), 'E_CHANNEL_NOT_CONFIGURED');
+  // 旧认领未被 FENCE、令牌未撤销、current_claim_id 未动——iter1 下此时旧认领已
+  // FENCED 而新认领未建，修复 settings 后重试被认领状态门 E_RECOVERY_STATE_INVALID
+  // 拒（流程死锁）。
+  assert.equal(
+    String(h.host.db.prepare('SELECT status FROM claims WHERE claim_id = ?').get(claim.claimId)?.status),
+    'ACTIVE',
+    '拒绝时认领状态未变',
+  );
+  assert.equal(
+    String(h.host.db.prepare('SELECT current_claim_id FROM tasks WHERE task_id = ?').get(taskId)?.current_claim_id),
+    claim.claimId,
+    'current_claim_id 未动',
+  );
+  const revoked = h.host.db
+    .prepare('SELECT COUNT(*) AS c FROM capabilities WHERE claim_id = ? AND revoked_at IS NOT NULL')
+    .get(claim.claimId);
+  assert.equal(Number(revoked?.c ?? 0), 0, '令牌未被撤销');
+
+  // 修复 settings 后重试成功：新认领建立，旧认领此时才 FENCED。
+  fs.writeFileSync(settingsPath, '{}\n');
+  const result = await recovery(h).replaceExecutor({ taskId, session: 'cap-op' });
+  assert.notEqual(result.newClaimId, claim.claimId);
+  assert.equal(String(h.host.db.prepare('SELECT status FROM claims WHERE claim_id = ?').get(result.newClaimId)?.status), 'ACTIVE');
+  assert.equal(String(h.host.db.prepare('SELECT status FROM claims WHERE claim_id = ?').get(claim.claimId)?.status), 'FENCED');
+});
+
+// ---------------------------------------------------------------------------
+// codex-loop iter2 #4：收养规格门前移（NOT_READY 不消耗尝试计数）
+// ---------------------------------------------------------------------------
+
+test('收养幂等：NOT_READY 拒绝不消耗 claim_worker_start 计数，补豁免后重试成功（codex-loop iter2）', async () => {
+  const h = host();
+  const taskId = 'gt-rec-adopt-idem';
+  const claimId = await hangAtWorkerStart(h, taskId);
+  // 初次 claim 尝试已记 1 次 claim_worker_start（brief 复现的原计数 1）。
+  assert.equal(attemptEvents(h.host.db, taskId).length, 1);
+
+  const rec = recovery(h);
+  const requestId = `claim:${claimId}:worker-start`;
+  const operationId = String(h.host.db.prepare('SELECT operation_id FROM operations WHERE request_id = ?').get(requestId)?.operation_id);
+  const verified = await rec.operationResume({ operationId, action: 'verify-external', session: 'cap-op' }) as Extract<ResumeResult, { readonly action: 'verify-external' }>;
+  assert.equal(verified.classification, 'EXTERNAL_DONE');
+
+  // 两次 NOT_READY 拒绝均不追加计数（iter1 下每次拒绝 +1：1→2→3 触及上限 3）。
+  for (let i = 1; i <= 2; i++) {
+    await expectGovError(
+      rec.operationResume({ operationId, action: 'confirm-done', session: 'cap-op', verificationRef: verified.verificationId }),
+      'E_REQUEST_INVALID',
+      'NOT_READY',
+    );
+    assert.equal(attemptEvents(h.host.db, taskId).length, 1, `第 ${i} 次 NOT_READY 拒绝后计数仍为 1`);
+    assert.equal(String(h.host.db.prepare('SELECT status FROM claims WHERE claim_id = ?').get(claimId)?.status), 'UNCERTAIN');
+  }
+
+  // 补豁免后重试成功：收养完成恰好追加一次 adopted 计数、认领 ACTIVE（iter1 下
+  // 此处 E_CLAIM_RETRY_EXHAUSTED，认领滞留 UNCERTAIN）。
+  recordSpecGateExemption(h.host.db, h.host.config, {
+    taskId,
+    operator: 'op-1',
+    reason: '规格评审排期冲突，操作员裁定收养续跑',
+  });
+  const confirmed = await rec.operationResume({
+    operationId,
+    action: 'confirm-done',
+    session: 'cap-op',
+    verificationRef: verified.verificationId,
+  });
+  assert.ok(confirmed.action === 'confirm-done');
+  assert.equal(attemptEvents(h.host.db, taskId).length, 2, '收养恰好追加一次计数');
   assert.equal(String(h.host.db.prepare('SELECT status FROM claims WHERE claim_id = ?').get(claimId)?.status), 'ACTIVE');
   assert.equal(String(h.host.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskId)?.status), 'ACTIVE');
 });

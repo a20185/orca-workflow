@@ -63,7 +63,8 @@ import {
 import { createStepLedger, CLAIM_EVENT_TYPES, WORKER_START_RETRY_LIMIT } from './claims.ts';
 import { loadDeclaredSpec, loadDeclaredSpecAny } from './tasks.ts';
 import { asEngineeringSpec } from '../domain/workflow-spec.ts';
-import { resolveStageAgentLaunch } from './model-channels.ts';
+import type { TaskSpec } from '../domain/task-spec.ts';
+import { resolveStageAgentLaunch, type StageAgentLaunch } from './model-channels.ts';
 import { assertSpecGateForAccept } from './review-gates.ts';
 import { RESEARCH_EVENT_TYPES } from './research.ts';
 import { EXPERIMENT_EVENT_TYPES } from './experiments.ts';
@@ -1444,6 +1445,12 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         `同任务 worker 启动尝试已达上限 ${WORKER_START_RETRY_LIMIT}，转人工: ${claim.taskId}`,
       );
     }
+    // codex-loop iter2 HIGH：规格门前移到 claim_worker_start 计数之前——iter1
+    // 把门留在 finalizeResumedClaim 内，NOT_READY 抛错时下方的事件已追加：每次
+    // 拒绝消耗一次尝试计数却不形成收养（计数 1 两次拒后即 3），补豁免后重试
+    // 被上方 E_CLAIM_RETRY_EXHAUSTED 拒，认领滞留 UNCERTAIN，幂等收养被破坏。
+    // 门是纯读（不落任何事件），先行拒绝零计数消耗。
+    assertSpecGateForAccept(db, claim.taskId, deps.config);
     recordTaskEvent(db, claim.taskId, CLAIM_EVENT_TYPES.workerStartAttempt, 'recovery', {
       claimId: claim.claimId,
       attempt: countWorkerStartAttempts(db, claim.taskId) + 1,
@@ -2004,6 +2011,14 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
   // replaceExecutor
   // -------------------------------------------------------------------------
 
+  /** dispatchReplacementClaim 的确定性前置：由 replaceExecutor 在任何状态变更
+   * 之前解析并传入（codex-loop iter2 fail-fast，见调用侧注释）。 */
+  interface ReplacementDispatchPre {
+    readonly spec: TaskSpec;
+    readonly executorLaunch: StageAgentLaunch;
+    readonly repoHostPath: string;
+  }
+
   async function replaceExecutor(input: { readonly taskId: string; readonly session: string }): Promise<ReplaceExecutorResult> {
     const task = db
       .prepare('SELECT status, orca_task_id, current_claim_id FROM tasks WHERE task_id = ?')
@@ -2034,6 +2049,31 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       );
     }
     const oldDispatchId = oldClaim.dispatch_id === null ? null : String(oldClaim.dispatch_id);
+
+    // codex-loop iter2 HIGH fail-fast：重派的确定性前置（executor 通道解析；就地
+    // 换发另有工程投影与 repoId 校验）必须在任何状态变更（取消在飞评审/FENCE
+    // 旧认领/撤销令牌）之前完成——iter1 把通道解析留在 dispatchReplacementClaim
+    // 内、FENCE 之后执行：settings 缺失时新认领未建而旧认领已 FENCED，修复
+    // settings 后重试被上面的认领状态门拒（E_RECOVERY_STATE_INVALID），流程死锁。
+    // 口径照 claims.claim 先例（claims.ts 阶段通道解析）：通道解析先于认领行与
+    // 任何资源、不消耗 worker 启动尝试。DECLARED 分支由 claims.claim 按任务分型
+    // 自行建资源，此处只做通道 fail-fast；工程投影/repo 是 dispatchReplacementClaim
+    // 自己的前置，随通道一并前移。
+    const replacementSpecAny = loadDeclaredSpecAny(db, input.taskId, deps.config);
+    const replacementLaunch = resolveStageAgentLaunch(
+      deps.config,
+      replacementSpecAny.agentPolicy.executor,
+      replacementSpecAny.schemaVersion === 2 ? replacementSpecAny.stageChannels['executor'] : undefined,
+    );
+    let replacementPre: ReplacementDispatchPre | null = null;
+    if (status !== 'DECLARED') {
+      const spec = asEngineeringSpec(replacementSpecAny);
+      const repo = deps.config.repos.find((r) => r.repoId === spec.repoId);
+      if (repo === undefined) {
+        throw new GovError('E_REPO_NOT_CONFIGURED', `repoId 未在配置中: ${spec.repoId}`);
+      }
+      replacementPre = { spec, executorLaunch: replacementLaunch, repoHostPath: repo.hostPath };
+    }
 
     // 门：旧 writer 存活即拒绝；随后取结算回执（无回执不重派）。
     let settlement: DispatchSettlementOutcome | null = null;
@@ -2100,7 +2140,12 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       };
     }
 
-    const replacement = await dispatchReplacementClaim(input.taskId, input.session, oldDispatchId);
+    if (replacementPre === null) {
+      // 结构性不可达：非 DECLARED 分支的 pre 已在前置 fail-fast 段解析（上方
+      // status !== 'DECLARED' 判定与这里的 else 分支同一状态事实）。
+      throw new GovError('E_RECOVERY_STATE_INVALID', `换发前置未解析(状态 ${status}): ${input.taskId}`);
+    }
+    const replacement = await dispatchReplacementClaim(input.taskId, input.session, oldDispatchId, replacementPre);
     return {
       taskId: input.taskId,
       taskStatus: String(db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(input.taskId)?.status),
@@ -2122,11 +2167,17 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
    * 已开工任务的换发认领：T3.1 claim() 的 DECLARED 门不放行 ACTIVE/
    * CHANGES_REQUESTED，故在此以同一口径重建（prepareWorkspace + workerStart
    * retry-of + setWritable → 认领 ACTIVE），任务状态不动。
+   *
+   * P1.3-I（codex-loop iter1 兑现）：换发重派解析 executor 阶段通道（此前裸
+   * agentPolicy.executor，v2 任务换发丢通道）。codex-loop iter2 起该解析随
+   * pre 参数由 replaceExecutor 在任何状态变更之前完成（见调用侧 fail-fast 注
+   * 释）；本函数不再自行解析，只消费前置结果。
    */
   async function dispatchReplacementClaim(
     taskId: string,
     session: string,
     retryOf: string | null,
+    pre: ReplacementDispatchPre,
   ): Promise<{
     readonly claimId: string;
     readonly dispatchId: string;
@@ -2145,20 +2196,7 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         `同任务 worker 启动尝试已达上限 ${WORKER_START_RETRY_LIMIT}，转人工: ${taskId}`,
       );
     }
-    // P1.3-I（codex-loop iter1 兑现）：换发认领的重派同样解析 executor 阶段通道
-    // （此前裸 agentPolicy.executor，v2 任务换发丢通道）。联合读取一次，工程
-    // 投影供 repoId/预算面。
-    const specAny = loadDeclaredSpecAny(db, taskId, deps.config);
-    const spec = asEngineeringSpec(specAny);
-    const executorLaunch = resolveStageAgentLaunch(
-      deps.config,
-      specAny.agentPolicy.executor,
-      specAny.schemaVersion === 2 ? specAny.stageChannels['executor'] : undefined,
-    );
-    const repo = deps.config.repos.find((r) => r.repoId === spec.repoId);
-    if (repo === undefined) {
-      throw new GovError('E_REPO_NOT_CONFIGURED', `repoId 未在配置中: ${spec.repoId}`);
-    }
+    const { spec, executorLaunch, repoHostPath } = pre;
 
     const claimId = CLAIM_ID_PREFIX + randomBytes(12).toString('base64url');
     const now = new Date().toISOString();
@@ -2175,7 +2213,7 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     try {
       prepared = await prepareWorkspace(
         { db, jj: deps.jj, env: deps.env, config: deps.config, trustProvision, ledger },
-        { claimId, spec, repoHostPath: repo.hostPath },
+        { claimId, spec, repoHostPath },
       );
     } catch (err) {
       if (err instanceof GovError && err.code === 'E_CLAIM_UNCERTAIN') {
