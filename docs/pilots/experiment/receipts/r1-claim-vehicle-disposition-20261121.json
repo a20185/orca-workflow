@@ -1,0 +1,23 @@
+{
+  "at": "2026-11-21T13:1x+08:00",
+  "kind": "r1-claim-vehicle-disposition-experiment",
+  "rootCause": "transfer-registry R1 的 experiment 分支同型（控制器 13:0x 转交）：declare 工单摘要（tasks.ts buildSpecSummary）对 experiment 任务只落 {taskId, specHash, workType}，认领载体 worker 拿不到实验正文而提问。",
+  "instances": [
+    {
+      "run": "run_86f118e0d733",
+      "task": "task_52b37c54ea10",
+      "dispatch": "ctx_ee1a4f6a5407",
+      "owner": "幽灵会话 0446 批（已终止）的遗留认领载体",
+      "disposition": "已按 P3.1 口径补发完整任务书正文（msg_90fc86290716：DESIGN 冻结版要点＋四步收尾核验＋认领载体保持空闲/实际 run 由驱动逐次派发/产物落 docs/pilots/experiment/）；随后 worker-stop/release 结算（其驱动已死，无人结算）。",
+      "evidence": "messageId=msg_90fc86290716"
+    },
+    {
+      "run": "run_76f366ccd18a",
+      "dispatch": "ctx_9e0fdd197bc4",
+      "owner": "本驱动 0452 批的认领载体",
+      "disposition": "R1 同型实例实发（worker 空手提问后，控制器 13:1x 转交）：先预防性下发 hold 简令（msg_9f0c41248253），再按控制器口径补发完整任务书正文（msg_7307d2bfad3e）。认领载体保持空闲待治理结算。",
+      "evidence": "msg_9f0c41248253 + msg_7307d2bfad3e"
+    }
+  ],
+  "note": "R1 修复（buildSpecSummary 对 research/experiment 落完整正文）归 src 侧下一触碰阶段；本回执仅登记实验分支实例并入 registry R1 证据链。"
+}

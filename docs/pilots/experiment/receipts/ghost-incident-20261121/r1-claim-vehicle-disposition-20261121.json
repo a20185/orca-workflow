@@ -1,0 +1,22 @@
+{
+  "at": "2026-11-21T13:0x+08:00",
+  "kind": "r1-empty-workorder-disposition",
+  "rootCause": "transfer-registry R1：declare 工单摘要只带 taskId/specHash/workType（tasks.ts buildSpecSummary），认领载体拿不到实验正文",
+  "workers": [
+    {
+      "run": "run_f48dc289aa89",
+      "dispatch": "ctx_f0ed6e858a56",
+      "question": "msg_0730136b2eb5（spec 在哪/是否 no-op）",
+      "state": "stopped/exited/released（烟测 rail 收尾时已结算）",
+      "disposition": "问题已无消费者；作为 R1 第二个实证数据点登记，不回写"
+    },
+    {
+      "run": "run_38cd507fa082",
+      "dispatch": "ctx_af3af8bb32af",
+      "question": "msg_2cddc3bc0834（spec 在哪/实现什么/rail-repo 是否工作目录）",
+      "state": "ready/live",
+      "disposition": "已回复 gov:claim_vehicle_hold（msg_495964de7953）：持守认领保持空闲；spec 真源=DESIGN.md+task-spec.json@037d157；rail-repo=占位根非工作区；实际工作区在冻结 runRoot 由协调者物化；不得 no-op 收尾"
+    }
+  ],
+  "note": "认领载体为治理占位（同 P3.1），实验运行全部由 Phase B 驱动经 dispatchRun 派发；R1 修复归 src 侧下一触碰阶段"
+}

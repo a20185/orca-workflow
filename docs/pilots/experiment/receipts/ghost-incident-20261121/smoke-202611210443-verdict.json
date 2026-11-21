@@ -1,0 +1,11 @@
+{
+  "at": "2026-11-21T04:45:40.214Z",
+  "kind": "structural-smoke-gate",
+  "verdict": "PASS",
+  "archived": {
+    "runsJsonl": "runs-202611210443-smoke.jsonl",
+    "evidenceDir": "runs-smoke-202611210443",
+    "ledger": "run-202611210443-receipts.jsonl"
+  },
+  "note": "c01 双臂 a1 结构合格（runs.jsonl 行完整/信封四字段/attempt×runId 对账/caseContentHash/快照/carrier/failureClass）；Orca agent_unconfigured 复验→driver-headless-fallback 如实记录。全程跑以同进程内联烟测门重新产生 canonical runs.jsonl（单一任务单一 DB 自洽分母）。"
+}

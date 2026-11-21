@@ -1,0 +1,27 @@
+{
+  "runId": "c07-kimi-for-coding-a1",
+  "armId": "kimi-for-coding",
+  "attempt": 1,
+  "carrier": "driver-headless-fallback",
+  "channelId": "kimi-for-coding",
+  "settingsPath": "/Users/souler/.cenv/kimi.json",
+  "latencyMs": 46411,
+  "models": [
+    "k3.1-pro[1m]"
+  ],
+  "costTokens": 109528,
+  "scope": {
+    "changed": [
+      "src/solution.ts"
+    ],
+    "deleted": []
+  },
+  "acceptanceExit": 0,
+  "completeRunStatus": "RECORDED",
+  "envelope": {
+    "costTokens": 109528,
+    "latencyMs": 46411,
+    "attempt": 1,
+    "scopeViolation": false
+  }
+}

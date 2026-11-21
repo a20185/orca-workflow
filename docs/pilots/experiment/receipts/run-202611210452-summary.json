@@ -1,0 +1,14 @@
+{
+  "at": "2026-11-21T05:02:49.032Z",
+  "taskId": "gt-p32-experiment-pilot",
+  "workflow": "DECIDED",
+  "judgeId": "judge-det-e8d235dd05af6b20",
+  "judgeContentHash": "767f0fc7f21862cf7fa595debb7ed3e828120e52cfd66f9d4361c59e8e79b493",
+  "runsEvaluated": 16,
+  "runsJsonlRows": 16,
+  "decision": {
+    "outcome": "shelve",
+    "rationale": "五指标配对符号检验存在 p<0.05 的方向性差异，但 n=8 功效有限且结论边界禁止据此指定默认路由；移交 P3.4 证据链"
+  },
+  "headline": "judge 合并分母 16（一次通过率 1）；deepseek 臂一次通过 8/8 行、kimi-for-coding 臂 8/8 行；配对差方向见逐 case 表"
+}

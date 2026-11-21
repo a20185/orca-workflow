@@ -1,0 +1,19 @@
+✔ 合法信封原样返回字段值 (0.508458ms)
+✔ 边界值合法：全零 attempt=1、scopeViolation=true (0.047167ms)
+✔ 自由文本返回 null (0.056917ms)
+✔ JSON 根为数组/原始值/null 返回 null (0.03175ms)
+✔ costTokens 非法返回 null（负数/小数/非数类型） (0.047ms)
+✔ latencyMs 非法返回 null (0.042458ms)
+✔ attempt 非法返回 null（0/小数/字符串） (0.036583ms)
+✔ scopeViolation 非布尔返回 null (0.031875ms)
+✔ 缺任一字段返回 null（不部分采信） (0.068834ms)
+✔ 多余字段忽略（向前兼容） (0.113625ms)
+✔ 返回对象的字段值与输入一致（题面规则 4） (0.044375ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 11
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 45.445542

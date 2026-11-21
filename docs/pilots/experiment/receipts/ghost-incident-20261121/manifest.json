@@ -1,0 +1,15 @@
+{
+  "at": "2026-11-21T13:0x+08:00",
+  "kind": "ghost-batch-contamination-disposition",
+  "what": "幽灵会话 12:46 起以 0446 rail 并行开跑双臂批（与本驱动 0448 批同时写 receipts/runs.jsonl）；本驱动烟测门捕获外来行形（全 caseId runId）后停车。幽灵驱动进程已被终止（SIGKILL，exit 137，控制器仲裁 B：勿执行）；0448 任务因 runs.jsonl 污染弃用重跑（cancel → CANCELLED，rail repo 已注销，/tmp 树保留取证）。",
+  "ghostRuns": [
+    "c01-clamp-number-deepseek-a1",
+    "c01-clamp-number-kimi-for-coding-a1",
+    "c02-kv-lines-deepseek-a1",
+    "c02-kv-lines-kimi-for-coding-a1",
+    "c03-rle-json-deepseek-a1"
+  ],
+  "ghostRail": "/private/tmp/gov-p32-202611210446-T3WyRj",
+  "cancelledRail": "/private/tmp/gov-p32-202611210448-8ZC4jA",
+  "note": "ghost 行属 0446 任务（其自身 gov.db），与任何本驱动任务无回执关联；证据保留不删除。"
+}

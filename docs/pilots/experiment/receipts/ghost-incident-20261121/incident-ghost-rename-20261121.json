@@ -1,0 +1,8 @@
+{
+  "at": "2026-11-21T12:45:10+08:00",
+  "kind": "ghost-writer-incident",
+  "what": "并发会话把本驱动文件 docs/pilots/experiment/driver/experiment-pilot.ts 改名为 experiment-pilot.ghost-20261121.ts 并加头行（称其为「未采用的前任会话驱动」），导致 12:45 启动的全程跑 MODULE_NOT_FOUND 失败（exit 1）。",
+  "evidence": "ghost 文件 mtime 12:45:10；内容为 runner 驱动最终版（含 12:44 的测试计数正则修正）+一行头；/tmp/p32-full-run.log 首跑 MODULE_NOT_FOUND。",
+  "response": "runner 从 ghost 体（tail -n +2）无损恢复 experiment-pilot.ts（tsc 0 错），12:47 重启全程跑；ghost 文件原样保留作仲裁证据，未删除未改名。",
+  "arbitration": "归属与裁定请见 execution/phase-3.2-report.md Phase B 节与控制器仲裁记录（ghost 头行自指）。"
+}

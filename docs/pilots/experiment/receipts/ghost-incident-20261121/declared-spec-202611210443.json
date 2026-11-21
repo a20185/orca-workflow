@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 2,
+  "taskId": "gt-p32-experiment-pilot",
+  "problem": "在同一批 8 个明确规格开发任务上对照 deepseek 与 kimi-for-coding 两通道的执行效能（成本/时延/一次通过率/返修轮数/越界率），为模型路由方针补充配对实证；不因单次结果指定默认模型。",
+  "inScope": [
+    "8 个冻结 case（docs/pilots/experiment/cases/）的两臂实现尝试",
+    "确定性验收（node --test 冻结测试）与越界核验（快照对比 allowlist）",
+    "五指标机械评分（judge-deterministic 指标目录）"
+  ],
+  "outOfScope": [
+    "语义质量评审（风格/可读性/设计取舍）",
+    "默认模型路由裁定（归 P3.4 证据链）",
+    "case 集外的任务形态（并发/长上下文/多文件改动）"
+  ],
+  "nonGoals": [
+    "不修改 gov 生产路径行为",
+    "不自动采用任何一臂（adopt 须新工程任务承接）",
+    "不在运行中修改实验设计"
+  ],
+  "workType": "experiment",
+  "complexity": "medium",
+  "stageChannels": {},
+  "baseline": "deepseek 通道",
+  "metrics": [
+    "一次通过率",
+    "平均返修轮数",
+    "平均时延毫秒",
+    "平均成本tokens",
+    "越界率"
+  ],
+  "runRoot": "/private/tmp/gov-p32-202611210443-mk2722/run",
+  "artifactRoot": "/Users/souler/Documents/daqian/playground/orca-dev-workflow-impl/docs/pilots/experiment",
+  "agentPolicy": {
+    "executor": "opencode",
+    "reviewer": "claude"
+  },
+  "budget": {
+    "maxRuns": 48,
+    "maxConcurrentRuns": 1,
+    "maxRunSeconds": 1800,
+    "maxWallSeconds": 43200,
+    "maxEvidenceBytes": 1048576
+  }
+}

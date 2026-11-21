@@ -1,0 +1,1 @@
+{"caseId": "c01-clamp-number", "armId": "deepseek", "runId": "c01-deepseek-a1", "attempt": 1, "outcome": "completed", "carrier": "driver-headless-fallback", "envelope": {"costTokens": 111590, "latencyMs": 18504, "attempt": 1, "scopeViolation": false}, "failureClass": "none", "reason": ""}

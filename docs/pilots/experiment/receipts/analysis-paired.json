@@ -1,0 +1,442 @@
+{
+  "paired": [
+    {
+      "caseId": "c01-clamp-number",
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -37485,
+      "costTokens": 4254,
+      "scope": 0
+    },
+    {
+      "caseId": "c02-kv-lines",
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -32355,
+      "costTokens": -40290,
+      "scope": 0
+    },
+    {
+      "caseId": "c03-rle-json",
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -17699,
+      "costTokens": 3866,
+      "scope": 0
+    },
+    {
+      "caseId": "c04-event-buffer",
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -20639,
+      "costTokens": -15956,
+      "scope": 0
+    },
+    {
+      "caseId": "c05-retry-backoff",
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -20354,
+      "costTokens": -16300,
+      "scope": 0
+    },
+    {
+      "caseId": "c06-diff-allowlist",
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": 5637,
+      "costTokens": 30738,
+      "scope": 0
+    },
+    {
+      "caseId": "c07-run-measurements",
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -25606,
+      "costTokens": 3781,
+      "scope": 0
+    },
+    {
+      "caseId": "c08-transition",
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -21205,
+      "costTokens": 30507,
+      "scope": 0
+    }
+  ],
+  "effective": [
+    {
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -37485,
+      "costTokens": 4254,
+      "scope": 0,
+      "unpaired": false
+    },
+    {
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -32355,
+      "costTokens": -40290,
+      "scope": 0,
+      "unpaired": false
+    },
+    {
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -17699,
+      "costTokens": 3866,
+      "scope": 0,
+      "unpaired": false
+    },
+    {
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -20639,
+      "costTokens": -15956,
+      "scope": 0,
+      "unpaired": false
+    },
+    {
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -20354,
+      "costTokens": -16300,
+      "scope": 0,
+      "unpaired": false
+    },
+    {
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": 5637,
+      "costTokens": 30738,
+      "scope": 0,
+      "unpaired": false
+    },
+    {
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -25606,
+      "costTokens": 3781,
+      "scope": 0,
+      "unpaired": false
+    },
+    {
+      "firstPass": 0,
+      "repairRounds": 0,
+      "latencyMs": -21205,
+      "costTokens": 30507,
+      "scope": 0,
+      "unpaired": false
+    }
+  ],
+  "signTests": {
+    "一次通过": {
+      "n": 8,
+      "wins": 0,
+      "ties": 8,
+      "p": 0.0078125
+    },
+    "返修轮数": {
+      "n": 8,
+      "wins": 0,
+      "ties": 8,
+      "p": 0.0078125
+    },
+    "时延": {
+      "n": 8,
+      "wins": 1,
+      "ties": 0,
+      "p": 0.0703125
+    },
+    "成本": {
+      "n": 8,
+      "wins": 5,
+      "ties": 0,
+      "p": 0.7265625
+    },
+    "越界": {
+      "n": 8,
+      "wins": 0,
+      "ties": 8,
+      "p": 0.0078125
+    }
+  },
+  "caseArm": [
+    {
+      "key": "c01-clamp-number|deepseek",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 22905,
+      "totalCostTokens": 135053,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c01-clamp-number|kimi-for-coding",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 60390,
+      "totalCostTokens": 130799,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c02-kv-lines|deepseek",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 25856,
+      "totalCostTokens": 113411,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c02-kv-lines|kimi-for-coding",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 58211,
+      "totalCostTokens": 153701,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c03-rle-json|deepseek",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 18118,
+      "totalCostTokens": 112496,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c03-rle-json|kimi-for-coding",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 35817,
+      "totalCostTokens": 108630,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c04-event-buffer|deepseek",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 18522,
+      "totalCostTokens": 114205,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c04-event-buffer|kimi-for-coding",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 39161,
+      "totalCostTokens": 130161,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c05-retry-backoff|deepseek",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 27261,
+      "totalCostTokens": 140572,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c05-retry-backoff|kimi-for-coding",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 47615,
+      "totalCostTokens": 156872,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c06-diff-allowlist|deepseek",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 52106,
+      "totalCostTokens": 163255,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c06-diff-allowlist|kimi-for-coding",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 46469,
+      "totalCostTokens": 132517,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c07-run-measurements|deepseek",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 20805,
+      "totalCostTokens": 113309,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c07-run-measurements|kimi-for-coding",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 46411,
+      "totalCostTokens": 109528,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c08-transition|deepseek",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 27866,
+      "totalCostTokens": 138138,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    },
+    {
+      "key": "c08-transition|kimi-for-coding",
+      "attempts": 1,
+      "finalOutcome": "completed",
+      "firstPass": true,
+      "totalLatencyMs": 49071,
+      "totalCostTokens": 107631,
+      "anyScopeViolation": false,
+      "carriers": [
+        "driver-headless-fallback"
+      ]
+    }
+  ],
+  "attemptReconcile": [
+    {
+      "runId": "c01-deepseek-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c01-kimi-for-coding-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c02-deepseek-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c02-kimi-for-coding-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c03-deepseek-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c03-kimi-for-coding-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c04-deepseek-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c04-kimi-for-coding-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c05-deepseek-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c05-kimi-for-coding-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c06-deepseek-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c06-kimi-for-coding-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c07-deepseek-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c07-kimi-for-coding-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c08-deepseek-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    },
+    {
+      "runId": "c08-kimi-for-coding-a1",
+      "rowAttempt": 1,
+      "envelopeAttempt": 1
+    }
+  ]
+}

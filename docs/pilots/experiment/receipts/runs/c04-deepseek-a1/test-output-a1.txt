@@ -1,0 +1,17 @@
+✔ append 入缓冲并返回 true，size 增长 (0.293792ms)
+✔ 重复 seq 返回 false 且不改动缓冲 (0.0665ms)
+✔ seq 非正整数抛 RangeError (0.21275ms)
+✔ drain 默认 fromSeq=1：升序返回并清空缓冲 (0.215958ms)
+✔ drain(fromSeq) 只取 seq >= fromSeq，更小 seq 留在缓冲 (0.059166ms)
+✔ drain 的 fromSeq 非正整数抛 RangeError (0.055667ms)
+✔ drain 之后对应事件移出，新事件同 seq 可再入缓冲 (0.041125ms)
+✔ payload 引用透传（对象不拷贝） (0.0305ms)
+✔ 事件不含 payload 字段时 drained 同样可读 (0.045ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 47.55825

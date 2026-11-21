@@ -1,0 +1,17 @@
+✔ 首次成功不 sleep，task 收到 attempt=1 (0.503042ms)
+✔ 第 1 次失败第 2 次成功：sleep 一次 baseDelayMs (0.075417ms)
+✔ 指数退避序列并按 maxDelayMs 钳制 (0.067375ms)
+✔ 尝试耗尽抛最后一次错误，sleep 次数=maxAttempts-1 (0.155334ms)
+✔ jitter 按即将到来的尝试序注入 (0.066959ms)
+✔ 非法 maxAttempts 抛 RangeError (0.370208ms)
+✔ 非法 delay 抛 RangeError (0.062208ms)
+✔ baseDelayMs > maxDelayMs 抛 RangeError (0.039708ms)
+✔ task 序号 1 起始递增 (0.070875ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 47.397667

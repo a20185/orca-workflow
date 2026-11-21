@@ -1,0 +1,24 @@
+{
+  "at": "2026-11-21T04:33:04.851Z",
+  "kind": "driver-preflight-channel-probe",
+  "probes": {
+    "local": {
+      "exitCode": 0,
+      "isError": false,
+      "resultHead": "OK",
+      "wireModels": [
+        "deepseek-v4.1-flash[1m]"
+      ],
+      "costTokens": 22331
+    },
+    "kimi": {
+      "exitCode": 0,
+      "isError": false,
+      "resultHead": "OK",
+      "wireModels": [
+        "k3.1-pro[1m]"
+      ],
+      "costTokens": 21119
+    }
+  }
+}

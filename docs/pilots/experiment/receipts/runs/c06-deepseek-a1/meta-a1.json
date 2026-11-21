@@ -1,0 +1,27 @@
+{
+  "runId": "c06-deepseek-a1",
+  "armId": "deepseek",
+  "attempt": 1,
+  "carrier": "driver-headless-fallback",
+  "channelId": "deepseek",
+  "settingsPath": "/Users/souler/.cenv/local.json",
+  "latencyMs": 52106,
+  "models": [
+    "deepseek-v4.1-flash[1m]"
+  ],
+  "costTokens": 163255,
+  "scope": {
+    "changed": [
+      "src/solution.ts"
+    ],
+    "deleted": []
+  },
+  "acceptanceExit": 0,
+  "completeRunStatus": "RECORDED",
+  "envelope": {
+    "costTokens": 163255,
+    "latencyMs": 52106,
+    "attempt": 1,
+    "scopeViolation": false
+  }
+}

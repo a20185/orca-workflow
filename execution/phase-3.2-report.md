@@ -169,7 +169,7 @@ case 验收质量核验（Phase A 已做，临时目录不进仓）：8 个 case
 
 | 工件 | 位置 | 说明 |
 |---|---|---|
-| 运行驱动 | `docs/pilots/experiment/driver/experiment-pilot.ts`（+ ghost 对照件） | 按 DESIGN §4/§12 契约执行双臂；原始运行目录按纪律不纳入本报告提交 |
+| 运行驱动 | `docs/pilots/experiment/driver/experiment-pilot.ts`（+ ghost 对照件） | 按 DESIGN §4/§12 契约执行双臂；O1 前次提交仅含结论文件，本次原始证据与驱动源码同批入库 |
 | 实验锁与分析报告 | `docs/pilots/experiment/experiment/{design.json,report.md}` | report.md 为 DESIGN §7 固定节机械推导报告 |
 | 运行回执 | `docs/pilots/experiment/receipts/`（runs.jsonl 16 行、逐 run 证据、analysis-paired.json、analysis-arm-slices.json） | canonical 16 行，幽灵/取消行封存于 `ghost-incident-20261121/` |
 | 独立最终评估 | `execution/phase-3.2-final-review.md` | 独立评审通道，verdict APPROVE_WITH_CONCERNS（0 须更正 blocking 项已落地更正） |

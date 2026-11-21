@@ -1,0 +1,17 @@
+✔ 区间内值原样返回 (0.260959ms)
+✔ 低于下限钳到 min，高于上限钳到 max (0.039167ms)
+✔ 恰好落在 min/max 边界原样返回 (0.029959ms)
+✔ min === max 时恒返回该值 (0.030958ms)
+✔ min > max 抛 RangeError（min 必须 ≤ max） (0.190333ms)
+✔ NaN 参数抛 RangeError（参数必须是有限数） (0.047542ms)
+✔ ±Infinity 参数抛 RangeError（参数必须是有限数） (0.049959ms)
+✔ 小数按数值语义钳制 (0.028875ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 44.737875
+

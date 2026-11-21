@@ -1,0 +1,17 @@
+✔ 合法迁移返回下一状态 (0.288292ms)
+✔ 同一状态多事件各自独立 (0.03975ms)
+✔ 未知状态抛 UnknownStateError（name/消息） (0.2145ms)
+✔ 非法迁移抛 InvalidTransitionError（name/消息） (0.041ms)
+✔ 事件表为空对象时按非法迁移处理 (0.043667ms)
+✔ 目标态不校验是否在其他迁移中出现 (0.029541ms)
+✔ 错误类型是 Error 子类（可 instanceof 判定） (0.049958ms)
+✔ table 非对象抛 RangeError (0.058459ms)
+✔ 空字符串事件同样按存在性判定 (0.054833ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 47.225458

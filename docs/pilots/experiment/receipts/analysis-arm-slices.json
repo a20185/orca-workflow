@@ -1,0 +1,54 @@
+{
+  "slices": [
+    {
+      "armId": "deepseek",
+      "attempts": 8,
+      "validEnvelopes": 8,
+      "missing": 0,
+      "missingRate": 0,
+      "meanRepairRounds": 0,
+      "meanLatencyMs": 26679.875,
+      "meanCostTokens": 128804.875,
+      "firstPassCount": 8,
+      "scopeViolations": 0
+    },
+    {
+      "armId": "kimi-for-coding",
+      "attempts": 8,
+      "validEnvelopes": 8,
+      "missing": 0,
+      "missingRate": 0,
+      "meanRepairRounds": 0,
+      "meanLatencyMs": 47893.125,
+      "meanCostTokens": 128729.875,
+      "firstPassCount": 8,
+      "scopeViolations": 0
+    }
+  ],
+  "carrierCounts": [
+    {
+      "armId": "deepseek",
+      "native": 0,
+      "fallback": 8
+    },
+    {
+      "armId": "kimi-for-coding",
+      "native": 0,
+      "fallback": 8
+    }
+  ],
+  "carrierTable": [
+    {
+      "armId": "deepseek",
+      "carrier": "driver-headless-fallback",
+      "outcome": "completed",
+      "count": 8
+    },
+    {
+      "armId": "kimi-for-coding",
+      "carrier": "driver-headless-fallback",
+      "outcome": "completed",
+      "count": 8
+    }
+  ]
+}

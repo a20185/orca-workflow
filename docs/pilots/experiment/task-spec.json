@@ -28,9 +28,12 @@
     "平均成本tokens",
     "越界率"
   ],
-  "runRoot": "/private/tmp/gov-p32-<stamp>/run",
+  "runRoot": "/private/tmp/gov-p32-202611210452-lbBzXU/run",
   "artifactRoot": "/Users/souler/Documents/daqian/playground/orca-dev-workflow-impl/docs/pilots/experiment",
-  "agentPolicy": { "executor": "opencode", "reviewer": "claude" },
+  "agentPolicy": {
+    "executor": "opencode",
+    "reviewer": "claude"
+  },
   "budget": {
     "maxRuns": 48,
     "maxConcurrentRuns": 1,

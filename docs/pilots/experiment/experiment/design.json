@@ -1,0 +1,33 @@
+{
+  "baseline": "deepseek 通道",
+  "metrics": [
+    "一次通过率",
+    "平均返修轮数",
+    "平均时延毫秒",
+    "平均成本tokens",
+    "越界率"
+  ],
+  "primaryVariable": "模型通道",
+  "fixedInputs": [
+    "case 集：§3 冻结 8 case（c01→c08 同一序列、同一顺序）",
+    "题面：cases/<caseId>/spec.md 入库副本（内容哈希随 receipts 记录）",
+    "验收器：node --test test/solution.test.ts（Node ≥ 24，type stripping）",
+    "越界核验：运行前后文件清单+哈希快照对比，变更集 ⊆ {src/solution.ts} 且无任何文件删除",
+    "预算：maxRuns=48、maxConcurrentRuns=1、maxRunSeconds=1800、maxWallSeconds=43200、maxEvidenceBytes=1048576",
+    "工作区：runRoot/runs/<runId>/，由 case 模板物化"
+  ],
+  "sampleStrategy": "8 个冻结 case × 2 臂全配对（case-major 交错，同 case 两臂相邻）；每次尝试=一个 runId（<caseId短前缀>-<armId>-a<attempt>），初跑+最多 2 返修（上限 48 run）",
+  "stoppingRule": "case 序列跑完即停；预算耗尽（maxRuns/maxWallSeconds）按 PARKED 收口保留已有证据并恢复续跑；连续供应商故障按配额排窗停车（不硬顶 429）",
+  "arms": [
+    {
+      "armId": "deepseek",
+      "isBaseline": true,
+      "value": "deepseek"
+    },
+    {
+      "armId": "kimi-for-coding",
+      "isBaseline": false,
+      "value": "kimi-for-coding"
+    }
+  ]
+}
