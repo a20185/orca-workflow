@@ -33,7 +33,7 @@
 3. **Minor-3**：/tmp 残留 5 项（3 个 ledger 目录 + 2 个采集 hash 脚本）在证据入库后清理，未做全局 /tmp 清理。
 4. **Minor-4**：summary 决定理由改为与真实分析器建议一致；driver 决定提取补"建议<outcome>"摘要行形态匹配，最后才走保守回退，不重跑模型。
 5. **Minor-5**：README 补三代运行谱系与各自摘要文件，标明 0153 continue-experiment 为权威终局、r-0147 shelve 版不可误用。
-6. **Minor-6 登记入册**：README 明示 analysis-input.json 与 13 份 facts.md/raw.md 不随产物保留，回指链止于 contentHash+URI+摘要，可复算重验。
+6. **Minor-6 登记入册**：README 明示 analysis-input.json 与 13 份 facts.md/raw.md 不随产物保留。finalize 收尾时已只读核查既有 /tmp 工作区：两个 rail tmpRoot 随拆除删除（`railTmpStillExists:false` 回执为证），ledger 目录仅含 receipts.jsonl，/private/tmp 下仅存 0 字节的 claude-501 会话标记目录（无任何文件内容）——**原件确认灭失，产物不可离线重验**；唯一复验路径是重新抓取 URI 在线对原文复算 sha256 与字节数比对 contentHash，不得离线伪造。
 
 ## 资源清理
 
@@ -42,6 +42,8 @@ rail 本体两个 tmpRoot 已删除（`railTmpStillExists:false`，补拷回执�
 ## 未解决问题
 
 研究报告 §5 共 12 条，覆盖：三资源映射计量阶段、PARKED 写后迟到来源语义、UNCERTAIN 判定与解除、第二认领 fencing、资源不清理范围、operation-resume 唯一恢复面封装、证据粒度与开销、重试预算守恒、历史轮换与审计连续性、副作用去重、迁移成本实测、评估有效性。全部为待验证假设，不能作为工期或采购依据。
+
+**评审遗留限制（明确登记）**：原始件（analysis-input.json、13 份 facts.md/raw.md）已确认灭失，本批产物**不可离线重验**；主张-来源回指链止于各行 contentHash + URI + 事实摘要，独立重验必须重新抓取 URI 在线复算（0153 代两源 contentHash 为驱动实测代填，复算时以实测留痕为准）。r-0147 全败根因细节不可考（仅截断的 worker-start 命令行）。二者均不翻转 continue-experiment 决定。
 
 ## 验证
 

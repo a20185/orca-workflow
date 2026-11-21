@@ -38,7 +38,7 @@
 
 ## 原始件留存边界
 
-报告综合范围以 `analysis-input.json` 与 13 份 `facts.md`/`raw.md` 为准，但这些原始件位于临时 runRoot，rail 拆除时即随 /tmp 删除，**不随产物保留**。回指链止于各行 `contentHash` + URI + 事实摘要；如需独立重验，可对重新抓取的 URI 原文复算 sha256 与字节数比对。0153 代两源（temporal-continue-as-new、langgraph-human-in-loop）的 contentHash 由驱动实测代填（采集环境拦截全部哈希命令），留痕见回执。
+报告综合范围以 `analysis-input.json` 与 13 份 `facts.md`/`raw.md` 为准，但这些原始件位于临时 runRoot，rail 拆除时即随 /tmp 删除，**不随产物保留**。finalize 收尾核查已确认原件灭失（ledger 目录仅含 receipts.jsonl；/private/tmp 仅存 0 字节会话标记目录，无文件内容），因此产物**不可离线重验**；回指链止于各行 `contentHash` + URI + 事实摘要，唯一复验路径是重新抓取 URI 在线对原文复算 sha256 与字节数比对。0153 代两源（temporal-continue-as-new、langgraph-human-in-loop）的 contentHash 由驱动实测代填（采集环境拦截全部哈希命令），留痕见回执。
 
 ## 评审修整记录（2026-11-21 finalize，依据 execution/phase-3.1-review.md）
 
