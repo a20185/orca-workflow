@@ -220,6 +220,13 @@ export class FakeReviewJj implements JjVersionPort {
   readonly conflictsByRev = new Map<string, string[]>();
   /** rebase 结果脚本；耗尽后默认 {newCommitId: REBASED_COMMIT, conflicts: []}。 */
   readonly rebaseScript: Array<{ newCommitId: string; conflicts: string[] }> = [];
+  /**
+   * 挂起「设闩后下一次 snapshot」的门闩（submit 快照窗口竞态测试）：复现 A 请求
+   * 读到旧任务状态后暂停在快照步、并发请求推进任务再恢复的时序。按设闩后的下一
+   * 次调用挂起，不依赖调用序号（设闩前的 setup 调用不受影响）。
+   */
+  nextSnapshotGate: { readonly promise: Promise<void>; readonly release: () => void } | null = null;
+  private snapshotGateArmed = false;
 
   advanceHead(dir: string, commitId: string): void {
     this.headByDir.set(dir, commitId);
@@ -260,6 +267,10 @@ export class FakeReviewJj implements JjVersionPort {
   }
 
   async snapshot(dir?: string): Promise<{ ok: true; commitId: string; treeId: string; opIds: string[] }> {
+    if (this.nextSnapshotGate !== null && !this.snapshotGateArmed) {
+      this.snapshotGateArmed = true;
+      await this.nextSnapshotGate.promise;
+    }
     const key = dir ?? '(root)';
     const commitId = this.headByDir.get(key) ?? this.baseByDir.get(key) ?? BASE_COMMIT;
     return { ok: true, commitId, treeId: `tree-${commitId.slice(0, 8)}`, opIds: ['op-snap'] };

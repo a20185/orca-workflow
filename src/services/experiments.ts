@@ -437,6 +437,15 @@ function findInFlightRunAttempt(
  * 结算的 runId 集合（用户终批 2026-11-22：缺考不进总分也不拦收尾→加在飞清零门）。
  * 已停止/确定失败而无回执的运行是「缺考」——judge 分母按 P3.2 投影口径不计，
  * 也不拦收尾；只有真正在飞（结果仍未落定）的运行阻止推进。
+ *
+ * 扫描面 = dispatched 事件集 ∪ 运行启动账本未终局行集 − 回执结算集（终批复核
+ * 门漏口 HIGH）：runDispatched 事件在 workerStart 回执返回后才落账，worker 已
+ * 启动、回执暂停返回（进程暂停/快照窗口）期间该事件尚不存在——单扫事件会把
+ * 派发准入与推进检查之间撕开漏口：推进至 DECIDED 后回执恢复、派发成功，运行
+ * 结果被终态 completeRun 拒收。启动账本（createRunLedger.begin 在 workerStart
+ * 之前落的 experiment:<taskId>:run:<runId>:<attempt> 行）在窗口内已是未终局
+ * 事实，并入扫描面封口；派发成功（CONFIRMED + dispatched 事件）或确定失败/
+ * 超时收口（FAILED/UNCERTAIN + failed/stopped 事件，与账本终局同步落）后退出。
  */
 function listInFlightRunIds(db: DatabaseSync, taskId: string): readonly string[] {
   const rows = db
@@ -453,28 +462,68 @@ function listInFlightRunIds(db: DatabaseSync, taskId: string): readonly string[]
       // 损坏行跳过：以可解析账本为准。
     }
   }
+  const requestIdPrefix = `experiment:${taskId}:run:`;
+  const startRows = db
+    .prepare(
+      `SELECT request_id, external_refs_json FROM operations
+        WHERE kind = 'experiment-run' AND status IN ('IN_FLIGHT', 'PREPARED')`,
+    )
+    .all() as Array<{ request_id: unknown; external_refs_json: unknown }>;
+  const ledgerRunIds = new Set<string>();
+  for (const row of startRows) {
+    const requestId = String(row.request_id ?? '');
+    if (!requestId.startsWith(requestIdPrefix)) {
+      continue;
+    }
+    // runId 以启动时落的明文 refs 为准（与 recovery 收养面同源）；refs 损坏/缺失
+    // 时按 requestId 形状退化解析（尾段 <runId>:<attempt>，attempt 为纯数字）。
+    let runId: string | null = null;
+    try {
+      const refs = JSON.parse(String(row.external_refs_json)) as { runId?: unknown };
+      if (typeof refs.runId === 'string') {
+        runId = refs.runId;
+      }
+    } catch {
+      // 落到 requestId 退化解析。
+    }
+    if (runId === null) {
+      const rest = requestId.slice(requestIdPrefix.length);
+      const lastColon = rest.lastIndexOf(':');
+      runId = lastColon > 0 ? rest.slice(0, lastColon) : rest;
+    }
+    if (runId.length > 0) {
+      ledgerRunIds.add(runId);
+    }
+  }
   const receiptRunIds = new Set(
     listWorkflowEvidence(db, taskId)
       .current.filter((row) => row.kind === 'run-receipt')
       .map((row) => (row.record as { runId?: unknown }).runId)
       .filter((runId): runId is string => typeof runId === 'string'),
   );
+  const candidateRunIds = new Set<string>([...dispatchedRunIds, ...ledgerRunIds]);
   const inFlight: string[] = [];
-  for (const runId of dispatchedRunIds) {
-    if (!receiptRunIds.has(runId) && findInFlightRunAttempt(db, taskId, runId) !== null) {
+  for (const runId of candidateRunIds) {
+    // 回执结算集先行扣除；账本未终局行本身即在飞事实（failed/stopped 结算事件
+    // 与账本终局同步落，未终局行不可能已有结算事件，无须再过事件在飞判定）；
+    // 纯 dispatched 来源沿用事件流在飞判定（缺考口径不变）。
+    if (receiptRunIds.has(runId)) {
+      continue;
+    }
+    if (ledgerRunIds.has(runId) || findInFlightRunAttempt(db, taskId, runId) !== null) {
       inFlight.push(runId);
     }
   }
   return inFlight;
 }
 
-/** 在飞清零门：存在已派发未终局的运行即拒绝推进（不改任何状态）。 */
+/** 在飞清零门：存在已派发/派发中未终局的运行即拒绝推进（不改任何状态）。 */
 function assertNoInFlightRuns(db: DatabaseSync, taskId: string, what: string): void {
   const inFlight = listInFlightRunIds(db, taskId);
   if (inFlight.length > 0) {
     throw new GovError(
       'E_REQUEST_INVALID',
-      `${what}存在已派发未终局的运行(在飞 ${inFlight.join(',')})：先 completeRun 落回执或 stopRun 结算后再推进: ${taskId}`,
+      `${what}存在已派发/派发中未终局的运行(在飞 ${inFlight.join(',')})：先 completeRun 落回执或 stopRun 结算后再推进: ${taskId}`,
     );
   }
 }
@@ -679,6 +728,15 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
     requireExperimentTask(db, taskId);
     // 运行前置门槛：设计未锁定不得进入运行（缺变量矩阵/停止规则的运行无法对照）。
     loadExperimentDesign(db, taskId);
+    // 起始状态收窄（终批复核门漏口 MEDIUM）：advance 是三个实验入口共用的通用
+    // 事件，不限来源状态时 RUNNING 下误调 beginRuns 会直接走出 RUNNING→
+    // BENCHMARKING，绕开 beginEvaluation 的在飞清零门。选「按入口限合法起始
+    // 状态」而非「在迁移边内嵌在飞检查」：状态机层（workflow-profiles.ts）是
+    // 纯数据纯函数不触库，账本扫描属服务层；且 advance 的三个实验入口各对应
+    // 唯一合法来源边（本入口 DESIGN_REVIEW→RUNNING），收窄即封口，beginEvaluation
+    // 成为 RUNNING→BENCHMARKING 的唯一入口。resume 回 DESIGN_REVIEW 后重入运行
+    // 走同边，不受影响。
+    requireWorkflowStatus(db, taskId, ['DESIGN_REVIEW'], '实验开始运行');
     return applyWorkflowTransition(db, taskId, 'advance', { actor: session });
   }
 
@@ -1136,6 +1194,9 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
 
   function submitForReportReview(session: string, taskId: string): WorkflowTransitionResult {
     requireExperimentTask(db, taskId);
+    // 起始状态收窄（同 beginRuns 的理由）：本入口唯一合法边是 BENCHMARKING→
+    // REPORT_REVIEW；不限来源时从 RUNNING 经通用 advance 意外跨过评测段。
+    requireWorkflowStatus(db, taskId, ['BENCHMARKING'], '实验送报告评审');
     return applyWorkflowTransition(db, taskId, 'advance', { actor: session });
   }
 

@@ -943,3 +943,117 @@ test('在飞清零门（DECIDED 双保险）：REPORT_REVIEW 下出现账外在�
   const rejected = await service.concludeReportReview('cap-r', { taskId, verdict: 'reject' });
   assert.equal(rejected.to, 'DESIGN_REVIEW');
 });
+
+// ---------------------------------------------------------------------------
+// 终批复核门漏口（2026-11-22 收官轮）：派发暂停窗口扫描面 / 入口来源收窄
+// ---------------------------------------------------------------------------
+
+/** 有界自旋等待（setImmediate 轮询直至条件成立；超 spins 上限即失败）。 */
+async function until(cond: () => boolean, spins = 200): Promise<void> {
+  for (let i = 0; i < spins && !cond(); i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(cond(), 'until 条件未满足（超自旋上限）');
+}
+
+/** 该任务未终局的运行启动账本行数（kind=experiment-run 且 IN_FLIGHT/PREPARED）。 */
+function openStartLedgerRows(h: ExperimentHost, taskId: string): number {
+  const prefix = `experiment:${taskId}:run:`;
+  const rows = h.db
+    .prepare(
+      `SELECT request_id FROM operations WHERE kind = 'experiment-run' AND status IN ('IN_FLIGHT', 'PREPARED')`,
+    )
+    .all() as Array<{ request_id: unknown }>;
+  return rows.filter((row) => String(row.request_id ?? '').startsWith(prefix)).length;
+}
+
+test('在飞清零门（派发暂停窗口 HIGH）：workerStart 回执暂停期间 dispatched 未落账，beginEvaluation 仍被拒；恢复后派发收尾不受损', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-start-window' });
+  const service = h.service();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  h.orca.nextWorkerStartGate = { promise: gate, release };
+
+  const pending = service.dispatchRun('cap-c', { taskId, runId: 'run-window', armId: 'baseline' });
+  // 等派发真正进入暂停窗口：启动账本行已落（begin 先于 workerStart）、
+  // runDispatched 事件未落（事件在回执返回后）——正是单扫事件集的漏口面。
+  await until(() => openStartLedgerRows(h, taskId) === 1);
+  assert.equal(events(h, taskId, 'experiment_run_dispatched').length, 0, '窗口内 dispatched 事件尚未落账');
+
+  expectGovThrow(() => service.beginEvaluation('cap-e', taskId), 'E_REQUEST_INVALID', '在飞 run-window');
+  assert.equal(workflowStatus(h, taskId), 'RUNNING', '拒绝不改工作流状态');
+
+  release!();
+  const dispatched = await pending;
+  assert.equal(dispatched.status, 'DISPATCHED', '窗口关闭后回执恢复、派发正常收尾');
+  await service.completeRun('cap-e', {
+    taskId,
+    runId: 'run-window',
+    summary: '暂停窗口运行的回执',
+    outcome: 'completed',
+    bytes: 10,
+  });
+  const advanced = await service.beginEvaluation('cap-e', taskId);
+  assert.equal(advanced.to, 'BENCHMARKING', '回执落账后在飞清零、门放行');
+});
+
+test('在飞清零门（DECIDED 双保险·启动账本面）：REPORT_REVIEW 下出现未终局启动账本行时终审接受被拒', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-decided-start-ledger' });
+  const service = h.service();
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-b', armId: 'baseline' });
+  await service.completeRun('cap-e', { taskId, runId: 'run-b', summary: '回执', outcome: 'completed', bytes: 10 });
+  await service.beginEvaluation('cap-e', taskId);
+  await service.evaluateRuns('cap-judge', { taskId });
+  await service.recordDecision('cap-e', taskId, { outcome: 'reject', rationale: '无增益' });
+  await service.submitForReportReview('cap-e', taskId);
+  assert.equal(workflowStatus(h, taskId), 'REPORT_REVIEW');
+  // 与 dispatched 漂移例同口径的库面手术：注入 createRunLedger.begin 形状的
+  // 未终局启动账本行（进程暂停在 workerStart 等待中的持久痕迹）。
+  const now = new Date().toISOString();
+  h.db
+    .prepare(
+      `INSERT INTO operations
+         (operation_id, request_id, request_hash, kind, status, current_step, external_refs_json, receipt_json, error_code, created_at, updated_at)
+       VALUES (?, ?, ?, 'experiment-run', 'IN_FLIGHT', 'run-start', ?, NULL, NULL, ?, ?)`,
+    )
+    .run(
+      'gop_phantom_start',
+      `experiment:${taskId}:run:run-phantom-start:1`,
+      '0'.repeat(64),
+      JSON.stringify({ runId: 'run-phantom-start', armId: 'variant-a', attempt: 1 }),
+      now,
+      now,
+    );
+
+  expectGovThrow(
+    () => service.concludeReportReview('cap-r', { taskId, verdict: 'accept' }),
+    'E_REQUEST_INVALID',
+    '在飞 run-phantom-start',
+  );
+  assert.equal(workflowStatus(h, taskId), 'REPORT_REVIEW', '拒绝不改工作流状态');
+});
+
+test('在飞清零门（入口收窄 MEDIUM）：在飞运行存在时 beginRuns/submitForReportReview 两条通用 advance 替代路径均被拒，不得绕开 RUNNING→BENCHMARKING 门', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-entry-narrow' });
+  const service = h.service();
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-flying', armId: 'baseline' });
+  // 正门：在飞清零门拒。
+  expectGovThrow(() => service.beginEvaluation('cap-e', taskId), 'E_REQUEST_INVALID', '在飞 run-flying');
+  // 替代路径一：beginRuns 不限来源状态时从 RUNNING 走通用 advance 即
+  // RUNNING→BENCHMARKING，清零门被绕开；收窄到 DESIGN_REVIEW 后按来源状态拒。
+  expectGovThrow(() => service.beginRuns('cap-c', taskId), 'E_REQUEST_INVALID', '实验开始运行');
+  // 替代路径二：submitForReportReview 同型（BENCHMARKING 起才受理）。
+  expectGovThrow(() => service.submitForReportReview('cap-e', taskId), 'E_REQUEST_INVALID', '实验送报告评审');
+  assert.equal(workflowStatus(h, taskId), 'RUNNING', '两条替代路径都不改工作流状态');
+  // 收窄不伤主线：运行收尾→正门放行→BENCHMARKING 下送审照常。
+  await service.completeRun('cap-e', { taskId, runId: 'run-flying', summary: '回执', outcome: 'completed', bytes: 10 });
+  const advanced = await service.beginEvaluation('cap-e', taskId);
+  assert.equal(advanced.to, 'BENCHMARKING');
+  const submitted = await service.submitForReportReview('cap-e', taskId);
+  assert.equal(submitted.to, 'REPORT_REVIEW');
+});

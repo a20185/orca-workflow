@@ -19,6 +19,7 @@ import type {
   WorkerListReceipt,
   WorkerSettleReceipt,
   WorkerShowReceipt,
+  WorkerStartReceipt,
 } from '../../../src/adapters/orca.ts';
 import { FakeOrca, openClaimsTestDb } from '../claims/testing.ts';
 import { FakeResearchOrca } from '../research/testing.ts';
@@ -39,6 +40,30 @@ export interface ListedWorkerRow {
 export class FakeExperimentOrca extends FakeResearchOrca implements OrcaSettlementPort {
   /** workerList 返回的清单（verify-external 查明面）；按 taskId 过滤后供分类。 */
   listedWorkers: ListedWorkerRow[] = [];
+  /**
+   * 挂起「设闩后下一次 workerStart」的门闩（在飞清零门派发暂停窗口测试）：
+   * 认领流程自身也调 workerStart，故按设闩后的下一次调用挂起，复现 dispatchRun
+   * 已落启动账本（ledger.begin）、runDispatched 事件尚未落账的窗口。
+   */
+  nextWorkerStartGate: { readonly promise: Promise<void>; readonly release: () => void } | null = null;
+  private workerStartGateArmed = false;
+
+  override async workerStart(
+    input: {
+      readonly task: string;
+      readonly worktree: string;
+      readonly agent?: string;
+      readonly terminal?: string;
+      readonly retryOf?: string;
+      readonly run?: string;
+    },
+  ): Promise<{ ok: true; raw: WorkerStartReceipt }> {
+    if (this.nextWorkerStartGate !== null && !this.workerStartGateArmed) {
+      this.workerStartGateArmed = true;
+      await this.nextWorkerStartGate.promise;
+    }
+    return super.workerStart(input);
+  }
 
   async workerList(
     input?: { readonly run?: string; readonly limit?: number } | undefined,

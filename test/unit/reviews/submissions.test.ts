@@ -623,3 +623,56 @@ test('发现 P（非 code 退回逐字保持）：evidence 类退回下重交同
     h.dispose();
   }
 });
+
+test('终批复核门漏口（快照窗口竞态）：A 暂停快照期间 B 提交被 code 退回，A 恢复后按实况被 code 门拒', async () => {
+  const h = createReviewHost();
+  try {
+    const task = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-unit-replay-race' }));
+    const service = makeSubmissionService(h);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.jj.nextSnapshotGate = { promise: gate, release };
+
+    // A：入口读到任务状态 ACTIVE 后暂停在快照步（窗口开启；A 的快照是首调用）。
+    const pendingA = service.submit({
+      taskId: task.taskId,
+      claimId: task.claimId,
+      tokenClaimId: task.claimId,
+      session: SESSION,
+      evidenceManifest: defaultManifest(),
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // B：同一 claim 同一 commit 在窗口内完成首提，并被 code 类退回。
+    const first = await service.submit({
+      taskId: task.taskId,
+      claimId: task.claimId,
+      tokenClaimId: task.claimId,
+      session: SESSION,
+      evidenceManifest: defaultManifest(),
+    });
+    if (!isSubmitAccepted(first)) {
+      throw new Error(`B 提交应受理: ${JSON.stringify(first)}`);
+    }
+    await driveToChangesRequested(h, task, 'code');
+    const baselineSubmitEvents = Number(
+      h.db.prepare('SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = ?').get(task.taskId, 'submit')?.c,
+    );
+
+    // A 恢复：快照返回同一 commit——重放分支若沿用入口读到的旧 ACTIVE（修复前）
+    // 会跳过 code 拒绝门，把同 commit 同 manifest 补迁移进 REVIEW_REQUESTED；
+    // 修复后按等待后的实况 CHANGES_REQUESTED 同步过门被拒。
+    release!();
+    await expectGovError(pendingA, 'E_REQUEST_INVALID', 'code 类退回');
+    assert.equal(taskStatus(h, task.taskId), 'CHANGES_REQUESTED', '竞态拒绝不改任务状态');
+    assert.equal(
+      Number(h.db.prepare('SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = ?').get(task.taskId, 'submit')?.c),
+      baselineSubmitEvents,
+      '竞态拒绝不得写入重放 submit 事件',
+    );
+  } finally {
+    h.dispose();
+  }
+});

@@ -416,7 +416,12 @@ export function createSubmissionService(deps: SubmissionServiceDeps): Submission
         'pre-check',
       );
       const submissionId = String(existing.submission_id);
-      const current = String(task.status);
+      // 快照等待是并发窗口（终批复核门漏口）：入口读到的 task.status 可能已被
+      // 同任务并发提交→评审→退回推进——按旧 ACTIVE 会跳过 code 拒绝门，把同
+      // commit 同 manifest 补迁移进 REVIEW_REQUESTED。等待返回后重读实况，再
+      // 同步执行退回类型检查与迁移（重读到此无 await，无二次交错）。
+      const fresh = db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(input.taskId);
+      const current = fresh === undefined ? String(task.status) : String(fresh.status);
       // 用户终批 2026-11-22：ADR-0001『逐字保持』范围收窄为非代码退回——code 类
       // 退回后同 commit 同 manifest 重放拒绝（代码缺陷需新 commit/新 manifest 修正
       // 后重提，不得原样重入评审）；evidence/process 材料/流程类退回保留发现 P
