@@ -903,7 +903,16 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
       return { status: 'FAILED', runId: input.runId, code: 'E_ORCA_CALL_FAILED', message: stageNote };
     }
 
-    ledger.confirm(opId, { dispatchId: receipt.dispatchId, state: receipt.state, runId: input.runId });
+    // 两步落账的顺序（崩溃窗口封死，终验第二次复现）：dispatched 事件先落、
+    // 账本 confirm 后落。两写之间同步无 await，但任一步失败/进程退出时顺序决定
+    // 残留态——confirm 先行会留下「账本已终局(CONFIRMED)＋dispatched 事件不存在」，
+    // 在飞清零门双漏（账本扫描面只认未终局行，事件扫描面只认事件）；事件先行把
+    // 失败方向翻成 fail-closed：事件写失败→账本仍 IN_FLIGHT（在扫描面），confirm
+    // 失败→事件已存在＋账本 IN_FLIGHT（双源都在扫描面）。open 账本行不锁死结算：
+    // 回执先于账本源扣减，completeRun/stopRun 照常收口；开放行本身走
+    // operation-resume 查明处置。选交换顺序而非同事务原子化：finalizeOperation
+    // 与事件 INSERT 分属 operations/events 两模块且现有模式无事务包裹，为一次
+    // 排序引入跨模块事务缝属过度工程。
     recordEvent(db, input.taskId, EXPERIMENT_EVENT_TYPES.runDispatched, session, {
       runId: input.runId,
       armId: input.armId,
@@ -913,6 +922,7 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
       agent,
       ...(launch.receipt !== undefined ? { channelId: launch.receipt.channelId, settingsPath: launch.receipt.settingsPath } : {}),
     });
+    ledger.confirm(opId, { dispatchId: receipt.dispatchId, state: receipt.state, runId: input.runId });
     return {
       status: 'DISPATCHED',
       runId: input.runId,

@@ -554,7 +554,13 @@ export function createResearchService(deps: ResearchServiceDeps): ResearchServic
       return { status: 'FAILED', sourceId: input.sourceId, code: 'E_ORCA_CALL_FAILED', message: stageNote };
     }
 
-    ledger.confirm(opId, { dispatchId: receipt.dispatchId, state: receipt.state, sourceId: input.sourceId });
+    // 两步落账的顺序（崩溃窗口封死，与实验侧 dispatchRun 同型同修）：dispatched
+    // 事件先落、账本 confirm 后落。confirm 先行时两写之间失败/退出会留下
+    // 「账本已终局(CONFIRMED)＋dispatched 事件不存在」——findInFlightSourceAttempt
+    // 幂等门只认事件，漏判后同 sourceId 重派会 attempt+1 静默再起采集 worker（双跑）。
+    // 事件先行把失败方向翻成 fail-closed：事件写失败→账本仍 IN_FLIGHT，重派撞
+    // beginOperation in_flight 被拒（操作员走 operation-resume）；confirm 失败→
+    // 事件已存在，重派幂等返回该在飞派发，不起第二只 worker。
     recordEvent(db, input.taskId, RESEARCH_EVENT_TYPES.sourceDispatched, session, {
       sourceId: input.sourceId,
       dispatchId: receipt.dispatchId,
@@ -563,6 +569,7 @@ export function createResearchService(deps: ResearchServiceDeps): ResearchServic
       agent,
       ...(launch.receipt !== undefined ? { channelId: launch.receipt.channelId, settingsPath: launch.receipt.settingsPath } : {}),
     });
+    ledger.confirm(opId, { dispatchId: receipt.dispatchId, state: receipt.state, sourceId: input.sourceId });
     return {
       status: 'DISPATCHED',
       sourceId: input.sourceId,

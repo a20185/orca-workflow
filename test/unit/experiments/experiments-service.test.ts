@@ -1000,6 +1000,83 @@ test('在飞清零门（派发暂停窗口 HIGH）：workerStart 回执暂停期
   assert.equal(advanced.to, 'BENCHMARKING', '回执落账后在飞清零、门放行');
 });
 
+// ---------------------------------------------------------------------------
+// 崩溃窗口封死（codex-loop 终验第二次复现）：worker 启动成功后 dispatched 事件
+// 与账本 confirm 两步落账的顺序——事件先行，任一步失败的残留态都在扫描面内。
+// 注错手段为库面触发器（真实路径驱动，非库面手术）：两写同步无 await，只有
+// 在语句层注错才能把进程退出的中间态钉进真实派发序列。
+// ---------------------------------------------------------------------------
+
+test('崩溃窗口（confirm 落账失败）：事件已落而账本留 IN_FLIGHT，beginEvaluation 仍拒；回执后照常放行', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-confirm-crash' });
+  const service = h.service();
+  // 实验运行账本的 confirm UPDATE 落账即失败——复现「dispatched 事件已写、
+  // confirm 永未落地」的进程退出残留态（fail-closed 方向的另一半）。
+  h.db
+    .prepare(
+      `CREATE TRIGGER inj_confirm_crash BEFORE UPDATE ON operations
+         WHEN NEW.status = 'CONFIRMED' AND OLD.request_id LIKE 'experiment:%:run:%'
+         BEGIN SELECT RAISE(ABORT, 'injected-confirm-crash'); END`,
+    )
+    .run();
+  await assert.rejects(
+    service.dispatchRun('cap-c', { taskId, runId: 'run-crash', armId: 'baseline' }),
+    /injected-confirm-crash/,
+  );
+  h.db.prepare('DROP TRIGGER inj_confirm_crash').run();
+
+  // 残留态双源都在扫描面：dispatched 事件存在＋账本行未终局。
+  assert.equal(events(h, taskId, 'experiment_run_dispatched').length, 1, '事件先于 confirm 落账');
+  assert.equal(
+    String(h.db.prepare('SELECT status FROM operations WHERE request_id = ?').get(`experiment:${taskId}:run:run-crash:1`)?.status),
+    'IN_FLIGHT',
+    'confirm 失败后账本行保持未终局',
+  );
+  expectGovThrow(() => service.beginEvaluation('cap-e', taskId), 'E_REQUEST_INVALID', '在飞 run-crash');
+  assert.equal(workflowStatus(h, taskId), 'RUNNING', '拒绝不改工作流状态');
+
+  // fail-closed 不锁死：回执先于账本源扣减，completeRun 照常收口、门放行。
+  await service.completeRun('cap-e', {
+    taskId,
+    runId: 'run-crash',
+    summary: '崩溃窗口运行的回执',
+    outcome: 'completed',
+    bytes: 10,
+  });
+  const advanced = await service.beginEvaluation('cap-e', taskId);
+  assert.equal(advanced.to, 'BENCHMARKING', '开放账本行不拦回执结算');
+});
+
+test('崩溃窗口（事件落账失败）：账本留 IN_FLIGHT 且事件不存在，仍被启动账本面拦下（旧序即双漏口）', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-event-crash' });
+  const service = h.service();
+  // runDispatched 事件 INSERT 即失败——复现「worker 已启动、事件永未落账」。
+  // 旧序（confirm 先行）此处残留 CONFIRMED 行＋无事件＝在飞门双漏（本缺陷）；
+  // 新序（事件先行）confirm 未执行，账本行留在扫描面。
+  // CREATE TRIGGER 不接受绑定参数：taskId 是本测试常量，内联拼接。
+  h.db.exec(
+    `CREATE TRIGGER inj_event_crash BEFORE INSERT ON events
+       WHEN NEW.type = 'experiment_run_dispatched' AND NEW.task_id = '${taskId}'
+       BEGIN SELECT RAISE(ABORT, 'injected-event-crash'); END`,
+  );
+  await assert.rejects(
+    service.dispatchRun('cap-c', { taskId, runId: 'run-crash', armId: 'variant-a' }),
+    /injected-event-crash/,
+  );
+  h.db.prepare('DROP TRIGGER inj_event_crash').run();
+
+  assert.equal(events(h, taskId, 'experiment_run_dispatched').length, 0, '事件未落账');
+  assert.equal(
+    String(h.db.prepare('SELECT status FROM operations WHERE request_id = ?').get(`experiment:${taskId}:run:run-crash:1`)?.status),
+    'IN_FLIGHT',
+    'confirm 在事件之后，未执行',
+  );
+  expectGovThrow(() => service.beginEvaluation('cap-e', taskId), 'E_REQUEST_INVALID', '在飞 run-crash');
+  assert.equal(workflowStatus(h, taskId), 'RUNNING', '拒绝不改工作流状态');
+});
+
 test('在飞清零门（DECIDED 双保险·启动账本面）：REPORT_REVIEW 下出现未终局启动账本行时终审接受被拒', async () => {
   const h = host();
   const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-decided-start-ledger' });

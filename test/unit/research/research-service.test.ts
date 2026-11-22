@@ -308,6 +308,89 @@ test('在飞来源重复派发幂等：不新起 worker、不增 attempt（codex
   );
 });
 
+// ---------------------------------------------------------------------------
+// 崩溃窗口封死（codex-loop 终验第二次复现，与实验侧同型同修）：worker 启动成功
+// 后 sourceDispatched 事件与账本 confirm 两步落账的顺序——事件先行。注错手段
+// 为库面触发器（真实路径驱动）：两写同步无 await，只有在语句层注错才能把进程
+// 退出的中间态钉进真实派发序列。
+// ---------------------------------------------------------------------------
+
+test('崩溃窗口（confirm 落账失败）：事件已落而账本留 IN_FLIGHT，重派幂等返回在飞派发、不起第二只 worker', async () => {
+  const h = host();
+  const { taskId } = await setupCollectingTask(h, { taskId: 'gt-research-confirm-crash' });
+  const service = h.service();
+  // 来源步骤账本的 confirm UPDATE 落账即失败——复现「sourceDispatched 事件已写、
+  // confirm 永未落地」的进程退出残留态。
+  h.db
+    .prepare(
+      `CREATE TRIGGER inj_src_confirm_crash BEFORE UPDATE ON operations
+         WHEN NEW.status = 'CONFIRMED' AND OLD.request_id LIKE 'research:%:source:%'
+         BEGIN SELECT RAISE(ABORT, 'injected-src-confirm-crash'); END`,
+    )
+    .run();
+  await assert.rejects(
+    service.dispatchSource('cap-c', { taskId, sourceId: 'src-crash' }),
+    /injected-src-confirm-crash/,
+  );
+  h.db.prepare('DROP TRIGGER inj_src_confirm_crash').run();
+
+  assert.equal(events(h, taskId, 'research_source_dispatched').length, 1, '事件先于 confirm 落账');
+  assert.equal(
+    String(h.db.prepare('SELECT status FROM operations WHERE request_id = ?').get(`research:${taskId}:source:src-crash:1`)?.status),
+    'IN_FLIGHT',
+    'confirm 失败后账本行保持未终局',
+  );
+  // 事件在账 ⇒ 幂等门判定在飞：重派返回该派发，不 attempt+1、不新起 worker。
+  const workerStartsBefore = h.orca.workerStartCalls.length;
+  const again = await service.dispatchSource('cap-c', { taskId, sourceId: 'src-crash' });
+  if (again.status !== 'DISPATCHED') {
+    assert.fail(`重派应幂等 DISPATCHED: ${String(again.status)}`);
+  }
+  assert.equal(again.replay, true);
+  assert.equal(
+    again.dispatchId,
+    String(events(h, taskId, 'research_source_dispatched')[0]?.['dispatchId']),
+  );
+  assert.equal(h.orca.workerStartCalls.length, workerStartsBefore, '不得新起采集 worker');
+  assert.equal(
+    h.db.prepare('SELECT COUNT(*) AS c FROM operations WHERE request_id = ?').get(`research:${taskId}:source:src-crash:2`)?.c,
+    0,
+    '不得新开 attempt=2 账本',
+  );
+});
+
+test('崩溃窗口（事件落账失败）：账本留 IN_FLIGHT 且事件不存在，重派撞 in_flight 账本被拒（fail-closed 不双跑）', async () => {
+  const h = host();
+  const { taskId } = await setupCollectingTask(h, { taskId: 'gt-research-event-crash' });
+  const service = h.service();
+  // sourceDispatched 事件 INSERT 即失败——旧序（confirm 先行）此处残留
+  // CONFIRMED 行＋无事件＝幂等门漏判，重派会 attempt+1 静默双跑（本缺陷）；
+  // 新序（事件先行）confirm 未执行，开放账本行使 beginOperation 拒绝同 attempt
+  // 新开（in_flight）——宁可拒绝转 operation-resume，不可双跑。
+  // CREATE TRIGGER 不接受绑定参数：taskId 是本测试常量，内联拼接。
+  h.db.exec(
+    `CREATE TRIGGER inj_src_event_crash BEFORE INSERT ON events
+       WHEN NEW.type = 'research_source_dispatched' AND NEW.task_id = '${taskId}'
+       BEGIN SELECT RAISE(ABORT, 'injected-src-event-crash'); END`,
+  );
+  await assert.rejects(
+    service.dispatchSource('cap-c', { taskId, sourceId: 'src-crash' }),
+    /injected-src-event-crash/,
+  );
+  h.db.prepare('DROP TRIGGER inj_src_event_crash').run();
+
+  assert.equal(events(h, taskId, 'research_source_dispatched').length, 0, '事件未落账');
+  assert.equal(
+    String(h.db.prepare('SELECT status FROM operations WHERE request_id = ?').get(`research:${taskId}:source:src-crash:1`)?.status),
+    'IN_FLIGHT',
+    'confirm 在事件之后，未执行',
+  );
+  const workerStartsBefore = h.orca.workerStartCalls.length;
+  await expectGovError(service.dispatchSource('cap-c', { taskId, sourceId: 'src-crash' }), 'E_REQUEST_INVALID', '非新开');
+  assert.equal(events(h, taskId, 'research_source_dispatched').length, 0, '不得落 dispatched');
+  assert.equal(h.orca.workerStartCalls.length, workerStartsBefore, '不得新起采集 worker');
+});
+
 test('stopSource 受理 PARKED：预算停车后仍可停掉在飞来源（照实验侧 Minor C 先例扩受理）', async () => {
   const h = host();
   const { taskId } = await setupCollectingTask(h, {
