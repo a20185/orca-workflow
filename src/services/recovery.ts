@@ -487,9 +487,10 @@ async function gatherExternalFacts(
 
   // dispatch 事实（research-source/experiment-run，P2.2）：不确定派发步骤的
   // 查明面。任务名下可能同时存在认领 worker、其他来源/运行的已人账派工与本
-  // 步骤的孤儿派工——按账本排除已人账派工（claim_worker_start 记认领尝试、
-  // research_source_dispatched / experiment_run_dispatched 记步骤成功），余集
-  // 即本步骤的候选：1 个可判 DONE 收养、0 个判 ABSENT、多个判 UNKNOWN。
+  // 步骤的孤儿派工——排除已人账派工（claim_worker_start 记认领尝试；
+  // research_source_dispatched / experiment_run_dispatched 事件须 join 到已
+  // 终结的步骤账本行才算入账，换序残留态的开放派工留候选），余集即本步骤的
+  // 候选：1 个可判 DONE 收养、0 个判 ABSENT、多个判 UNKNOWN。
   if (
     (linkage.category === 'research-source' || linkage.category === 'experiment-run') &&
     taskId !== null
@@ -503,9 +504,43 @@ async function gatherExternalFacts(
           .all(taskId, type);
         for (const row of rows) {
           try {
-            const dispatchId = (JSON.parse(String(row.payload_json)) as { dispatchId?: unknown }).dispatchId;
-            if (typeof dispatchId === 'string' && dispatchId.length > 0) {
-              accounted.add(dispatchId);
+            const payload = JSON.parse(String(row.payload_json)) as {
+              dispatchId?: unknown;
+              sourceId?: unknown;
+              runId?: unknown;
+              attempt?: unknown;
+            };
+            if (typeof payload.dispatchId !== 'string' || payload.dispatchId.length === 0) {
+              continue;
+            }
+            if (type === 'claim_worker_start') {
+              // 认领尝试事件是认领链自己的账面；其换序残留（事件已落、
+              // worker-start 账本行开放）由认领恢复面（claim-worker-start 类）
+              // 处置，不进本派发步骤的候选判定。
+              accounted.add(payload.dispatchId);
+              continue;
+            }
+            // dispatched 事件 join 步骤账本行：requestId 由事件携带的
+            // (sourceId|runId, attempt) 确定性重构（createSourceLedger/
+            // createRunLedger 同式）。只有 join 到已终结行（CONFIRMED/FAILED）
+            // 的派工才算已人账——「事件先落、confirm 后落」的换序残留态里
+            // （事件已存在＋账本行开放）派工的外部状态未知，必须留在候选集
+            // 由 workerList 实查决定 DONE/ABSENT；无差别计入会把本步骤的活
+            // worker 自身排除出候选，无其他孤儿时候选空 → 误判 ABSENT →
+            // mark-failed-retryable 对活 worker 错误结算（该路径不停 worker，
+            // 同 ID 重派即双启动）。行缺失/键不全同样留候选（fail-closed，
+            // 宁可多一次 UNKNOWN 转人工）。
+            const isResearch = type === 'research_source_dispatched';
+            const workerId = isResearch ? payload.sourceId : payload.runId;
+            if (typeof workerId !== 'string' || workerId.length === 0 || typeof payload.attempt !== 'number') {
+              continue;
+            }
+            const requestId = isResearch
+              ? `research:${taskId}:source:${workerId}:${payload.attempt}`
+              : `experiment:${taskId}:run:${workerId}:${payload.attempt}`;
+            const status = db.prepare('SELECT status FROM operations WHERE request_id = ?').get(requestId)?.status;
+            if (status === 'CONFIRMED' || status === 'FAILED') {
+              accounted.add(payload.dispatchId);
             }
           } catch {
             // 损坏行跳过：人账面以可解析账本为准（宁可多一次 UNKNOWN 转人工）。
