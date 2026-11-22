@@ -2,7 +2,7 @@
 
 - **依据**：`execution/phase-3.4-brief.md`（任务全文＋控制器三条补充约束）
 - **输入**：三个试点已入库的原始回执（`docs/pilots/research/`、`docs/pilots/experiment/`、`docs/pilots/engineering/`），不含手工转录数值
-- **确定性摘要**：`docs/evaluation/metrics-summary.json`（summaryId `metrics-p34-0e14b9432a827b26`，全部输入回执内容寻址；输入集含工程试点 legacy 通知处置台账，其 2a04ca9 续记后重新生成，指标值逐字段不变）
+- **确定性摘要**：`docs/evaluation/metrics-summary.json`（summaryId `metrics-p34-ee35bae20a96cdc9`，全部输入回执内容寻址；输入集含工程试点 legacy 通知处置台账（2a04ca9 续记）与 ADR-0001（2026-11-22 终批修正追加「逐字保持」范围收窄节），两次输入变动后均重新生成，指标值逐字段不变）
 - **重算方法**：`src/services/metrics.ts` 从原始回执机械重算全部指标；`test/unit/metrics/` 断言重算结果与落盘 JSON 逐字段一致，并与各试点落盘权威值（0153 summary、analysis-arm-slices.json、run-202611210452-final-summary.json、两段 *-raw.json 信封）逐位相符
 - **P3.2 结论口径**：一律采用终评更正后的权威表述（`receipts/run-202611210452-final-summary.json`，P3.4 唯一读取入口）——五指标无方向性差异；三个 p=0.0078125 是钉死口径在 W=0 全平局的机械输出，不是方向性证据；deepseek 时延 7/8 更快但不显著（p=0.0703125）；成本无差异（p=0.7265625）
 

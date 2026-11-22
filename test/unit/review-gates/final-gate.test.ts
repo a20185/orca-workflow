@@ -157,6 +157,67 @@ test('recordFinalReview 校验：medium/low 拒（无总审门）、非 APPROVED
   }
 });
 
+test('终批 2026-11-22：总审禁任扩至任务声明者与认领行认领者（历史/当前）；无关第三方放行', async () => {
+  const h = createGatesHost();
+  try {
+    const spec = engineeringV2Spec({ taskId: 'gt-final-identity', riskLevel: 'high', complexity: 'simple' });
+    const approved = await driveToApprovedV2(h, spec);
+    // 历史认领行：真实链路需认领释放/替换，此处以终态 RELEASED 认领行直载记录面
+    // （禁任读 claims.claimer_session 记录面，与认领状态无关——同 reviews.ts
+    // 评审者身份三拒口径）。
+    const now = new Date().toISOString();
+    h.db
+      .prepare(
+        "INSERT INTO claims (claim_id, task_id, claimer_session, status, created_at, updated_at) VALUES ('gcl-hist-identity', ?, 'cap-coord-hist', 'RELEASED', ?, ?)",
+      )
+      .run(approved.taskId, now, now);
+
+    // 声明者记 READY 被拒。
+    expectGovThrow(() => recordFinalReview(h.db, h.config, {
+          taskId: approved.taskId,
+          verdict: 'READY',
+          reviewer: 'cap-decl',
+          reportRef: 'r',
+        }), 'E_REQUEST_INVALID', '任务声明者相同');
+    // 历史认领者被拒。
+    expectGovThrow(() => recordFinalReview(h.db, h.config, {
+          taskId: approved.taskId,
+          verdict: 'READY',
+          reviewer: 'cap-coord-hist',
+          reportRef: 'r',
+        }), 'E_REQUEST_INVALID', '任务认领者相同');
+    // 当前认领者（同一认领行记录面）同样被拒。
+    expectGovThrow(() => recordFinalReview(h.db, h.config, {
+          taskId: approved.taskId,
+          verdict: 'READY',
+          reviewer: 'cap-coord',
+          reportRef: 'r',
+        }), 'E_REQUEST_INVALID', '任务认领者相同');
+
+    // 无关第三方放行：回执 independentOf 快照带声明者与认领者面（审计可核）。
+    const final = recordFinalReview(h.db, h.config, {
+      taskId: approved.taskId,
+      verdict: 'READY',
+      reviewer: 'final-rev-9',
+      reportRef: 'gov-test://final-identity',
+    });
+    assert.equal(final.verdict, 'READY');
+    const payload = h.db
+      .prepare('SELECT payload_json FROM events WHERE task_id = ? AND type = ? ORDER BY seq DESC LIMIT 1')
+      .get(approved.taskId, REVIEW_GATE_EVENT_TYPES.finalReview);
+    const independentOf = (
+      JSON.parse(String(payload?.payload_json)) as { independentOf?: Record<string, unknown> }
+    ).independentOf;
+    assert.equal(independentOf?.['declarer'], 'cap-decl');
+    assert.deepEqual(
+      (independentOf?.['claimers'] as string[]).slice().sort(),
+      ['cap-coord', 'cap-coord-hist'],
+    );
+  } finally {
+    h.dispose();
+  }
+});
+
 test('medium 与 complex+low：合并不设总审门（双闸门到实现评审为止；low 一次终审）', async () => {
   const h = createGatesHost();
   try {

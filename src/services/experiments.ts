@@ -432,6 +432,53 @@ function findInFlightRunAttempt(
   return inFlight;
 }
 
+/**
+ * 在飞清零门的扫描面：已成功派发、且既无现行 run-receipt 又未被 failed/stopped
+ * 结算的 runId 集合（用户终批 2026-11-22：缺考不进总分也不拦收尾→加在飞清零门）。
+ * 已停止/确定失败而无回执的运行是「缺考」——judge 分母按 P3.2 投影口径不计，
+ * 也不拦收尾；只有真正在飞（结果仍未落定）的运行阻止推进。
+ */
+function listInFlightRunIds(db: DatabaseSync, taskId: string): readonly string[] {
+  const rows = db
+    .prepare('SELECT payload_json FROM events WHERE task_id = ? AND type = ?')
+    .all(taskId, EXPERIMENT_EVENT_TYPES.runDispatched);
+  const dispatchedRunIds = new Set<string>();
+  for (const eventRow of rows) {
+    try {
+      const payload = JSON.parse(String(eventRow.payload_json)) as { runId?: unknown };
+      if (typeof payload.runId === 'string') {
+        dispatchedRunIds.add(payload.runId);
+      }
+    } catch {
+      // 损坏行跳过：以可解析账本为准。
+    }
+  }
+  const receiptRunIds = new Set(
+    listWorkflowEvidence(db, taskId)
+      .current.filter((row) => row.kind === 'run-receipt')
+      .map((row) => (row.record as { runId?: unknown }).runId)
+      .filter((runId): runId is string => typeof runId === 'string'),
+  );
+  const inFlight: string[] = [];
+  for (const runId of dispatchedRunIds) {
+    if (!receiptRunIds.has(runId) && findInFlightRunAttempt(db, taskId, runId) !== null) {
+      inFlight.push(runId);
+    }
+  }
+  return inFlight;
+}
+
+/** 在飞清零门：存在已派发未终局的运行即拒绝推进（不改任何状态）。 */
+function assertNoInFlightRuns(db: DatabaseSync, taskId: string, what: string): void {
+  const inFlight = listInFlightRunIds(db, taskId);
+  if (inFlight.length > 0) {
+    throw new GovError(
+      'E_REQUEST_INVALID',
+      `${what}存在已派发未终局的运行(在飞 ${inFlight.join(',')})：先 completeRun 落回执或 stopRun 结算后再推进: ${taskId}`,
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // 服务
 // ---------------------------------------------------------------------------
@@ -1007,6 +1054,12 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
 
   function beginEvaluation(session: string, taskId: string): WorkflowTransitionResult {
     requireExperimentTask(db, taskId);
+    // 在飞清零门（用户终批 2026-11-22：缺考不进总分也不拦收尾→加在飞清零门）：
+    // RUNNING→BENCHMARKING 是评测分母成形点，judge 分母保持 P3.2「投影运行总数」
+    // 口径不动——在飞运行的零清零由此推进门承载，而非改 judge 计数。
+    if (readWorkflowStatus(db, taskId).status === 'RUNNING') {
+      assertNoInFlightRuns(db, taskId, '进入基准评测前');
+    }
     return applyWorkflowTransition(db, taskId, 'advance', { actor: session });
   }
 
@@ -1130,6 +1183,15 @@ export function createExperimentService(deps: ExperimentServiceDeps): Experiment
     input: { readonly taskId: string; readonly verdict: 'accept' | 'reject' | 'rerun' | 'park' },
   ): WorkflowTransitionResult {
     requireExperimentTask(db, input.taskId);
+    // 在飞清零门（用户终批 2026-11-22）：进 DECIDED 是实验收尾点，与 beginEvaluation
+    // 同门双保险——正常路径在飞集已在 RUNNING→BENCHMARKING 清零，此处拦的是
+    // 任何账本漂移下的漏网（拒绝/重跑/挂起不设此门，重跑本就回 RUNNING 补运行）。
+    if (
+      input.verdict === 'accept' &&
+      readWorkflowStatus(db, input.taskId).status === 'REPORT_REVIEW'
+    ) {
+      assertNoInFlightRuns(db, input.taskId, '实验终审接受前');
+    }
     // 接受门槛（现行 run-receipt+metric+decision 证据）在 applyWorkflowTransition
     // 内裁决（P1.2 NOT_READY + 操作员豁免）；退回设计、预算内重跑与挂起走各自
     // 合法边。实验终态不经 MERGED、不调 confirmMerge。

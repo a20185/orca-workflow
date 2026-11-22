@@ -410,6 +410,28 @@ export function recordFinalReview(
       `独立总审身份与实现评审相同(${input.reviewer})，不可自我签核: ${input.taskId}`,
     );
   }
+  // 用户终批 2026-11-22（终批裁决 #9）：总审禁任扩至任务声明者与认领行记录的全部
+  // 认领者（claims.claimer_session 记录面，含历史认领与当前认领）——与 reviews.ts
+  // 评审者身份三拒（reviewerRejectionRule）同口径，任务相关身份不得自我签核。
+  const declaredSession =
+    db.prepare('SELECT declared_session FROM tasks WHERE task_id = ?').get(input.taskId)?.declared_session ?? null;
+  const declarer = declaredSession === null ? null : String(declaredSession);
+  const claimers = db
+    .prepare('SELECT claimer_session FROM claims WHERE task_id = ? AND claimer_session IS NOT NULL')
+    .all(input.taskId)
+    .map((row) => String(row.claimer_session));
+  if (declarer !== null && input.reviewer === declarer) {
+    throw new GovError(
+      'E_REQUEST_INVALID',
+      `独立总审身份与任务声明者相同(${input.reviewer})，不可自我签核: ${input.taskId}`,
+    );
+  }
+  if (claimers.includes(input.reviewer)) {
+    throw new GovError(
+      'E_REQUEST_INVALID',
+      `独立总审身份与任务认领者相同(${input.reviewer}，认领行记录的认领身份)，不可自我签核: ${input.taskId}`,
+    );
+  }
   const reviewedCommitId =
     db.prepare('SELECT reviewed_commit_id FROM tasks WHERE task_id = ?').get(input.taskId)?.reviewed_commit_id ?? null;
   const payload = {
@@ -417,7 +439,7 @@ export function recordFinalReview(
     reviewer: input.reviewer,
     reportRef: input.reportRef,
     reviewedCommitId: reviewedCommitId === null ? null : String(reviewedCommitId),
-    independentOf: { specReviewer, implReviewer },
+    independentOf: { specReviewer, implReviewer, declarer, claimers },
   };
   const json = JSON.stringify(payload);
   const recordedAt = new Date().toISOString();

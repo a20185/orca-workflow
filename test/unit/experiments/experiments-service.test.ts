@@ -866,3 +866,80 @@ test('Minor C：stopRun 受理 PARKED——预算停车后仍可停掉在飞 wor
   assert.equal(stoppedEvents[stoppedEvents.length - 1]?.['reason'], 'run_timeout');
   assert.equal(workflowStatus(h, taskId), 'PARKED', '已在 PARKED 时收口幂等（不重复迁移）');
 });
+
+// ---------------------------------------------------------------------------
+// 在飞清零门（用户终批 2026-11-22：缺考不进总分也不拦收尾→加在飞清零门）
+// ---------------------------------------------------------------------------
+
+test('在飞清零门：2 派仅 1 完成时 advance 进 BENCHMARKING 被拒；2/2 完成后放行', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-inflight-gate' });
+  const service = h.service();
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-settled', armId: 'baseline' });
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-flying', armId: 'variant-a' });
+  await service.completeRun('cap-e', {
+    taskId,
+    runId: 'run-settled',
+    summary: '已完成运行的回执',
+    outcome: 'completed',
+    bytes: 10,
+  });
+  expectGovThrow(() => service.beginEvaluation('cap-e', taskId), 'E_REQUEST_INVALID', '在飞 run-flying');
+  assert.equal(workflowStatus(h, taskId), 'RUNNING', '拒绝不改工作流状态');
+  // 第二个运行落回执后在飞清零：advance 放行。
+  await service.completeRun('cap-e', {
+    taskId,
+    runId: 'run-flying',
+    summary: '迟到运行的回执',
+    outcome: 'completed',
+    bytes: 10,
+  });
+  const advanced = await service.beginEvaluation('cap-e', taskId);
+  assert.equal(advanced.to, 'BENCHMARKING');
+});
+
+test('在飞清零门的缺考口径：已 stopRun 结算（无回执）的运行不拦收尾', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-absent-gate' });
+  const service = h.service();
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-b', armId: 'baseline' });
+  await service.completeRun('cap-e', { taskId, runId: 'run-b', summary: '回执', outcome: 'completed', bytes: 10 });
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-stalled', armId: 'variant-a' });
+  // 卡住运行被停止：无 run-receipt（缺考，不进 judge 分母），也不拦收尾。
+  await service.stopRun('cap-op', { taskId, runId: 'run-stalled', reason: 'run_stalled' });
+  await service.resumeExperiment('cap-op', taskId);
+  await service.beginRuns('cap-op', taskId);
+  const advanced = await service.beginEvaluation('cap-e', taskId);
+  assert.equal(advanced.to, 'BENCHMARKING', '缺考运行不拦推进');
+});
+
+test('在飞清零门（DECIDED 双保险）：REPORT_REVIEW 下出现账外在飞派发时终审接受被拒，reject 不受此门', async () => {
+  const h = host();
+  const { taskId } = await setupRunningTask(h, { taskId: 'gt-experiment-decided-gate' });
+  const service = h.service();
+  await service.dispatchRun('cap-c', { taskId, runId: 'run-b', armId: 'baseline' });
+  await service.completeRun('cap-e', { taskId, runId: 'run-b', summary: '回执', outcome: 'completed', bytes: 10 });
+  await service.beginEvaluation('cap-e', taskId);
+  await service.evaluateRuns('cap-judge', { taskId });
+  await service.recordDecision('cap-e', taskId, { outcome: 'reject', rationale: '无增益' });
+  await service.submitForReportReview('cap-e', taskId);
+  assert.equal(workflowStatus(h, taskId), 'REPORT_REVIEW');
+  // 正常路径在飞集已在 RUNNING→BENCHMARKING 清零，此门拦的是账本漂移漏网——
+  // 以派发事件行手术直达（与 final-gate 绑定漂移例同口径的库面手术）。
+  const phantom = JSON.stringify({ runId: 'run-phantom', armId: 'variant-a', dispatchId: 'disp-phantom', attempt: 1 });
+  h.db
+    .prepare(
+      'INSERT INTO events (task_id, type, actor, payload_json, payload_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    .run(taskId, 'experiment_run_dispatched', 'cap-c', phantom, '0'.repeat(64), new Date().toISOString());
+
+  expectGovThrow(
+    () => service.concludeReportReview('cap-r', { taskId, verdict: 'accept' }),
+    'E_REQUEST_INVALID',
+    '在飞 run-phantom',
+  );
+  assert.equal(workflowStatus(h, taskId), 'REPORT_REVIEW', '拒绝不改工作流状态');
+  // 退回不受此门（review_reject 回 DESIGN_REVIEW 是合法出路）。
+  const rejected = await service.concludeReportReview('cap-r', { taskId, verdict: 'reject' });
+  assert.equal(rejected.to, 'DESIGN_REVIEW');
+});

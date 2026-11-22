@@ -84,6 +84,27 @@ export function assertReplayManifestMatches(
   );
 }
 
+/**
+ * 最近一次评审退回的 reasonClass（reject 事件载荷为真源；查询面与 reviews.ts
+ * reviewRequest 取最近退回结论同口径——ORDER BY seq DESC 取最新一条）。无退回
+ * 记录或载荷不可解析时 null：调用方按「非 code」处理（本门只收窄 code 类，
+ * target_moved 等无退回记录入 CHANGES_REQUESTED 的路径不受影响）。
+ */
+function lastRejectReasonClass(db: DatabaseSync, taskId: string): string | null {
+  const row = db
+    .prepare('SELECT payload_json FROM events WHERE task_id = ? AND type = ? ORDER BY seq DESC LIMIT 1')
+    .get(taskId, 'reject');
+  if (row === undefined) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(String(row.payload_json)) as { reasonClass?: unknown };
+    return typeof payload.reasonClass === 'string' ? payload.reasonClass : null;
+  } catch {
+    return null;
+  }
+}
+
 export function recordTaskEvent(
   db: DatabaseSync,
   taskId: string,
@@ -396,6 +417,16 @@ export function createSubmissionService(deps: SubmissionServiceDeps): Submission
       );
       const submissionId = String(existing.submission_id);
       const current = String(task.status);
+      // 用户终批 2026-11-22：ADR-0001『逐字保持』范围收窄为非代码退回——code 类
+      // 退回后同 commit 同 manifest 重放拒绝（代码缺陷需新 commit/新 manifest 修正
+      // 后重提，不得原样重入评审）；evidence/process 材料/流程类退回保留发现 P
+      // 的补迁移放行。只在 CHANGES_REQUESTED 下裁决；无退回记录按非 code 放行。
+      if (current === 'CHANGES_REQUESTED' && lastRejectReasonClass(db, input.taskId) === 'code') {
+        throw new GovError(
+          'E_REQUEST_INVALID',
+          `code 类退回不接受同 commit 同 manifest 重放(需新 commit/新 manifest 修正后重提): ${input.taskId}`,
+        );
+      }
       if (current === 'ACTIVE' || current === 'CHANGES_REQUESTED') {
         applyTaskTransition(db, input.taskId, 'submit', {
           actor: input.session,

@@ -36,7 +36,11 @@ import {
 const SESSION = 'cap-exec-1';
 
 /** 首提后走一轮退回：建评审 → 接受 → changes_requested，任务落到 CHANGES_REQUESTED。 */
-async function driveToChangesRequested(h: ReviewHost, task: { readonly taskId: string }): Promise<void> {
+async function driveToChangesRequested(
+  h: ReviewHost,
+  task: { readonly taskId: string },
+  reasonClass: 'code' | 'evidence' | 'process' = 'code',
+): Promise<void> {
   const reviews = makeReviewService(h);
   const session = await reviews.onMergeReady({ taskId: task.taskId, session: 'gov-poll' });
   await reviews.reviewAccept({
@@ -52,7 +56,7 @@ async function driveToChangesRequested(h: ReviewHost, task: { readonly taskId: s
     session: session.reviewerCapabilityId ?? 'reviewer',
     payload: {
       verdict: 'changes_requested',
-      reasonClass: 'code',
+      reasonClass,
       findings: [{ severity: 'medium', note: '首轮回退', disposition: 'OPEN' }],
       evidence: [{ criterionId: 'cmd-1', exitCode: 1 }],
       reportRef: 'gov-test://reject-drift',
@@ -330,7 +334,9 @@ test('submit 重放清单一致门（同 manifest）：前置重放分支放行�
     if (!isSubmitAccepted(first)) {
       throw new Error(`submit 应被受理: ${JSON.stringify(first)}`);
     }
-    await driveToChangesRequested(h, task);
+    // 用户终批 2026-11-22：ADR-0001『逐字保持』范围收窄为非代码退回——本例退回
+    // 类取 evidence（材料类），同 manifest 重放照旧放行；code 类见下例拒绝钉。
+    await driveToChangesRequested(h, task, 'evidence');
 
     // 同 claim+commit、同 manifest：守卫放行，发现 P 的补迁移语义原样生效。
     const replay = await service.submit({
@@ -449,10 +455,10 @@ test('重放清单守卫单测：同哈希放行 / 异哈希 E_REQUEST_INVALID �
   }
 });
 
-test('发现 P：CHANGES_REQUESTED 下重交同 commit——重放补跑 submit 迁移，回执与终态一致，评审回路可再入', async () => {
+test('终批 2026-11-22：code 类退回后同 commit 同 manifest 重放被拒（需新 commit/新 manifest）', async () => {
   const h = createReviewHost();
   try {
-    const task = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-unit-replay-reject' }));
+    const task = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-unit-replay-code' }));
     const service = makeSubmissionService(h);
     const first = await service.submit({
       taskId: task.taskId,
@@ -464,7 +470,7 @@ test('发现 P：CHANGES_REQUESTED 下重交同 commit——重放补跑 submit 
     if (!isSubmitAccepted(first)) {
       throw new Error(`submit 应被受理: ${JSON.stringify(first)}`);
     }
-    // 首轮评审退回（P0.4 rev3f/rev4 场景）：任务 → CHANGES_REQUESTED。
+    // 首轮评审退回（code 类，P0.4 rev3f/rev4 场景）：任务 → CHANGES_REQUESTED。
     const reviews = makeReviewService(h);
     const session = await reviews.onMergeReady({ taskId: task.taskId, session: 'gov-poll' });
     await reviews.reviewAccept({
@@ -481,6 +487,90 @@ test('发现 P：CHANGES_REQUESTED 下重交同 commit——重放补跑 submit 
       payload: {
         verdict: 'changes_requested',
         reasonClass: 'code',
+        findings: [{ severity: 'medium', note: '首轮回退', disposition: 'OPEN' }],
+        evidence: [{ criterionId: 'cmd-1', exitCode: 1 }],
+        reportRef: 'gov-test://reject-1',
+      },
+    });
+    assert.equal(taskStatus(h, task.taskId), 'CHANGES_REQUESTED');
+    const baselineSubmitEvents = Number(
+      h.db.prepare('SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = ?').get(task.taskId, 'submit')?.c,
+    );
+
+    // 用户终批 2026-11-22：ADR-0001『逐字保持』范围收窄为非代码退回——code 类
+    // 退回不接受同 commit 同 manifest 原样重入评审。
+    await expectGovError(
+      service.submit({
+        taskId: task.taskId,
+        claimId: task.claimId,
+        tokenClaimId: task.claimId,
+        session: SESSION,
+        evidenceManifest: defaultManifest(),
+      }),
+      'E_REQUEST_INVALID',
+      'code 类退回',
+    );
+    assert.equal(taskStatus(h, task.taskId), 'CHANGES_REQUESTED', '拒绝不改任务状态');
+    assert.equal(
+      Number(h.db.prepare('SELECT COUNT(*) AS c FROM events WHERE task_id = ? AND type = ?').get(task.taskId, 'submit')?.c),
+      baselineSubmitEvents,
+      '拒绝不得写入重放 submit 事件',
+    );
+
+    // 拒绝不是死路：新 commit 重提走首提路径，回路可再入。
+    h.jj.advanceHead(task.devWsPath, SECOND_COMMIT);
+    const renewed = await service.submit({
+      taskId: task.taskId,
+      claimId: task.claimId,
+      tokenClaimId: task.claimId,
+      session: SESSION,
+      evidenceManifest: defaultManifest(),
+    });
+    if (!isSubmitAccepted(renewed)) {
+      throw new Error(`新 commit 重提应受理: ${JSON.stringify(renewed)}`);
+    }
+    assert.equal(renewed.idempotentReplay, false);
+    assert.equal(renewed.commitId, SECOND_COMMIT);
+    assert.equal(taskStatus(h, task.taskId), 'REVIEW_REQUESTED');
+    const round2 = await reviews.onMergeReady({ taskId: task.taskId, session: 'gov-poll' });
+    assert.equal(round2.idempotentReplay, false, '新提交的评审真实建立');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('发现 P（非 code 退回逐字保持）：evidence 类退回下重交同 commit——重放补跑 submit 迁移，回执与终态一致，评审回路可再入', async () => {
+  const h = createReviewHost();
+  try {
+    const task = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-unit-replay-reject' }));
+    const service = makeSubmissionService(h);
+    const first = await service.submit({
+      taskId: task.taskId,
+      claimId: task.claimId,
+      tokenClaimId: task.claimId,
+      session: SESSION,
+      evidenceManifest: defaultManifest(),
+    });
+    if (!isSubmitAccepted(first)) {
+      throw new Error(`submit 应被受理: ${JSON.stringify(first)}`);
+    }
+    // 首轮评审退回（evidence 类材料退回）：任务 → CHANGES_REQUESTED。
+    const reviews = makeReviewService(h);
+    const session = await reviews.onMergeReady({ taskId: task.taskId, session: 'gov-poll' });
+    await reviews.reviewAccept({
+      taskId: task.taskId,
+      reviewId: session.reviewId,
+      tokenReviewId: session.reviewId,
+      session: session.reviewerCapabilityId ?? 'reviewer',
+    });
+    await reviews.reviewSubmit({
+      taskId: task.taskId,
+      reviewId: session.reviewId,
+      tokenReviewId: session.reviewId,
+      session: session.reviewerCapabilityId ?? 'reviewer',
+      payload: {
+        verdict: 'changes_requested',
+        reasonClass: 'evidence',
         findings: [{ severity: 'medium', note: '首轮回退', disposition: 'OPEN' }],
         evidence: [{ criterionId: 'cmd-1', exitCode: 1 }],
         reportRef: 'gov-test://reject-1',

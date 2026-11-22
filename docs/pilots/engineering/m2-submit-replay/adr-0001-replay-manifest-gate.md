@@ -101,3 +101,19 @@ revert T2 实现提交与 T3 测试提交（若同提交则单提交 revert）�
 （决定节 raced 时序承诺降级为漂移显形、验收 3 拆分口径、raced SELECT
 增补列）；越界扫描 5 点中第 1、5 点为最高风险，已分别写入 T2 锚点钉
 与 T4 评审核验点。回执原件：`receipts/kimi-spec-20261121-result.md`。
+
+## 终批修正（用户终批 2026-11-22，追加登记——上文历史正文不改）
+
+**ADR-0001『逐字保持』的范围收窄为非代码退回。**同 commit 同 manifest
+重放且任务当前态为 CHANGES_REQUESTED 时，按最近一次评审退回的
+reasonClass 分流（reject 事件载荷为真源，查询面与 reviews.ts
+reviewRequest 同口径）：
+
+- `code`（代码缺陷类）：重放拒绝（`E_REQUEST_INVALID`，message 注明需
+  新 commit/新 manifest 修正后重提）——代码缺陷必须以新版本重提，不得
+  原样重入评审；
+- `evidence` / `process`（材料/流程类）与无退回记录（如 target_moved
+  入 CHANGES_REQUESTED）：保留发现 P 的补迁移放行，重放语义逐字保持。
+
+manifest 一致性守卫本身（哈希比对、失败关闭、两分支时序承诺）不受此
+修正影响，仍在重放入口最前。
