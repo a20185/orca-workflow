@@ -691,3 +691,421 @@ test('research-source 换序残留态：workerList 确无该派工 → 仍判 AB
   assert.equal(failed[0]?.['sourceId'], 'src-swap');
   assert.equal(failed[0]?.['attempt'], 1);
 });
+
+// ---------------------------------------------------------------------------
+// 操作级归属过滤（codex-loop 终验第四次 HIGH N1，experiment/research 双侧）：
+// dab30f0 收窄 accounted 后，开放账本的派工全留在任务级候选集——verify B 时
+// 他操作 A 的活 worker 成唯一候选 → 误判 DONE → confirm-done 把 A 的 dispatch
+// 登记到 B；再 verify A 时该 dispatch 经 B 的新事件＋终结账本进 accounted →
+// A 误判 ABSENT → mark-failed-retryable 对 A 的活 worker 错误结算（不停
+// worker）。候选必须按归属键过滤：他操作的派工（哪怕开放账本）不进本操作
+// 候选；claim_worker_start 维持无条件入账；无归属断言的派工留候选（fail-
+// closed）。
+// ---------------------------------------------------------------------------
+
+/** 他操作派工的开放账面（事件＋IN_FLIGHT 账本行）：N1 的核心现场——旧代码
+ * 里它不进 accounted（行未终结），却留在本操作候选集。 */
+function seedOpenLedgerDispatch(
+  h: ExperimentHost,
+  taskId: string,
+  input: { readonly flow: 'research' | 'experiment'; readonly workerId: string; readonly dispatchId: string },
+): void {
+  const kind = input.flow === 'research' ? 'source' : 'run';
+  h.db
+    .prepare(
+      "INSERT INTO events (task_id, type, actor, payload_json, payload_hash, created_at) VALUES (?, ?, 'cap-c', ?, 'x', ?)",
+    )
+    .run(
+      taskId,
+      input.flow === 'research' ? 'research_source_dispatched' : 'experiment_run_dispatched',
+      JSON.stringify({
+        ...(input.flow === 'research' ? { sourceId: input.workerId } : { runId: input.workerId }),
+        dispatchId: input.dispatchId,
+        attempt: 1,
+      }),
+      new Date().toISOString(),
+    );
+  const seededAt = new Date().toISOString();
+  h.db
+    .prepare(
+      `INSERT INTO operations
+         (operation_id, request_id, request_hash, kind, status, current_step, external_refs_json, receipt_json, error_code, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'IN_FLIGHT', 'run-start', NULL, NULL, NULL, ?, ?)`,
+    )
+    .run(
+      `gop_open_${input.dispatchId}`,
+      `${input.flow}:${taskId}:${kind}:${input.workerId}:1`,
+      '0'.repeat(64),
+      input.flow === 'research' ? 'research-source' : 'experiment-run',
+      seededAt,
+      seededAt,
+    );
+}
+
+/**
+ * N1 双操作现场：操作 A 派发成功但 confirm 崩（事件＋开放账本＋外部 worker
+ * 活）；操作 B 派发挂起（UNCERTAIN＋外部无 worker）。旧代码在此现场把 A 的
+ * worker 误收养给 B。
+ */
+async function crashConfirmThenHangExperimentRun(h: ExperimentHost): Promise<{
+  taskId: string;
+  requestA: string;
+  requestB: string;
+  liveDispatchA: string;
+}> {
+  const service = h.service();
+  const taskId = 'gt-recovery-experiment-n1';
+  const liveDispatchA = 'disp-live-run-n1';
+  const spec = experimentSpec(h.root, { artifactRoot: h.artifactRoot, taskId });
+  await service.declareExperiment({ spec, session: 'cap-d' });
+  // script[0]=认领 worker；script[1]=A 派发（ready 后 confirm 崩）；script[2]=B 派发挂起。
+  h.orca.script.push({ kind: 'ready' }, { kind: 'ready', dispatchId: liveDispatchA }, { kind: 'hang' });
+  await service.claimExperiment('cap-c', { taskId });
+  await service.lockDesign('cap-c', taskId, validDesign());
+  await service.beginRuns('cap-c', taskId);
+  await crashOnConfirm(h, 'experiment:%:run:%', () =>
+    service.dispatchRun('cap-c', { taskId, runId: 'run-live', armId: 'baseline' }),
+  );
+  const requestA = `experiment:${taskId}:run:run-live:1`;
+  assertSwapResidue(h, taskId, 'experiment_run_dispatched', requestA, liveDispatchA);
+  const parked = await service.dispatchRun('cap-c', { taskId, runId: 'run-timedout', armId: 'variant-a' });
+  assert.equal(parked.status, 'PARKED', '挂起运行应停车');
+  const requestB = `experiment:${taskId}:run:run-timedout:1`;
+  assert.equal(operationStatus(h.db, requestB), 'UNCERTAIN');
+  return { taskId, requestA, requestB, liveDispatchA };
+}
+
+async function crashConfirmThenHangResearchSource(h: ExperimentHost): Promise<{
+  taskId: string;
+  requestA: string;
+  requestB: string;
+  liveDispatchA: string;
+}> {
+  const service = createResearchService({
+    db: h.db,
+    config: h.config,
+    orca: h.orca,
+    jj: h.deps.jj,
+    env: h.deps.env,
+    stepTimeoutMs: h.deps.stepTimeoutMs,
+    now: () => new Date(h.clock.nowMs),
+  });
+  const taskId = 'gt-recovery-research-n1';
+  const liveDispatchA = 'disp-live-src-n1';
+  const spec = researchSpec(h.root, { artifactRoot: h.artifactRoot, taskId });
+  await service.declareResearch({ spec, session: 'cap-d' });
+  h.orca.script.push({ kind: 'ready' }, { kind: 'ready', dispatchId: liveDispatchA }, { kind: 'hang' });
+  await service.claimResearch('cap-c', { taskId });
+  await crashOnConfirm(h, 'research:%:source:%', () =>
+    service.dispatchSource('cap-c', { taskId, sourceId: 'src-live' }),
+  );
+  const requestA = `research:${taskId}:source:src-live:1`;
+  assertSwapResidue(h, taskId, 'research_source_dispatched', requestA, liveDispatchA);
+  const parked = await service.dispatchSource('cap-c', { taskId, sourceId: 'src-timedout' });
+  assert.equal(parked.status, 'PARKED', '挂起来源应停车');
+  const requestB = `research:${taskId}:source:src-timedout:1`;
+  assert.equal(operationStatus(h.db, requestB), 'UNCERTAIN');
+  return { taskId, requestA, requestB, liveDispatchA };
+}
+
+/** 派工事件载荷里本操作键名下的 worker 标识（run→runId / source→sourceId）。 */
+function dispatchedOwners(
+  h: ExperimentHost,
+  taskId: string,
+  flow: 'research' | 'experiment',
+  dispatchId: string,
+): string[] {
+  const rows = h.db
+    .prepare('SELECT payload_json FROM events WHERE task_id = ? AND type = ?')
+    .all(taskId, flow === 'research' ? 'research_source_dispatched' : 'experiment_run_dispatched')
+    .map((row) => JSON.parse(String(row.payload_json)) as Record<string, unknown>);
+  return rows
+    .filter((payload) => payload['dispatchId'] === dispatchId)
+    .map((payload) => String(payload[flow === 'research' ? 'sourceId' : 'runId']))
+    .sort();
+}
+
+// -- ① 跨操作场景：A 活＋B 超时 ----------------------------------------------
+
+test('experiment-run N1：A 活＋B 超时——verify B 判 ABSENT 不收养 A 的 worker，verify A 正常 DONE 收尾', async () => {
+  const h = host();
+  const { taskId, requestA, requestB, liveDispatchA } = await crashConfirmThenHangExperimentRun(h);
+  const rec = recovery(h);
+  const opA = operationIdOf(h.db, requestA);
+  const opB = operationIdOf(h.db, requestB);
+  // 外部事实：认领 worker＋A 的活 worker；B 无 worker。
+  setListedWorkers(h, taskId, [
+    { dispatchId: claimDispatchId(h, taskId), state: 'running' },
+    { dispatchId: liveDispatchA, state: 'ready' },
+  ]);
+
+  // verify B：A 的 worker 归属 A（开放账本也是他操作），不进 B 的候选 → ABSENT。
+  const verifiedB = asVerification(
+    await rec.operationResume({ operationId: opB, action: 'verify-external', session: 'cap-op' }),
+  );
+  assert.equal(verifiedB.classification, 'EXTERNAL_ABSENT', verifiedB.reason);
+  assert.deepEqual(
+    (verifiedB.facts.dispatch?.dispatches ?? []).map((d) => d.dispatchId),
+    [],
+    'B 的候选集不得含 A 的活 worker',
+  );
+  // DONE 之外的结论不可 confirm-done：误收养入口关死。
+  await expectGovError(
+    rec.operationResume({ operationId: opB, action: 'confirm-done', session: 'cap-op', verificationRef: verifiedB.verificationId }),
+    'E_RECOVERY_UNVERIFIED',
+    '不可 confirm-done',
+  );
+  // B 外部确无 worker：ABSENT → mark-failed-retryable 是合法处置。
+  const markedB = asDisposition(
+    await rec.operationResume({ operationId: opB, action: 'mark-failed-retryable', session: 'cap-op', verificationRef: verifiedB.verificationId }),
+  );
+  assert.equal((markedB.summary as { disposition?: string }).disposition, 'failed-retryable');
+  assert.equal(operationStatus(h.db, requestB), 'FAILED');
+
+  // verify A：归属断言含本键 → 活 worker 留候选 → DONE → confirm-done 收养收尾。
+  const verifiedA = asVerification(
+    await rec.operationResume({ operationId: opA, action: 'verify-external', session: 'cap-op' }),
+  );
+  assert.equal(verifiedA.classification, 'EXTERNAL_DONE', verifiedA.reason);
+  assert.ok(verifiedA.reason.includes(liveDispatchA));
+  const confirmedA = asDisposition(
+    await rec.operationResume({ operationId: opA, action: 'confirm-done', session: 'cap-op', verificationRef: verifiedA.verificationId }),
+  );
+  const summaryA = confirmedA.summary as { dispatchId?: string; adopted?: boolean };
+  assert.equal(summaryA.dispatchId, liveDispatchA);
+  assert.equal(summaryA.adopted, true);
+  assert.equal(operationStatus(h.db, requestA), 'CONFIRMED', 'A 的 verify/confirm 收尾不受 B 结算影响');
+  // 全链零跨操作收养：A 的 dispatch 只被登记到 A 的 runId 名下。
+  assert.deepEqual(dispatchedOwners(h, taskId, 'experiment', liveDispatchA), ['run-live', 'run-live']);
+  assert.equal(eventCount(h, taskId, 'experiment_run_failed'), 1, '仅 B 的 ABSENT 结算落一条失败事件');
+});
+
+test('research-source N1：A 活＋B 超时——verify B 判 ABSENT 不收养 A 的 worker，verify A 正常 DONE 收尾', async () => {
+  const h = host();
+  const { taskId, requestA, requestB, liveDispatchA } = await crashConfirmThenHangResearchSource(h);
+  const rec = recovery(h);
+  const opA = operationIdOf(h.db, requestA);
+  const opB = operationIdOf(h.db, requestB);
+  setListedWorkers(h, taskId, [
+    { dispatchId: claimDispatchId(h, taskId), state: 'running' },
+    { dispatchId: liveDispatchA, state: 'ready' },
+  ]);
+  const verifiedB = asVerification(
+    await rec.operationResume({ operationId: opB, action: 'verify-external', session: 'cap-op' }),
+  );
+  assert.equal(verifiedB.classification, 'EXTERNAL_ABSENT', verifiedB.reason);
+  assert.deepEqual(
+    (verifiedB.facts.dispatch?.dispatches ?? []).map((d) => d.dispatchId),
+    [],
+    'B 的候选集不得含 A 的活 worker',
+  );
+  await expectGovError(
+    rec.operationResume({ operationId: opB, action: 'confirm-done', session: 'cap-op', verificationRef: verifiedB.verificationId }),
+    'E_RECOVERY_UNVERIFIED',
+    '不可 confirm-done',
+  );
+  const markedB = asDisposition(
+    await rec.operationResume({ operationId: opB, action: 'mark-failed-retryable', session: 'cap-op', verificationRef: verifiedB.verificationId }),
+  );
+  assert.equal((markedB.summary as { disposition?: string }).disposition, 'failed-retryable');
+  assert.equal(operationStatus(h.db, requestB), 'FAILED');
+
+  const verifiedA = asVerification(
+    await rec.operationResume({ operationId: opA, action: 'verify-external', session: 'cap-op' }),
+  );
+  assert.equal(verifiedA.classification, 'EXTERNAL_DONE', verifiedA.reason);
+  const confirmedA = asDisposition(
+    await rec.operationResume({ operationId: opA, action: 'confirm-done', session: 'cap-op', verificationRef: verifiedA.verificationId }),
+  );
+  const summaryA = confirmedA.summary as { dispatchId?: string; adopted?: boolean };
+  assert.equal(summaryA.dispatchId, liveDispatchA);
+  assert.equal(summaryA.adopted, true);
+  assert.equal(operationStatus(h.db, requestA), 'CONFIRMED', 'A 的 verify/confirm 收尾不受 B 结算影响');
+  assert.deepEqual(dispatchedOwners(h, taskId, 'research', liveDispatchA), ['src-live', 'src-live']);
+  assert.equal(eventCount(h, taskId, 'research_source_failed'), 1, '仅 B 的 ABSENT 结算落一条失败事件');
+});
+
+// -- ② 同操作正确收养面：他操作开放账本派工在场也不误伤 ------------------------
+
+test('experiment-run 归属过滤不误伤：他操作开放账本派工在场，本操作活 worker 仍唯一候选 → DONE 收养', async () => {
+  const h = host();
+  const { taskId, requestId, liveDispatch } = await crashConfirmExperimentRun(h);
+  const rec = recovery(h);
+  const operationId = operationIdOf(h.db, requestId);
+  // 另一运行的开放账本派工（事件＋IN_FLIGHT 行，无 confirm）＋本步骤残留态活
+  // worker 同场：只有归属本操作的后者进候选。
+  seedOpenLedgerDispatch(h, taskId, { flow: 'experiment', workerId: 'run-other-open', dispatchId: 'disp-other-open' });
+  setListedWorkers(h, taskId, [
+    { dispatchId: claimDispatchId(h, taskId), state: 'running' },
+    { dispatchId: 'disp-other-open', state: 'ready' },
+    { dispatchId: liveDispatch, state: 'ready' },
+  ]);
+  const verified = asVerification(
+    await rec.operationResume({ operationId, action: 'verify-external', session: 'cap-op' }),
+  );
+  assert.equal(verified.classification, 'EXTERNAL_DONE', verified.reason);
+  assert.deepEqual(
+    (verified.facts.dispatch?.dispatches ?? []).map((d) => d.dispatchId),
+    [liveDispatch],
+    '开放账本的他操作派工不进候选，本操作活 worker 唯一',
+  );
+  const confirmed = asDisposition(
+    await rec.operationResume({ operationId, action: 'confirm-done', session: 'cap-op', verificationRef: verified.verificationId }),
+  );
+  const summary = confirmed.summary as { dispatchId?: string; adopted?: boolean };
+  assert.equal(summary.dispatchId, liveDispatch);
+  assert.equal(summary.adopted, true);
+  assert.equal(operationStatus(h.db, requestId), 'CONFIRMED', 'confirm-done 正确收尾');
+  assert.deepEqual(
+    dispatchedOwners(h, taskId, 'experiment', 'disp-other-open'),
+    ['run-other-open'],
+    '他操作开放账本派工不被登记到本操作名下',
+  );
+});
+
+test('research-source 归属过滤不误伤：他操作开放账本派工在场，本操作活 worker 仍唯一候选 → DONE 收养', async () => {
+  const h = host();
+  const { taskId, requestId, liveDispatch } = await crashConfirmResearchSource(h);
+  const rec = recovery(h);
+  const operationId = operationIdOf(h.db, requestId);
+  seedOpenLedgerDispatch(h, taskId, { flow: 'research', workerId: 'src-other-open', dispatchId: 'disp-src-other-open' });
+  setListedWorkers(h, taskId, [
+    { dispatchId: claimDispatchId(h, taskId), state: 'running' },
+    { dispatchId: 'disp-src-other-open', state: 'ready' },
+    { dispatchId: liveDispatch, state: 'ready' },
+  ]);
+  const verified = asVerification(
+    await rec.operationResume({ operationId, action: 'verify-external', session: 'cap-op' }),
+  );
+  assert.equal(verified.classification, 'EXTERNAL_DONE', verified.reason);
+  assert.deepEqual(
+    (verified.facts.dispatch?.dispatches ?? []).map((d) => d.dispatchId),
+    [liveDispatch],
+    '开放账本的他操作派工不进候选，本操作活 worker 唯一',
+  );
+  const confirmed = asDisposition(
+    await rec.operationResume({ operationId, action: 'confirm-done', session: 'cap-op', verificationRef: verified.verificationId }),
+  );
+  const summary = confirmed.summary as { dispatchId?: string; adopted?: boolean };
+  assert.equal(summary.dispatchId, liveDispatch);
+  assert.equal(summary.adopted, true);
+  assert.equal(operationStatus(h.db, requestId), 'CONFIRMED', 'confirm-done 正确收尾');
+  assert.deepEqual(
+    dispatchedOwners(h, taskId, 'research', 'disp-src-other-open'),
+    ['src-other-open'],
+    '他操作开放账本派工不被登记到本操作名下',
+  );
+});
+
+// -- ③ N1 全链回归：修复前误收养残留（B 的 adopted 事件＋终结账本）下 A 不再
+//    被误判 ABSENT 置 FAILED ---------------------------------------------------
+
+/** 直接落库修复前 confirm-done 的误收养残留：B 名下的 adopted dispatched 事件
+ * ＋B 账本行 CONFIRMED（新代码下该状态不可达，用于钉旧链终点不再级联）。 */
+function seedForeignAdoptionResidue(
+  h: ExperimentHost,
+  taskId: string,
+  input: {
+    readonly flow: 'research' | 'experiment';
+    readonly foreignWorkerId: string;
+    readonly foreignRequestId: string;
+    readonly dispatchId: string;
+  },
+): void {
+  h.db
+    .prepare(
+      "INSERT INTO events (task_id, type, actor, payload_json, payload_hash, created_at) VALUES (?, ?, 'cap-op', ?, 'x', ?)",
+    )
+    .run(
+      taskId,
+      input.flow === 'research' ? 'research_source_dispatched' : 'experiment_run_dispatched',
+      JSON.stringify({
+        ...(input.flow === 'research' ? { sourceId: input.foreignWorkerId } : { runId: input.foreignWorkerId }),
+        dispatchId: input.dispatchId,
+        attempt: 1,
+        state: 'ready',
+        adopted: true,
+        recoveredOperationId: operationIdOf(h.db, input.foreignRequestId),
+      }),
+      new Date().toISOString(),
+    );
+  h.db
+    .prepare(`UPDATE operations SET status = 'CONFIRMED', current_step = 'recovered:confirm-done', updated_at = ? WHERE request_id = ?`)
+    .run(new Date().toISOString(), input.foreignRequestId);
+}
+
+test('experiment-run N1 全链：误收养残留现场 verify A 仍判 DONE，ABSENT 置 FAILED 不可达', async () => {
+  const h = host();
+  const { taskId, requestA, requestB, liveDispatchA } = await crashConfirmThenHangExperimentRun(h);
+  const rec = recovery(h);
+  const opA = operationIdOf(h.db, requestA);
+  // 修复前 confirm-done 的误收养残留：A 的 dispatch 被登记到 B 名下＋B 终结。
+  seedForeignAdoptionResidue(h, taskId, {
+    flow: 'experiment',
+    foreignWorkerId: 'run-timedout',
+    foreignRequestId: requestB,
+    dispatchId: liveDispatchA,
+  });
+  assert.equal(operationStatus(h.db, requestB), 'CONFIRMED', '残留现场：B 已被误收养终结');
+  setListedWorkers(h, taskId, [
+    { dispatchId: claimDispatchId(h, taskId), state: 'running' },
+    { dispatchId: liveDispatchA, state: 'ready' },
+  ]);
+  // 旧代码：该 dispatch 经 B 的事件＋终结账本进 accounted → A 误判 ABSENT。
+  // 新代码：归属断言含本键（A 自己的事件）→ 活 worker 留候选 → DONE。
+  const verifiedA = asVerification(
+    await rec.operationResume({ operationId: opA, action: 'verify-external', session: 'cap-op' }),
+  );
+  assert.equal(verifiedA.classification, 'EXTERNAL_DONE', verifiedA.reason);
+  // mark-failed-retryable 需 ABSENT 回执：DONE 面前 A 置 FAILED 的旧路径关死。
+  await expectGovError(
+    rec.operationResume({ operationId: opA, action: 'mark-failed-retryable', session: 'cap-op', verificationRef: verifiedA.verificationId }),
+    'E_RECOVERY_UNVERIFIED',
+    '不可 mark-failed-retryable',
+  );
+  assert.equal(operationStatus(h.db, requestA), 'IN_FLIGHT', 'A 未被误置 FAILED');
+  assert.equal(eventCount(h, taskId, 'experiment_run_failed'), 0, 'A 的活 worker 零错误结算');
+  const confirmedA = asDisposition(
+    await rec.operationResume({ operationId: opA, action: 'confirm-done', session: 'cap-op', verificationRef: verifiedA.verificationId }),
+  );
+  const summaryA = confirmedA.summary as { dispatchId?: string; adopted?: boolean };
+  assert.equal(summaryA.dispatchId, liveDispatchA);
+  assert.equal(summaryA.adopted, true);
+  assert.equal(operationStatus(h.db, requestA), 'CONFIRMED', 'A 仍能正确收养自己的活 worker 收尾');
+});
+
+test('research-source N1 全链：误收养残留现场 verify A 仍判 DONE，ABSENT 置 FAILED 不可达', async () => {
+  const h = host();
+  const { taskId, requestA, requestB, liveDispatchA } = await crashConfirmThenHangResearchSource(h);
+  const rec = recovery(h);
+  const opA = operationIdOf(h.db, requestA);
+  seedForeignAdoptionResidue(h, taskId, {
+    flow: 'research',
+    foreignWorkerId: 'src-timedout',
+    foreignRequestId: requestB,
+    dispatchId: liveDispatchA,
+  });
+  assert.equal(operationStatus(h.db, requestB), 'CONFIRMED', '残留现场：B 已被误收养终结');
+  setListedWorkers(h, taskId, [
+    { dispatchId: claimDispatchId(h, taskId), state: 'running' },
+    { dispatchId: liveDispatchA, state: 'ready' },
+  ]);
+  const verifiedA = asVerification(
+    await rec.operationResume({ operationId: opA, action: 'verify-external', session: 'cap-op' }),
+  );
+  assert.equal(verifiedA.classification, 'EXTERNAL_DONE', verifiedA.reason);
+  await expectGovError(
+    rec.operationResume({ operationId: opA, action: 'mark-failed-retryable', session: 'cap-op', verificationRef: verifiedA.verificationId }),
+    'E_RECOVERY_UNVERIFIED',
+    '不可 mark-failed-retryable',
+  );
+  assert.equal(operationStatus(h.db, requestA), 'IN_FLIGHT', 'A 未被误置 FAILED');
+  assert.equal(eventCount(h, taskId, 'research_source_failed'), 0, 'A 的活 worker 零错误结算');
+  const confirmedA = asDisposition(
+    await rec.operationResume({ operationId: opA, action: 'confirm-done', session: 'cap-op', verificationRef: verifiedA.verificationId }),
+  );
+  const summaryA = confirmedA.summary as { dispatchId?: string; adopted?: boolean };
+  assert.equal(summaryA.dispatchId, liveDispatchA);
+  assert.equal(summaryA.adopted, true);
+  assert.equal(operationStatus(h.db, requestA), 'CONFIRMED', 'A 仍能正确收养自己的活 worker 收尾');
+});

@@ -486,11 +486,9 @@ async function gatherExternalFacts(
   }
 
   // dispatch 事实（research-source/experiment-run，P2.2）：不确定派发步骤的
-  // 查明面。任务名下可能同时存在认领 worker、其他来源/运行的已人账派工与本
-  // 步骤的孤儿派工——排除已人账派工（claim_worker_start 记认领尝试；
-  // research_source_dispatched / experiment_run_dispatched 事件须 join 到已
-  // 终结的步骤账本行才算入账，换序残留态的开放派工留候选），余集即本步骤的
-  // 候选：1 个可判 DONE 收养、0 个判 ABSENT、多个判 UNKNOWN。
+  // 查明面。任务名下可能同时存在认领 worker、其他来源/运行的派工与本步骤的
+  // 孤儿派工——候选 = 未被认领账面占用 AND 归属断言包含本操作键（或无归属
+  // 断言）的派工：1 个可判 DONE 收养、0 个判 ABSENT、多个判 UNKNOWN。
   if (
     (linkage.category === 'research-source' || linkage.category === 'experiment-run') &&
     taskId !== null
@@ -498,6 +496,17 @@ async function gatherExternalFacts(
     const orcaTaskId = db.prepare('SELECT orca_task_id FROM tasks WHERE task_id = ?').get(taskId)?.orca_task_id;
     if (orcaTaskId !== null && orcaTaskId !== undefined) {
       const accounted = new Set<string>();
+      // dispatched 事件的归属断言：dispatchId → 事件 (sourceId|runId, attempt)
+      // 确定性重构出的步骤账本键集合（createSourceLedger/createRunLedger 同式）。
+      // N1（终验第四次 HIGH，experiment/research 双侧）：候选过滤不能只按
+      // 「已入账」排除——开放账本的他操作派工仍留在任务级候选集，verify B 时
+      // 会误收养 A 的活 worker（confirm-done 把 A 的 dispatchId 登记到 B、B 置
+      // CONFIRMED），随后 verify A 时该 dispatch 又经 B 的新事件＋终结账本被计
+      // 入账面 → A 误判 ABSENT → mark-failed-retryable 对活 worker 错误结算。
+      // 归属键必须等于当前被验证操作的键：他操作的派工（开放账本或已终结）
+      // 不进本操作候选；无归属断言（事件缺失/键不全）的派工留候选（fail-
+      // closed，由 workerList 实查决定 DONE/ABSENT，宁可多一次 UNKNOWN 转人工）。
+      const ownedKeys = new Map<string, Set<string>>();
       for (const type of ['claim_worker_start', 'research_source_dispatched', 'experiment_run_dispatched']) {
         const rows = db
           .prepare('SELECT payload_json FROM events WHERE task_id = ? AND type = ?')
@@ -514,39 +523,51 @@ async function gatherExternalFacts(
               continue;
             }
             if (type === 'claim_worker_start') {
-              // 认领尝试事件是认领链自己的账面；其换序残留（事件已落、
-              // worker-start 账本行开放）由认领恢复面（claim-worker-start 类）
-              // 处置，不进本派发步骤的候选判定。
+              // 认领尝试事件是认领链自己的账面（dab30f0 无条件入账裁定不变）；
+              // 其换序残留（事件已落、worker-start 账本行开放）由认领恢复面
+              // （claim-worker-start 类）处置，不进本派发步骤的候选判定。
               accounted.add(payload.dispatchId);
               continue;
             }
-            // dispatched 事件 join 步骤账本行：requestId 由事件携带的
-            // (sourceId|runId, attempt) 确定性重构（createSourceLedger/
-            // createRunLedger 同式）。只有 join 到已终结行（CONFIRMED/FAILED）
-            // 的派工才算已人账——「事件先落、confirm 后落」的换序残留态里
-            // （事件已存在＋账本行开放）派工的外部状态未知，必须留在候选集
-            // 由 workerList 实查决定 DONE/ABSENT；无差别计入会把本步骤的活
-            // worker 自身排除出候选，无其他孤儿时候选空 → 误判 ABSENT →
-            // mark-failed-retryable 对活 worker 错误结算（该路径不停 worker，
-            // 同 ID 重派即双启动）。行缺失/键不全同样留候选（fail-closed，
-            // 宁可多一次 UNKNOWN 转人工）。
+            // dispatched 事件即归属断言：声称该 dispatch 属于某步骤账本键。键
+            // 重构式与 dab30f0 的确定性 join 相同，但断言不问该账本行终局——
+            // 终局性由「被验证操作自身账本行必开放（requireResumableStatus 拒
+            // 终态）」保证：含本键断言的派工就是本步骤候选（换序残留态的活
+            // worker 自身照常留候选），纯他键断言（含已终结键）一律排除，同时
+            // 覆盖旧「事件 join 终结账本才算入账」的排除面，且不受他操作误
+            // 收养产生的双重断言污染（本键断言仍在，活 worker 不会被自己的
+            // 步骤误判 ABSENT）。
             const isResearch = type === 'research_source_dispatched';
             const workerId = isResearch ? payload.sourceId : payload.runId;
             if (typeof workerId !== 'string' || workerId.length === 0 || typeof payload.attempt !== 'number') {
+              // 键不全：无归属断言（fail-closed 留候选）。
               continue;
             }
-            const requestId = isResearch
+            const stepKey = isResearch
               ? `research:${taskId}:source:${workerId}:${payload.attempt}`
               : `experiment:${taskId}:run:${workerId}:${payload.attempt}`;
-            const status = db.prepare('SELECT status FROM operations WHERE request_id = ?').get(requestId)?.status;
-            if (status === 'CONFIRMED' || status === 'FAILED') {
-              accounted.add(payload.dispatchId);
+            let keys = ownedKeys.get(payload.dispatchId);
+            if (keys === undefined) {
+              keys = new Set<string>();
+              ownedKeys.set(payload.dispatchId, keys);
             }
+            keys.add(stepKey);
           } catch {
-            // 损坏行跳过：人账面以可解析账本为准（宁可多一次 UNKNOWN 转人工）。
+            // 损坏行跳过：归属面以可解析事件为准（宁可多一次 UNKNOWN 转人工）。
           }
         }
       }
+      // 本操作的归属键（与事件侧重构同式；parseLinkage 对这两类恒有 worker/
+      // attempt，缺失属结构性不可达，届时退回仅认领排除的候选面）。
+      const ownIsResearch = linkage.category === 'research-source';
+      const ownWorkerId = linkage.runWorkerId;
+      const ownAttempt = linkage.runAttempt;
+      const ownKey =
+        typeof ownWorkerId === 'string' && ownWorkerId.length > 0 && typeof ownAttempt === 'number'
+          ? ownIsResearch
+            ? `research:${taskId}:source:${ownWorkerId}:${ownAttempt}`
+            : `experiment:${taskId}:run:${ownWorkerId}:${ownAttempt}`
+          : null;
       try {
         const runScope = deps.runId !== undefined ? { run: deps.runId } : {};
         const byId = new Map<string, { dispatchId: string; state: string; terminalHandle: string | null }>();
@@ -565,7 +586,16 @@ async function gatherExternalFacts(
           await collect({});
         }
         facts.dispatch = {
-          dispatches: [...byId.values()].filter((d) => !accounted.has(d.dispatchId)),
+          dispatches: [...byId.values()].filter((d) => {
+            if (accounted.has(d.dispatchId)) {
+              return false;
+            }
+            if (ownKey === null) {
+              return true;
+            }
+            const keys = ownedKeys.get(d.dispatchId);
+            return keys === undefined || keys.has(ownKey);
+          }),
           error: null,
         };
       } catch (err) {
@@ -742,21 +772,23 @@ function classify(category: OperationCategory, facts: ExternalFacts): { classifi
     }
     case 'research-source':
     case 'experiment-run': {
-      // dispatch 事实已在收集面排除已人账派工：余集是本步骤的孤儿派工候选。
+      // dispatch 事实已在收集面按「认领账面排除＋归属断言含本操作键」过滤：
+      // 余集是本步骤的孤儿派工候选（他操作的派工——开放账本或已终结——不进
+      // 本候选，N1）。
       const d = facts.dispatch;
       if (d === null || d.error !== null) {
         return { classification: 'EXTERNAL_UNKNOWN', reason: d?.error ?? 'dispatch 事实缺失' };
       }
       if (d.dispatches.length === 1) {
         const found = d.dispatches[0] as DispatchFact;
-        return { classification: 'EXTERNAL_DONE', reason: `未人账派工存在(state=${found.state}): ${found.dispatchId}` };
+        return { classification: 'EXTERNAL_DONE', reason: `归属本操作的派工存在(state=${found.state}): ${found.dispatchId}` };
       }
       if (d.dispatches.length === 0) {
-        return { classification: 'EXTERNAL_ABSENT', reason: '任务名下无未人账派工（外部启动未生效）' };
+        return { classification: 'EXTERNAL_ABSENT', reason: '任务名下无归属本操作的派工（外部启动未生效）' };
       }
       return {
         classification: 'EXTERNAL_UNKNOWN',
-        reason: `任务名下有 ${d.dispatches.length} 个未人账派工，无法唯一归属本步骤，需人工判读`,
+        reason: `任务名下有 ${d.dispatches.length} 个归属本操作或无归属断言的派工，无法唯一归属，需人工判读`,
       };
     }
     case 'envelope':
