@@ -27,7 +27,15 @@ import { formatZodIssues, GovError } from '../domain/errors.ts';
 
 const execFileAsync = promisify(execFile);
 
-/** 探针实测口径 1：Orca CLI 固定路径（Orca.app 1.4.238）。 */
+/**
+ * 探针实测口径 1：Orca CLI 固定路径（Orca.app 1.4.238）。
+ *
+ * 适配层的回执形状按 1.4.238 探针、1.4.255 实测漂移归一（见下方各 schema 注释）；
+ * `orca agent installed` 只在 1.4.267 上核对过（2026-11-27）。哪个版本开始有这个
+ * 动词、没有这个动词的版本上调用会报什么，都没有测过。按命令行的一般行为推断，
+ * 调用会失败，认领、建评审、恢复重派随之在创建资源之前被拒；报错码和报错文字
+ * 未实测。
+ */
 export const DEFAULT_ORCA_PATH = '/Applications/Orca.app/Contents/Resources/bin/orca';
 
 /** 错误原文进 detail 前的截断上限。 */
@@ -72,11 +80,14 @@ const VERB_WHITELIST: readonly (readonly string[])[] = [
   ['orchestration', 'check'],
   ['search'],
   ['terminal', 'read'],
+  ['terminal', 'create'],
+  ['terminal', 'close'],
   ['worktree', 'list'],
   ['worktree', 'rm'],
   ['repo', 'add'],
   ['repo', 'show'],
   ['project', 'setup-delete'],
+  ['agent', 'installed'],
 ];
 
 /** 被点名禁用的动词（即使未来白名单扩张也不得进入）。 */
@@ -428,12 +439,16 @@ const workerReadResultSchema = z
   })
   .passthrough();
 
+// state 是 retained 时带 reason：挂在 gov 自己开的终端上的派工释放回 external_terminal，
+// 终端归属已经转给后续派工的回 ownership_transferred（2026-11-29 实测，Orca 1.4.280）。
+// 调用方按这两个字段判断释放算不算完成，所以在这里定下类型，不留在 passthrough 里。
 const workerSettleResultSchema = z
   .object({
     dispatchId: nonEmpty,
     state: z.string(),
     alreadySettled: z.boolean().optional(),
     processAction: z.string().optional(),
+    reason: z.string().optional(),
   })
   .passthrough();
 
@@ -555,17 +570,40 @@ const searchResultSchema = z
   })
   .passthrough();
 
+/**
+ * 同一条命令有三种返回：输出流带行游标、当前屏幕、只有预览（Orca 1.4.280 的命令说明）。
+ * source 指明是哪一种，status 是终端进程的状态；这两个字段只进失败时的记录，判断就绪
+ * 只看画面 tail。tail 原样交给调用方，由它去掉控制序列再判断。
+ */
 const terminalReadResultSchema = z
   .object({
     terminal: z
       .object({
         handle: nonEmpty,
         tail: z.array(z.string()),
+        status: z.string().optional(),
+        source: z.string().optional(),
         nextCursor: endCursor,
       })
       .passthrough(),
   })
   .passthrough();
+
+/**
+ * terminal create 的回执。2026-11-28 在 Orca 1.4.280 上见到的回执里 result 只有
+ * terminal 一个键，句柄在 terminal.handle；探针的取法同时接受顶层 handle，这里保持一致。
+ * 两种都没有时按结构校验失败处理，调用方拿不到句柄就不能往下走。
+ */
+const terminalCreateResultSchema = z
+  .object({
+    handle: nonEmpty.optional(),
+    terminal: z.object({ handle: nonEmpty.optional() }).passthrough().optional(),
+  })
+  .passthrough();
+
+// terminal close 成功的回执（2026-11-29 实测）：{"close":{"handle":"term_…","tabId":"…",
+// "ptyKilled":true}}。gov 不消费其中的字段，这里不限定字段，ok:true 就算关掉。
+const terminalCloseResultSchema = z.object({}).passthrough();
 
 const worktreeListResultSchema = z
   .object({
@@ -589,6 +627,13 @@ const repoResultSchema = z
 
 const setupDeleteResultSchema = z.object({}).passthrough();
 
+// 只钉住消费的字段 agents[].id（即 --agent 取的值）；name/default 等其余字段 passthrough。
+const agentInstalledResultSchema = z
+  .object({
+    agents: z.array(z.object({ id: nonEmpty }).passthrough()),
+  })
+  .passthrough();
+
 // ---------------------------------------------------------------------------
 // 回执类型（schema 推断 + 少量适配器计算字段）
 // ---------------------------------------------------------------------------
@@ -605,9 +650,12 @@ export type MessageReceipt = z.infer<typeof sendResultSchema>;
 export type CheckReceipt = z.infer<ReturnType<typeof checkResultSchema>>;
 export type SearchReceipt = z.infer<typeof searchResultSchema>;
 export type TerminalReadReceipt = z.infer<typeof terminalReadResultSchema>;
+export type TerminalCreateReceipt = z.infer<typeof terminalCreateResultSchema> & { readonly handle: string };
+export type TerminalCloseReceipt = z.infer<typeof terminalCloseResultSchema>;
 export type WorktreeListReceipt = z.infer<typeof worktreeListResultSchema>;
 export type WorktreeRmReceipt = z.infer<typeof worktreeRmResultSchema>;
 export type RepoReceipt = z.infer<typeof repoResultSchema>;
+export type AgentInstalledReceipt = z.infer<typeof agentInstalledResultSchema>;
 
 export interface DoctorReceipt {
   readonly ok: true;
@@ -890,11 +938,17 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
      * rebuildRuntimeFailureReceipt）。ok:false + error 信封（invalid_argument、
      * task_not_startable、terminal_worktree_mismatch 等参数/前置拒绝）不走读回，
      * 直接抛 E_ORCA_CALL_FAILED。
+     *
+     * model/effort 是任务书角色带的模型与推理强度：有值才传 --model/--effort，没值
+     * 时 argv 与加入这两个参数之前逐字一致，实际模型由 Orca 里该 agent 的默认设置
+     * 决定。settings 文件和环境变量这里没有入口，同样由 Orca 的 agent 设置决定。
      */
     async workerStart(input: {
       readonly task: string;
       readonly worktree: string;
       readonly agent?: string;
+      readonly model?: string;
+      readonly effort?: string;
       readonly terminal?: string;
       readonly retryOf?: string;
       readonly repo?: string;
@@ -906,12 +960,30 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
       if ((input.agent === undefined) === (input.terminal === undefined)) {
         throw new GovError('E_REQUEST_INVALID', 'agent 与 terminal 必须二选一（CLI 不允许并存）');
       }
+      if (input.agent === undefined && (input.model !== undefined || input.effort !== undefined)) {
+        throw new GovError('E_REQUEST_INVALID', 'model/effort 只能与 agent 搭配（terminal 复用已有会话，换不了模型和强度）');
+      }
+      // 和其他参数一样做非空检查。两个值原样传给 Orca，空的或只有空白没有意义。
+      for (const [name, value] of [
+        ['model', input.model],
+        ['effort', input.effort],
+      ] as const) {
+        if (value !== undefined && value.trim().length === 0) {
+          throw new GovError('E_REQUEST_INVALID', `${name} 不能是空的或只有空白`);
+        }
+      }
       const args = ['orchestration', 'worker-start', '--task', input.task];
       if (input.retryOf !== undefined) {
         args.push('--retry-of', input.retryOf);
       }
       if (input.agent !== undefined) {
         args.push('--agent', input.agent);
+        if (input.model !== undefined) {
+          args.push('--model', input.model);
+        }
+        if (input.effort !== undefined) {
+          args.push('--effort', input.effort);
+        }
       } else if (input.terminal !== undefined) {
         args.push('--terminal', input.terminal);
       }
@@ -1098,6 +1170,63 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
       return callJson(args, terminalReadResultSchema, 'terminal read');
     },
 
+    /**
+     * 在工作区里开一个终端，Orca 把命令敲进一个新开的登录 shell（2026-11-28，Orca 1.4.280）。
+     * 命令原样交给 Orca：这里不解析、不改写、不补参数，别名和参数由任务书决定。
+     * --worktree 是工作区选择器（path:<路径>），只认 Orca 已知的工作树；不认识的路径
+     * Orca 回 ok:false（selector_not_found），这里按调用失败抛出，什么都没有开出来。
+     */
+    async terminalCreate(input: {
+      readonly worktree: string;
+      readonly title: string;
+      readonly command: string;
+    }): Promise<{ ok: true; raw: TerminalCreateReceipt }> {
+      requireString(input.worktree, 'worktree');
+      requireString(input.title, 'title');
+      // 和任务书对 command 的要求一致：不能是空的或只有空白，同 model/effort。换行也拒绝：Orca
+      // 把命令敲进一个新开的登录 shell，换行等于按回车，第一行之后的内容会被当成后续输入，
+      // 敲进正在启动的 agent。
+      const command = requireString(input.command, 'command');
+      if (command.trim().length === 0) {
+        throw new GovError('E_REQUEST_INVALID', 'command 不能是空的或只有空白');
+      }
+      if (/[\r\n]/.test(command)) {
+        throw new GovError('E_REQUEST_INVALID', 'command 不能含换行: Orca 把换行当成回车，第一行之后的内容会被敲进正在启动的 agent');
+      }
+      const args = [
+        'terminal',
+        'create',
+        '--worktree',
+        input.worktree,
+        '--title',
+        input.title,
+        '--command',
+        command,
+        '--json',
+      ];
+      await ensureRuntimeReady();
+      const { envelope, stdout } = await runOrca(args);
+      const raw = validateResult(terminalCreateResultSchema, envelope.result, 'terminal create', stdout);
+      const handle = raw.terminal?.handle ?? raw.handle;
+      if (handle === undefined) {
+        throw new OrcaAdapterError('E_ORCA_SCHEMA', 'Orca 回执结构校验失败 (terminal create): 回执里没有终端句柄', {
+          verb: 'terminal create',
+          output: truncateToDetailLimit(stdout),
+        });
+      }
+      return { ok: true, raw: { ...raw, handle } };
+    },
+
+    /**
+     * 关掉 gov 自己开的终端。只认 ok:true。对已经退出的终端再关一次，Orca 照样回 ok:true
+     * （2026-11-29 实测），所以重复调用是安全的。挂在它上面的派工随之结束：Orca 把这种终端
+     * 看成外部的，worker-stop 停不掉上面的派工，要靠这里关终端。
+     */
+    async terminalClose(terminal: string): Promise<{ ok: true; raw: TerminalCloseReceipt }> {
+      requireString(terminal, 'terminal');
+      return callJson(['terminal', 'close', '--terminal', terminal, '--json'], terminalCloseResultSchema, 'terminal close');
+    },
+
     /** 仅用于 Orca 自建工作树；对注册仓根 CLI 会报 protected（探针口径 3）。 */
     async worktreeRm(selector: string): Promise<{ ok: true; raw: WorktreeRmReceipt }> {
       requireString(selector, 'selector');
@@ -1129,6 +1258,16 @@ export function createOrcaAdapter(options: OrcaAdapterOptions = {}) {
     async projectSetupDelete(repoId: string): Promise<{ ok: true; raw: Record<string, unknown> }> {
       requireString(repoId, 'repoId');
       return callJson(['project', 'setup-delete', '--setup', repoId, '--force', '--json'], setupDeleteResultSchema, 'project setup-delete');
+    },
+
+    /**
+     * 本机 Orca 已安装、能启动的 agent 名单（只读）。agents[].id 就是 --agent 取的值；
+     * 在 Orca 设置里关掉的 agent 不在名单里，自定义命令的 agent 在。
+     * 回执形状只在 Orca 1.4.267 上核对过（2026-11-27）。没有这个动词的版本上调用会
+     * 失败，未实测。
+     */
+    async agentInstalled(): Promise<{ ok: true; raw: AgentInstalledReceipt }> {
+      return callJson(['agent', 'installed', '--json'], agentInstalledResultSchema, 'agent installed');
     },
   };
 }

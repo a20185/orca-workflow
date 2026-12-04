@@ -77,6 +77,13 @@ export const GOV_ERROR_CODES = [
   // stageChannels 引用未配置通道，或值形状夹带路径/凭据而非通道引用。
   'E_RISK_LEVEL_INVALID',
   'E_CHANNEL_NOT_CONFIGURED',
+  // 任务书角色配置：启动前查到 agent 不在 Orca 已安装名单里。认领、建评审会话、
+  // 恢复重派三个启动点都在创建任何资源之前抛出。
+  'E_AGENT_NOT_INSTALLED',
+  // 任务书角色配置：角色与它对应阶段的通道冲突——角色写了模型或强度、角色没有写、
+  // 或者点名的 agent 不是 opencode/claude/codex，同时该阶段声明了通道。登记时在解析
+  // 阶段抛出，启动点用同一套规则再查一次。
+  'E_ROLE_CHANNEL_CONFLICT',
 ] as const;
 
 export type GovErrorCode = (typeof GOV_ERROR_CODES)[number];

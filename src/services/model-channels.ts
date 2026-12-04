@@ -12,10 +12,18 @@
  * 候选见 docs/research/model-routing-doctrine.md）。出现新形态（如 opencode 配置）
  * 时必须先扩展本模块的解析与回执并失败关闭旧路径，不得在调用方私拼命令。
  * 路径纪律：只接受以 / 开头的绝对路径，禁止 ~ 展开或相对路径。
+ *
+ * 任务书角色（执行者、评审者）可以直接写 agent、模型和推理强度，这时不经通道。
+ * 认领、建评审会话、恢复重派三个启动点共用 resolveRoleLaunch：它复查角色的结构性
+ * 规则、解析阶段通道、核对 agent 已安装，全部放在创建任何资源之前。角色写的是启动
+ * 命令时，resolveRoleLaunch 只复查规则并带回命令，启动本身见 command-launch.ts。
  */
 import { existsSync, statSync } from 'node:fs';
 import type { GovConfig } from '../config.ts';
 import { GovError } from '../domain/errors.ts';
+import { normalizeAgentRole, type AgentRoleKind, type NormalizedAgentRole, ROLE_LABEL } from '../domain/task-spec.ts';
+import { assertAgentRoleUsableInSpec, roleChannelId, type TaskSpecAny } from '../domain/workflow-spec.ts';
+import type { OrcaPort } from './ports.ts';
 
 /** settings 注入唯一受支持的 harness（agent Command 的程序位）。 */
 export const CHANNEL_HARNESS_CLAUDE = 'claude';
@@ -103,5 +111,86 @@ export function resolveStageAgentLaunch(
       harness: CHANNEL_HARNESS_CLAUDE,
       agentCommand,
     },
+  };
+}
+
+/**
+ * 角色启动的解析结果：阶段通道之外，再带角色写的模型与推理强度。角色写了启动命令
+ * 时带 command，启动点改走命令路线：gov 自己开终端执行命令，不把 agent 交给 Orca。
+ */
+export interface RoleLaunch extends StageAgentLaunch {
+  readonly model?: string | undefined;
+  readonly effort?: string | undefined;
+  readonly command?: string | undefined;
+}
+
+/** 模型与推理强度的回执字段：没给时不带键，启动回执保持原有形状。 */
+export function modelEffortFields(role: NormalizedAgentRole): { readonly model?: string; readonly effort?: string } {
+  return {
+    ...(role.model !== undefined ? { model: role.model } : {}),
+    ...(role.effort !== undefined ? { effort: role.effort } : {}),
+  };
+}
+
+/**
+ * 安装名单查询的时限。查询只读，超时之后什么都没发生，所以超时抛 E_ORCA_CALL_FAILED，
+ * 不抛表示「外部结果不确定」的 E_TIMEOUT。
+ */
+function withInstalledQueryTimeout<T>(query: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new GovError('E_ORCA_CALL_FAILED', `安装名单查询超时(agent installed, ${timeoutMs}ms)，没有启动任何 worker`));
+    }, timeoutMs);
+    query.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err: unknown) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
+ * 启动点共用的角色解析，在创建任何资源之前完成，任一步不满足都是确定失败，不换用
+ * 别的 agent 或模型：
+ * - 结构性规则（assertAgentRoleUsableInSpec）：登记时已经在解析阶段查过，这里是
+ *   第二道防线，用的是同一个函数。
+ * - 角色写了启动命令：只带回命令。命令路线不经过 Orca 启动 agent，所以不解析阶段
+ *   通道，也不核对安装名单；命令起不起来由启动点等就绪来判。命令和通道并存已经
+ *   在结构性规则里拒绝。
+ * - 阶段通道：只给点和它并存的写法生效。有通道时真正启动的是通道的 harness，核对
+ *   安装名单查的是它，不是整条 agent 命令字符串。通道生效时启动由通道决定，不带
+ *   模型和推理强度。
+ * - agent 必须在 Orca 已安装名单里。
+ */
+export async function resolveRoleLaunch(
+  config: GovConfig,
+  orca: OrcaPort,
+  spec: TaskSpecAny,
+  kind: AgentRoleKind,
+  timeoutMs: number,
+): Promise<RoleLaunch> {
+  assertAgentRoleUsableInSpec(spec, kind);
+  const role = normalizeAgentRole(spec.agentPolicy, kind);
+  if (role.command !== undefined) {
+    return { agent: role.agent, receipt: undefined, command: role.command };
+  }
+  const stageLaunch = resolveStageAgentLaunch(config, role.agent, roleChannelId(spec, kind));
+  const { raw } = await withInstalledQueryTimeout(orca.agentInstalled(), timeoutMs);
+  const launchedAgent = stageLaunch.receipt?.harness ?? stageLaunch.agent;
+  if (!raw.agents.some((agent) => agent.id === launchedAgent)) {
+    throw new GovError(
+      'E_AGENT_NOT_INSTALLED',
+      `${ROLE_LABEL[kind]}的 agent 不在 Orca 已安装名单里，拒绝启动: ${launchedAgent}（已安装: ${raw.agents.map((agent) => agent.id).join(', ') || '无'}）`,
+    );
+  }
+  return {
+    agent: stageLaunch.agent,
+    receipt: stageLaunch.receipt,
+    ...(stageLaunch.receipt === undefined ? modelEffortFields(role) : {}),
   };
 }

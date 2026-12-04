@@ -149,6 +149,49 @@ test('claim 注入 concurrency：两任务占用时第三任务 claim 在建任�
   }
 });
 
+test('claim 注入 concurrency：并发已满时不调用 Orca，安装名单查询的调用次数是 0', async () => {
+  // 生产装配那条用例的任务没有声明事件，读任务书那一步就会抛错，证明不了不调用 Orca。
+  // 这里的任务有声明事件，被拒只能是因为并发已满。
+  const host = createFakeHost();
+  try {
+    await declareSampleTask(host, sampleSpec({ taskId: 'gt-admit-no-orca' }));
+    const callsAfterDeclare = host.orca.agentCatalog.calls;
+    insertTask(host.db, 'gt-other-1', 'ACTIVE');
+    insertTask(host.db, 'gt-other-2', 'ACTIVE');
+    insertClaim(host.db, 'gc-o1', 'gt-other-1', 'ACTIVE');
+    insertClaim(host.db, 'gc-o2', 'gt-other-2', 'ACTIVE');
+    // 给名单查询装上门闩：它一旦被调用，请求就停在上面。
+    const gate = installedQueryGate();
+    host.orca.agentCatalog.gate = gate.promise;
+    const claims = createClaimService({
+      db: host.db,
+      config: host.config,
+      orca: host.orca,
+      jj: host.jj,
+      env: host.env,
+      trustProvision: host.trust.provision,
+      stepTimeoutMs: 50,
+      concurrency: PRODUCTION_CONCURRENCY_LIMITS,
+    });
+
+    await assert.rejects(claims.claim('cap-coord', { taskId: 'gt-admit-no-orca' }), (err: unknown) => {
+      assert.ok(err instanceof GovError);
+      assert.equal(err.code, 'E_BUDGET_EXCEEDED');
+      return true;
+    });
+    assert.equal(host.orca.agentCatalog.calls, callsAfterDeclare, '并发已满时没有查询安装名单');
+
+    // 对照：腾出一个名额后同一个任务能认领，这时才查询名单。说明上面的 0 不是因为查不到。
+    host.db.prepare("UPDATE claims SET status = 'RELEASED' WHERE claim_id = 'gc-o2'").run();
+    gate.release();
+    const claimed = await claims.claim('cap-coord', { taskId: 'gt-admit-no-orca' });
+    assert.equal(claimed.status, 'DISPATCHED');
+    assert.equal(host.orca.agentCatalog.calls, callsAfterDeclare + 1, '并发有空位时认领查询一次安装名单');
+  } finally {
+    host.dispose();
+  }
+});
+
 test('claim 未注入 concurrency（服务直连）：同局面放行（门随生产装配注入）', async () => {
   const host = createFakeHost();
   try {
@@ -168,6 +211,68 @@ test('claim 未注入 concurrency（服务直连）：同局面放行（门随�
     assert.equal(claimed.status, 'DISPATCHED');
   } finally {
     host.dispose();
+  }
+});
+
+/** 造一个可以由测试放行的门闩，让多个请求同时停在安装名单查询上。 */
+function installedQueryGate(): { readonly promise: Promise<void>; readonly release: () => void } {
+  let release!: () => void;
+  const promise = new Promise<void>((resolveGate) => {
+    release = resolveGate;
+  });
+  return { promise, release };
+}
+
+test('claim 并发上限：多个认领同时停在安装名单查询上，成功的个数不超过上限', async () => {
+  // 活动任务数按认领行统计，PREPARING 也算。名单查询要等 Orca，所以写入认领行之前
+  // 紧挨着的那次并发准入检查必须排在它之后，检查到写入之间才没有等待；否则同时
+  // 到达的认领会各自通过检查、再各自写入。
+  for (const [limit, concurrent] of [
+    [1, 2],
+    [2, 3],
+  ] as const) {
+    const host = createFakeHost();
+    try {
+      const tasks: string[] = [];
+      for (let i = 0; i < concurrent; i++) {
+        tasks.push((await declareSampleTask(host, sampleSpec({ taskId: `gt-race-claim-${limit}-${i}` }))).taskId);
+      }
+      const gate = installedQueryGate();
+      host.orca.agentCatalog.gate = gate.promise;
+      const claims = createClaimService({
+        db: host.db,
+        config: host.config,
+        orca: host.orca,
+        jj: host.jj,
+        env: host.env,
+        trustProvision: host.trust.provision,
+        stepTimeoutMs: 50,
+        concurrency: { maxActiveTasks: limit, maxActiveReviews: MAX_ACTIVE_REVIEWS },
+      });
+
+      const pending = tasks.map((taskId) => claims.claim('cap-coord', { taskId }));
+      assert.equal(host.orca.agentCatalog.calls, concurrent, '每个认领都停在安装名单查询上');
+      gate.release();
+
+      const settled = await Promise.allSettled(pending);
+      const fulfilled = settled.filter((outcome) => outcome.status === 'fulfilled');
+      const rejected = settled.filter((outcome) => outcome.status === 'rejected');
+      assert.equal(fulfilled.length, limit, `上限 ${limit}：恰好 ${limit} 个认领成功`);
+      assert.equal(rejected.length, concurrent - limit, `上限 ${limit}：其余被拒`);
+      for (const outcome of rejected) {
+        assert.ok(outcome.status === 'rejected');
+        assert.ok(outcome.reason instanceof GovError, `应被 GovError 拒绝: ${String(outcome.reason)}`);
+        assert.equal(outcome.reason.code, 'E_BUDGET_EXCEEDED');
+      }
+      assert.equal(countActiveTasks(host.db), limit, '存活认领不超过上限');
+      assert.equal(host.orca.workerStartCalls.length, limit, '只启动了上限内的 worker');
+      assert.equal(
+        Number(host.db.prepare("SELECT COUNT(*) AS c FROM claims WHERE status NOT IN ('RELEASED','FENCED')").get()?.c),
+        limit,
+      );
+    } finally {
+      host.dispose();
+    }
   }
 });
 
@@ -323,6 +428,69 @@ test('评审 accept 并发门：两任务各建评审 session 后第二个 accep
       session: sessionB.reviewerCapabilityId ?? 'reviewer',
     });
     assert.equal(acceptedB.taskStatus, 'IN_REVIEW');
+  } finally {
+    h.dispose();
+  }
+});
+
+test('评审并发上限：两个任务同时停在安装名单查询上，会话都能建，但只有一个能 accept 进 IN_REVIEW', async () => {
+  // 建评审这道创建门数的是 IN_REVIEW 任务，建会话不改任务状态；硬上限由 reviewAccept
+  // 的同一道门守住。名单查询排在创建门之后，不会让上限失效。
+  const h = createReviewHost();
+  try {
+    const taskA = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-race-rev-a' }));
+    const taskB = await setupActiveTask(h, sampleReviewSpec({ taskId: 'gt-race-rev-b' }));
+    await submitForReview(h, taskA);
+    await submitForReview(h, taskB);
+
+    const gate = installedQueryGate();
+    const callsBefore = h.orca.agentCatalog.calls;
+    h.orca.agentCatalog.gate = gate.promise;
+    const reviews = createReviewService({
+      db: h.db,
+      config: h.config,
+      orca: h.orca,
+      jj: h.jj,
+      env: h.env,
+      stepTimeoutMs: h.stepTimeoutMs,
+      concurrency: { maxActiveTasks: MAX_ACTIVE_TASKS, maxActiveReviews: MAX_ACTIVE_REVIEWS },
+    });
+
+    const pendingA = reviews.onMergeReady({ taskId: taskA.taskId, session: 'gov-poll' });
+    const pendingB = reviews.onMergeReady({ taskId: taskB.taskId, session: 'gov-poll' });
+    assert.equal(h.orca.agentCatalog.calls, callsBefore + 2, '两个建评审请求都停在安装名单查询上');
+    gate.release();
+
+    const [sessionA, sessionB] = await Promise.all([pendingA, pendingB]);
+    assert.ok(sessionA.reviewId.startsWith('grv_'));
+    assert.ok(sessionB.reviewId.startsWith('grv_'));
+    assert.equal(countActiveReviews(h.db), 0, '建会话不改任务状态，不占评审并发位');
+
+    await reviews.reviewAccept({
+      taskId: taskA.taskId,
+      reviewId: sessionA.reviewId,
+      tokenReviewId: sessionA.reviewId,
+      session: sessionA.reviewerCapabilityId ?? 'reviewer',
+    });
+    await assert.rejects(
+      reviews.reviewAccept({
+        taskId: taskB.taskId,
+        reviewId: sessionB.reviewId,
+        tokenReviewId: sessionB.reviewId,
+        session: sessionB.reviewerCapabilityId ?? 'reviewer',
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof GovError);
+        assert.equal(err.code, 'E_BUDGET_EXCEEDED');
+        return true;
+      },
+    );
+    assert.equal(countActiveReviews(h.db), 1, 'IN_REVIEW 的任务不超过上限');
+    assert.equal(
+      String(h.db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskB.taskId)?.status),
+      'REVIEW_REQUESTED',
+      '第二个任务保持等待',
+    );
   } finally {
     h.dispose();
   }
@@ -631,6 +799,10 @@ class RateLimitedOrca implements OrcaPort {
 
   async taskCreate(input: Parameters<OrcaPort['taskCreate']>[0]): ReturnType<OrcaPort['taskCreate']> {
     return this.real.taskCreate(input);
+  }
+
+  async agentInstalled(): ReturnType<OrcaPort['agentInstalled']> {
+    return this.real.agentInstalled();
   }
 
   async workerStart(input: Parameters<OrcaPort['workerStart']>[0]): Promise<{ ok: true; raw: WorkerStartReceipt }> {

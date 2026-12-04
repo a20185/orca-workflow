@@ -24,12 +24,14 @@ import { createReviewService } from '../../src/services/reviews.ts';
 import { createMergeService } from '../../src/services/merges.ts';
 import { manualApprove } from '../../src/services/evidence.ts';
 import type { CleanupServiceDeps } from '../../src/services/cleanup.ts';
+import type { OrcaSettlementPort } from '../../src/services/ports.ts';
 import {
   COORD_SESSION,
   DECLARER_SESSION,
   dockerPsNames,
   EXEC_SESSION,
   execJj,
+  isReviewDispatchWorktree,
   OPERATOR_SESSION,
   sha256,
 } from '../integration/lifecycle/fixture.ts';
@@ -61,12 +63,16 @@ export async function buildRail(shared: SharedContext, scenario: string): Promis
 // ---------------------------------------------------------------------------
 
 /**
- * 包裹 rail 的 DispatchOrcaShim：评审类 workerStart（agent 非 opencode）按队列
- * 依次返回指定 sessionId 的脚本化回执——真实 reviews 服务命中禁任身份时会 stop
- * 该派工并换下一候选；队列耗尽后回落到内层 shim 的正常脚本化评审。执行派工
- * （真实 new-child + claude）与全部结算面透传内层 shim。
+ * 包裹 rail 的 DispatchOrcaShim：评审类 workerStart（按工作区路径辨认，见
+ * isReviewDispatchWorktree）按队列依次返回指定 sessionId 的脚本化回执——真实
+ * reviews 服务命中禁任身份时会 stop 该派工并换下一候选；队列耗尽后回落到内层
+ * shim 的正常脚本化评审。其余派工与全部结算面透传内层 shim。
+ *
+ * 本类经 reviewsFor 的 object 参数和类型断言装进服务，调用方不会替它核对和端口
+ * 是否同形，所以在这里写 implements，让编译器核对。少了端口上的方法（比如
+ * agentInstalled），只会在场景运行到那一步时才报「不是函数」。
  */
-export class IdentityProbeShim {
+export class IdentityProbeShim implements OrcaSettlementPort {
   private readonly inner: Rail['orca'];
   private readonly candidateSessions: string[];
   private readonly probes = new Set<string>();
@@ -84,8 +90,12 @@ export class IdentityProbeShim {
     return this.inner.taskCreate(input);
   }
 
+  async agentInstalled(): ReturnType<OrcaSettlementPort['agentInstalled']> {
+    return this.inner.agentInstalled();
+  }
+
   async workerStart(input: Parameters<Rail['orca']['workerStart']>[0]): Promise<{ ok: true; raw: WorkerStartReceipt }> {
-    if (input.agent !== undefined && input.agent !== 'opencode' && this.candidateSessions.length > 0) {
+    if (isReviewDispatchWorktree(input.worktree) && this.candidateSessions.length > 0) {
       const sessionId = this.candidateSessions.shift() as string;
       const dispatchId = `govprobe-disp-${this.nextProbe}`;
       const terminalHandle = `govprobe-term-${this.nextProbe}`;

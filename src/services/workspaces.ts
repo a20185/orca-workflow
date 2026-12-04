@@ -17,7 +17,7 @@ import type { TaskSpec } from '../domain/task-spec.ts';
 import { isInsideTempArea } from '../domain/workflow-spec.ts';
 import type { EnvPort, JjPort, TrustHandle, TrustProvision } from './ports.ts';
 import { isUncertainOutcome } from './ports.ts';
-import { registerCleanupItems } from './cleanup.ts';
+import { registerCleanupItems, removeGovWorkspaceDir } from './cleanup.ts';
 
 /** 认领准备阶段名（错误消息、blockedReason 语义与 operations.current_step 共用）。 */
 export type PrepStage = 'workspace' | 'env' | 'trust';
@@ -109,6 +109,20 @@ export async function prepareWorkspace(
   }
   const wsRoot = join(input.repoHostPath, '.gov-workspaces');
 
+  // 回滚时要删工作区的宿主目录。守卫和删除都在 removeGovWorkspaceDir 里：配置里的仓库路径
+  // 带符号链接时，拿拼出来的根比前缀会比不上，目录就悄悄留下来。这里没删掉、守卫没过，
+  // 都把原因带回给调用方，不跳过。
+  async function removeHostDir(): Promise<string> {
+    if (hostPath === undefined) {
+      return '';
+    }
+    try {
+      return (await removeGovWorkspaceDir({ workspaceHostPath: hostPath, repoHostPath: input.repoHostPath })) ?? '';
+    } catch (err) {
+      return `工作区目录 ${hostPath} 没有删除: ${errorMessage(err)}`;
+    }
+  }
+
   // —— 第 2 步：jj workspace（base=spec.baseCommitId）——
   const jjName = `gt-${slugify(input.spec.taskId)}-${randomSuffix()}`;
   const wsPath = join(wsRoot, jjName);
@@ -140,16 +154,23 @@ export async function prepareWorkspace(
       throw new GovError('E_CLAIM_UNCERTAIN', `认领准备结果不确定(阶段 workspace): ${message}`);
     }
     ledger.fail(wsOp, 'workspace', err instanceof GovError ? err.code : 'E_CLAIM_PREP_FAILED', message);
+    const rollbackErrors: string[] = [];
     if (workspaceInserted) {
       db.prepare('UPDATE workspaces SET cleanup_status = ? WHERE workspace_id = ?').run(
         'rolled_back',
         workspaceId,
       );
-    } else if (hostPath !== undefined && hostPath.startsWith(wsRoot)) {
+    } else if (hostPath !== undefined) {
       // workspaceAdd 建目录后、写库前失败：目录是唯一残留，直接删。
-      rmSync(hostPath, { recursive: true, force: true });
+      const problem = await removeHostDir();
+      if (problem !== '') {
+        rollbackErrors.push(problem);
+      }
     }
-    throw new GovError('E_CLAIM_PREP_FAILED', `认领准备失败(阶段 workspace, 已回滚): ${message}`);
+    throw new GovError(
+      'E_CLAIM_PREP_FAILED',
+      `认领准备失败(阶段 workspace, 已回滚${rollbackErrors.length > 0 ? `; 回滚残误: ${rollbackErrors.join('; ')}` : ''}): ${message}`,
+    );
   }
   ledger.confirm(wsOp, 'workspace', {
     workspaceId,
@@ -198,8 +219,9 @@ export async function prepareWorkspace(
     } catch (cleanupErr) {
       rollbackErrors.push(`jj.workspaceForget(${jjName}): ${errorMessage(cleanupErr)}`);
     }
-    if (hostPath.startsWith(wsRoot)) {
-      rmSync(hostPath, { recursive: true, force: true });
+    const removalProblem = await removeHostDir();
+    if (removalProblem !== '') {
+      rollbackErrors.push(removalProblem);
     }
     // env_status 受 CHECK 约束（running/suspended/destroying/uncertain）：容器已
     // 确认销毁则置 NULL（无附着容器），销毁未证实则 'uncertain' 留待人工。
@@ -236,8 +258,9 @@ export async function prepareWorkspace(
     } catch (cleanupErr) {
       rollbackErrors.push(`jj.workspaceForget(${jjName}): ${errorMessage(cleanupErr)}`);
     }
-    if (hostPath.startsWith(wsRoot)) {
-      rmSync(hostPath, { recursive: true, force: true });
+    const removalProblem = await removeHostDir();
+    if (removalProblem !== '') {
+      rollbackErrors.push(removalProblem);
     }
     settleWorkspaceRow(db, workspaceId, envSettled ? null : 'uncertain', 'rolled_back');
     ledger.fail(trustOp, 'trust', err instanceof GovError ? err.code : 'E_CLAIM_PREP_FAILED', message);
@@ -281,9 +304,9 @@ export async function prepareWorkspace(
       } catch (cleanupErr) {
         errors.push(`jj.workspaceForget(${jjName}): ${errorMessage(cleanupErr)}`);
       }
-      // 宿主目录删除前先确认仍在锁定的 workspace 根下：适配器返回异位路径时宁可残留也不误删。
-      if (hostPath.startsWith(wsRoot)) {
-        rmSync(hostPath, { recursive: true, force: true });
+      const removalProblem = await removeHostDir();
+      if (removalProblem !== '') {
+        errors.push(removalProblem);
       }
       settleWorkspaceRow(db, workspaceId, envSettled ? null : 'uncertain', 'released');
     },
@@ -401,7 +424,7 @@ async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
  * - cleanup 只撤销本次增量：本次新建的条目整体删除，本次补写的 flag 移除。
  */
 export function createDefaultTrustProvision(): TrustProvision {
-  return async (workspaceRealPath: string) => {
+  const provision: TrustProvision = async (workspaceRealPath: string) => {
     const file = resolveClaudeConfigFile();
     let doc: Record<string, unknown>;
     let fileExisted: boolean;
@@ -463,4 +486,6 @@ export function createDefaultTrustProvision(): TrustProvision {
       },
     };
   };
+  // 说出信任条目写在哪个文件：命令路线的 agent 停在安全确认上时，错误信息要用它提醒人核对。
+  return Object.assign(provision, { configFile: resolveClaudeConfigFile });
 }

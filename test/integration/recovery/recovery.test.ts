@@ -1017,13 +1017,79 @@ test('M5 cleanup workspaceForget after（定向开发工作区）→ 已注销�
 // 专项：旧 writer 存活 / 任务替代 / 协调恢复
 // ===========================================================================
 
+/** 派工还算活着的 worker 状态，与 recovery.ts 判活用的那张表相同；那边没有导出它。 */
+const WRITER_ALIVE_STATES = new Set(['ready', 'running', 'pending', 'starting']);
+
+/**
+ * 读一次派工状态，旧 writer 不再存活就报「前提丢失」，不让换发继续做。
+ * 占位执行者用 low 启动，第一次回答在 2 到 12 秒后（gt-20261127-role-config 的 F18，在适配层测试的
+ * 指令上量的），再跑一条命令、发一条回报，派工就结算了；
+ * SP1 的前提是换发判活那一刻它还活着。
+ */
+async function requireWriterAlive(rail: Rail, dispatchId: string): Promise<void> {
+  const shown = await rail.orca.workerShow(dispatchId);
+  if (!WRITER_ALIVE_STATES.has(shown.raw.worker.state)) {
+    throw new Error(`前提丢失：执行者已结算(worker.state=${shown.raw.worker.state})，这条用例要求换发时旧 writer 仍存活: ${dispatchId}`);
+  }
+}
+
+/**
+ * 断言换发因旧 writer 存活而被拒。没有被拒时先查清是哪一种情况再报，两种情况的处置相反，见
+ * explainUnrefusedReplace。判活在 replaceExecutor 里面，上面读过状态到它判活之间还有一次 Orca
+ * 调用的时间，执行者可能正好在这段时间里结算。
+ */
+async function expectRefusedWhileWriterAlive(rail: Rail, dispatchId: string, replacing: Promise<unknown>): Promise<void> {
+  const refusal = await replacing.then(
+    () => null,
+    (err: unknown) => err,
+  );
+  if (refusal === null) {
+    assert.fail(await explainUnrefusedReplace(rail, dispatchId));
+  }
+  await expectGovError(Promise.reject(refusal), 'E_RECOVERY_WRITER_ALIVE', '仍存活');
+}
+
+/**
+ * 换发没有被拒绝的原因，按查得到的事实说，查不到的照实说查不到。
+ * 执行者其实还活着，或者这次换发动手停了一个没结算的旧执行者，都是 replaceExecutor 没有拒绝，
+ * 是这条用例要发现的缺陷，不是时机问题。旧执行者在这次换发停它之前就已经自己结算，才是前提丢失。
+ * 换发停旧派工经由夹具的 workerStop，stopCalls 里记着那次回执的 alreadySettled，为真说明停它时
+ * 它已经结算。重读派工状态自己失败时，也照样按这份回执把原因写出来。
+ */
+async function explainUnrefusedReplace(rail: Rail, dispatchId: string): Promise<string> {
+  const stop = rail.orca.stopCalls.find((call) => call.dispatch === dispatchId);
+  let state = '';
+  let reread = '';
+  try {
+    state = (await rail.orca.workerShow(dispatchId)).raw.worker.state;
+    reread = `重读派工状态 worker.state=${state}`;
+  } catch (err) {
+    reread = `重读派工状态失败：${err instanceof Error ? err.message : String(err)}`;
+  }
+  if (WRITER_ALIVE_STATES.has(state)) {
+    return `执行者仍存活，换发没有被拒绝：${reread}。这是 replaceExecutor 的缺陷，不是时机问题，不用重跑。`;
+  }
+  if (stop?.alreadySettled === true) {
+    return `前提丢失：换发没有被拒绝。${reread}。执行者在这次换发停它之前就已经自己结算，这条用例要求换发时旧 writer 仍存活。`;
+  }
+  if (stop?.alreadySettled === false) {
+    return `换发没有被拒绝。${reread}。旧执行者是这次换发停下的，停它的时候它还没有结算：这是 replaceExecutor 没有拒绝，不是前提丢失，不用重跑。`;
+  }
+  return `换发没有被拒绝。${reread}。没有这次换发停旧派工的回执，分不清执行者是判活之前自己结算的，还是被这次换发停下的。`;
+}
+
 test('SP1 旧 writer 仍存活 → E_RECOVERY_WRITER_ALIVE 且无重派', async () => {
   const rail = await buildRail(shared, 'sp1');
   const recovery = recoveryFor(rail, shared);
   const claim = await driveClaimed(rail, shared); // 不预停：worker 真实存活
   const startsBefore = rail.orca.realStarts.length;
 
-  await expectGovError(recovery.replaceExecutor({ taskId: rail.taskId, session: OPERATOR_SESSION }), 'E_RECOVERY_WRITER_ALIVE', '仍存活');
+  await requireWriterAlive(rail, claim.dispatchId);
+  await expectRefusedWhileWriterAlive(
+    rail,
+    claim.dispatchId,
+    recovery.replaceExecutor({ taskId: rail.taskId, session: OPERATOR_SESSION }),
+  );
   assert.equal(rail.orca.realStarts.length, startsBefore, '无重派');
   const row = shared.db.prepare('SELECT status FROM claims WHERE claim_id = ?').get(claim.claimId) as { status: string };
   assert.equal(row.status, 'DISPATCHED', '认领不动');

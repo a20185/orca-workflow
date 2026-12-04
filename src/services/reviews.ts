@@ -26,7 +26,7 @@
  *   applyTaskTransition 自带事务边界不可嵌套；单写入者纪律下两步之间无交错窗口。
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, realpathSync, rmSync } from 'node:fs';
+import { mkdirSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -42,11 +42,32 @@ import {
   verifyManualDecision,
   type EvidenceItem,
 } from './evidence.ts';
-import type { EnvLifecyclePort, JjVersionPort, OrcaMessagingPort } from './ports.ts';
+import type {
+  EnvLifecyclePort,
+  JjVersionPort,
+  OrcaMessagingPort,
+  OrcaSettlementPort,
+  OrcaTerminalPort,
+  TrustHandle,
+  TrustProvision,
+} from './ports.ts';
 import { isUncertainOutcome } from './ports.ts';
 import { loadDeclaredSpec, loadDeclaredSpecAny } from './tasks.ts';
 import { asEngineeringSpec } from '../domain/workflow-spec.ts';
-import { resolveStageAgentLaunch } from './model-channels.ts';
+import { modelEffortFields, resolveRoleLaunch } from './model-channels.ts';
+import { createDefaultTrustProvision, type StepLedger } from './workspaces.ts';
+import {
+  attachBudget,
+  commandReadyDeadlineMs,
+  commandTerminalTitle,
+  openCommandTerminal,
+  requireTerminalPort,
+  resolveReadyTimeoutMs,
+  resolveRequestBudgetMs,
+  trustProvisionNote,
+  type CommandTerminal,
+} from './command-launch.ts';
+import { removeGovWorkspaceDir } from './cleanup.ts';
 import { assertReviewAcceptAdmission, assertReviewAdmission, type ConcurrencyLimits } from './budgets.ts';
 import { recordExceptionNotification } from './status.ts';
 import {
@@ -90,6 +111,8 @@ export const REVIEW_EVENT_TYPES = {
   devEnvResumed: 'dev_env_resumed',
   returnRecoveryBlocked: 'return_recovery_blocked',
   returnCommentsFailed: 'return_comments_failed',
+  /** 命令路线的终端几步：开终端、等就绪、关终端。评审没有步骤账本，记成事件。 */
+  commandTerminal: 'review_command_terminal',
 } as const;
 
 function slugify(text: string): string {
@@ -98,6 +121,12 @@ function slugify(text: string): string {
 
 function randomId(prefix: string): string {
   return prefix + randomBytes(12).toString('base64url');
+}
+
+/** 适配层抛出的调用失败带上游错误码；不是这种错误时返回 null。 */
+function orcaErrorCodeOf(err: unknown): string | null {
+  const code = (err as { detail?: { orcaErrorCode?: unknown } } | null)?.detail?.orcaErrorCode;
+  return typeof code === 'string' ? code : null;
 }
 
 interface ReviewRow {
@@ -241,6 +270,40 @@ function setBlockedReason(db: DatabaseSync, taskId: string, reason: string): voi
   );
 }
 
+/**
+ * 评审没有步骤账本：operations 表只按认领和合并开单。命令路线的终端几步改记成事件，
+ * 形状照 StepLedger 的四个动作：开终端拿到句柄就落一行，再往下走；之后哪一步失败、
+ * 进程崩溃，都查得到这个终端。
+ */
+function createReviewTerminalLedger(db: DatabaseSync, taskId: string, reviewId: string, session: string): StepLedger {
+  let next = 0;
+  const record = (
+    status: 'IN_FLIGHT' | 'CONFIRMED' | 'FAILED' | 'UNCERTAIN',
+    step: string,
+    stage: string,
+    fields: Record<string, unknown>,
+  ): void => {
+    recordTaskEvent(db, taskId, REVIEW_EVENT_TYPES.commandTerminal, session, { reviewId, status, step, stage, ...fields });
+  };
+  return {
+    begin(stage, refs) {
+      next += 1;
+      const step = `${reviewId}:${stage}:${next}`;
+      record('IN_FLIGHT', step, stage, { refs });
+      return step;
+    },
+    confirm(step, stage, refs) {
+      record('CONFIRMED', step, stage, { refs });
+    },
+    fail(step, stage, code, message) {
+      record('FAILED', step, stage, { code, message });
+    },
+    uncertain(step, stage, message) {
+      record('UNCERTAIN', step, stage, { message });
+    },
+  };
+}
+
 // ---------------------------------------------------------------------------
 // 服务
 // ---------------------------------------------------------------------------
@@ -248,7 +311,12 @@ function setBlockedReason(db: DatabaseSync, taskId: string, reason: string): voi
 export interface ReviewServiceDeps {
   readonly db: DatabaseSync;
   readonly config: GovConfig;
-  readonly orca: OrcaMessagingPort;
+  /**
+   * 评审者候选被拒时要释放它的派工，用到 workerRelease。装配进来的端口是完整的 Orca 适配器
+   * 时一定有它；只承诺消息面的端口可以没有，这时被拒候选只停不释放，原因记进
+   * reviewer_rejected 事件。
+   */
+  readonly orca: OrcaMessagingPort & Partial<Pick<OrcaSettlementPort, 'workerRelease'>>;
   /** JjVersionPort（P2.3 起含 editRev）：评审工作区创建后必须把 @ 钉回受审提交（发现 M）。 */
   readonly jj: JjVersionPort;
   readonly env: EnvLifecyclePort;
@@ -259,6 +327,18 @@ export interface ReviewServiceDeps {
    * 数，达到上限抛 E_BUDGET_EXCEEDED（等待信号）。服务直连缺省不设门。
    */
   readonly concurrency?: ConcurrencyLimits | undefined;
+  /**
+   * 评审者走命令路线时，开终端之前给评审工作区预置信任；--agent 路线用不到它。缺省向
+   * 宿主 Claude 配置写入，和认领的缺省是同一个实现；单测必须注入假实现，不得写宿主配置。
+   */
+  readonly trustProvision?: TrustProvision | undefined;
+  /** 命令路线等 agent 就绪的时限，默认 60 秒；实际多久还受请求剩余时间限制（见 command-launch.ts）。 */
+  readonly commandReadyTimeoutMs?: number | undefined;
+  /**
+   * 命令路线按请求剩余时间限制等就绪和挂派工的时长时，用的请求处理时间上限。默认是宿主的
+   * 30 秒。不经宿主直接调用服务的调用方可以放宽。
+   */
+  readonly commandRequestBudgetMs?: number | undefined;
 }
 
 export interface ReviewSessionResult {
@@ -335,6 +415,8 @@ export interface ReviewService {
 export function createReviewService(deps: ReviewServiceDeps): ReviewService {
   const db = deps.db;
   const stepTimeoutMs = deps.stepTimeoutMs ?? 25_000;
+  const trustProvision = deps.trustProvision ?? createDefaultTrustProvision();
+  const commandRequestBudgetMs = resolveRequestBudgetMs(deps.commandRequestBudgetMs);
 
   /** 暂停开发环境（进评审前提）。失败（确定或不确定）一律认领 UNCERTAIN 转人工，不建评审。 */
   async function suspendDevEnv(taskId: string, session: string): Promise<void> {
@@ -384,6 +466,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     taskId: string,
     submission: SubmissionRow,
     session: string,
+    /** 请求进入服务层的时刻：命令路线按请求剩余时间限制等就绪和挂派工的时长。 */
+    requestStartedAt: number,
   ): Promise<ReviewSessionResult> {
     // P1.3 起联合读取一次：v1/v2 engineering 投影供预算/仓库面，v2 专属的
     // stageChannels 供评审者阶段通道解析（spec 不再二次读取声明事件）。
@@ -396,19 +480,44 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     }
 
     // T6.2 评审并发准入：在任何资源动作（暂停开发环境、建评审资源、评审者
-    // 派工）之前检查活动评审数；达到上限即等待，不改任何状态。
+    // 派工）之前检查活动评审数；达到上限即等待，不改任何状态。这道门数的是处于
+    // IN_REVIEW 的任务，建会话不改任务状态，硬上限由 reviewAccept 的同一道门守住，
+    // 所以后面的名单查询放在这道门之后不会让上限失效。
     if (deps.concurrency !== undefined) {
       assertReviewAdmission(db, taskId, deps.concurrency);
     }
 
-    // 评审者阶段通道（P1.3 消费面接线，codex-loop iter1 补登）：与 claims 的
-    // executor 接线同构（claims.ts:469-475 先例）——stageChannels['reviewer']
-    // 存在则经 settings 注入 agent Command，缺省沿用 agentPolicy.reviewer 的
-    // harness 本名。解析在任何资源动作之前：通道未登记、settings 缺失或形态
-    // 不支持是确定失败，fail-closed 拒绝建评审（§16.5），不得静默回落裸 harness。
-    const reviewerChannelId =
-      specAny.schemaVersion === 2 ? specAny.stageChannels['reviewer'] : undefined;
-    const reviewerLaunch = resolveStageAgentLaunch(deps.config, specAny.agentPolicy.reviewer, reviewerChannelId);
+    // 评审者角色解析（复查结构性规则、阶段通道、核对 agent 已安装）与 claims 的
+    // 执行者接线同构：在任何资源动作之前完成。任一项不满足都是确定失败，拒绝建
+    // 评审（§16.5），不得换用别的 agent 或模型启动。
+    const reviewerLaunch = await resolveRoleLaunch(deps.config, deps.orca, specAny, 'reviewer', stepTimeoutMs);
+    // 命令路线要用的终端端口：装配进来的端口没有终端那几个方法时，在暂停开发环境、建评审
+    // 资源之前就拒绝。评审者不写启动命令时用不到它。
+    const command = reviewerLaunch.command;
+    const terminalPort: OrcaTerminalPort | null = command !== undefined ? requireTerminalPort(deps.orca, 'reviewer') : null;
+
+    // 等待 Orca 期间另一路可能已经为同一个提交建好了评审。建会话不改任务状态，单比状态
+    // 发现不了它；不拦的话会建出第二个评审工作区、容器和评审者派工。所以把 onMergeReady
+    // 入口的幂等判断在这里再做一次，顺序也和入口一样，先判幂等再比状态：两处对同一份库
+    // 给出同一个结局，返回已有的评审。先到的评审已经被接受、任务进了 IN_REVIEW 时，
+    // 后到的这一路也是拿到已有的评审，不是报状态变化。
+    // 它只拦得住「先到的那一路已经建完，后到的才拿到名单」。两路同时放开仍然会各建一个，
+    // 那需要评审行写入时的互斥，这次不做。
+    const raced = existingReviewSession(taskId, submission.submissionId);
+    if (raced !== undefined) {
+      return raced;
+    }
+
+    // 等待 Orca 期间任务状态可能变了，比如被取消。下面的第一个动作是暂停开发环境，
+    // 之后还会建评审工作区、容器并派发评审者；给一个状态已经变了任务做这些，取消
+    // 路径登记的清理收不住它们，所以状态和进入本函数时不一致就拒绝。
+    const latestStatus = String(db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskId)?.status);
+    if (latestStatus !== String(task?.status)) {
+      throw new GovError(
+        'E_REQUEST_INVALID',
+        `任务状态在解析评审者期间发生变化(${String(task?.status)} 变成 ${latestStatus})，不建评审: ${taskId}`,
+      );
+    }
 
     // 暂停开发环境：评审期间执行者不得再写受审工作副本。
     await suspendDevEnv(taskId, session);
@@ -441,10 +550,47 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     const seq = count + 1;
     const reviewId = randomId(REVIEW_ID_PREFIX);
     const jjName = `gr-${slugify(taskId)}-${seq}`;
-    const wsRoot = join(repo.hostPath, '.gov-workspaces');
+    const repoHostPath = repo.hostPath;
+    const wsRoot = join(repoHostPath, '.gov-workspaces');
     const wsPath = join(wsRoot, jjName);
+    // 等就绪最迟的时刻和挂派工的时限都从请求进入这里起算：建评审工作区、容器用掉的时间算在
+    // 里面，评审者被拒换人时前一个候选用掉的时间也算在里面。
+    const readyDeadlineMs = commandReadyDeadlineMs(requestStartedAt, commandRequestBudgetMs);
     const workspaceId = randomId(WORKSPACE_ID_PREFIX);
     let hostPath: string | undefined;
+    /** 命令路线给当前候选开的终端；候选被拒、建评审失败时关掉，关掉后置回 undefined。 */
+    let commandTerminal: CommandTerminal | undefined;
+    /** 命令路线给评审工作区预置的信任；建评审失败时随工作区一起撤销。 */
+    let commandTrustHandle: TrustHandle | undefined;
+    /**
+     * 命令路线的终端没能关掉时为真。评审的工作区还在被那个终端使用，这次不能回收任何
+     * 评审资源，交人工处理。
+     */
+    let resourcesKept = false;
+    const terminalLedger = createReviewTerminalLedger(db, taskId, reviewId, session);
+
+    /**
+     * 命令路线的终端用不上了，关掉它。关不掉时置 resourcesKept 并返回没关掉的原因；调用方
+     * 这时不能回收评审资源。
+     */
+    async function discardCommandTerminal(terminal: CommandTerminal, reason: string): Promise<string | null> {
+      const closed = await terminal.close(reason);
+      if (closed.ok) {
+        commandTerminal = undefined;
+        return null;
+      }
+      resourcesKept = true;
+      return closed.message;
+    }
+
+    /** 终端没能关掉时抛出的错误：写明留在外的评审资源，人按它清理。 */
+    function terminalKeptError(terminal: CommandTerminal, cause: string, closeError: string): GovError {
+      return new GovError(
+        'E_CLEANUP_FAILED',
+        `建评审失败(${cause})，命令路线的终端 ${terminal.handle} 又没能关掉(${closeError})。` +
+          `评审的工作区 ${hostPath ?? workspaceId}、它的容器和这个终端都没有回收，需要人工处理后才能再建评审: ${taskId}`,
+      );
+    }
 
     /** 确定失败的资源回收（尽力而为）：评审环境 → 评审工作区。 */
     async function rollbackWorkspace(envInstanceId: string | null): Promise<string[]> {
@@ -458,13 +604,29 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
           errors.push(`env.destroy(${envInstanceId}): ${errorMessage(cleanupErr)}`);
         }
       }
+      if (commandTrustHandle !== undefined) {
+        try {
+          await commandTrustHandle.cleanup();
+        } catch (cleanupErr) {
+          errors.push(`trust.cleanup: ${errorMessage(cleanupErr)}`);
+        }
+      }
       try {
         await withStepTimeout(deps.jj.workspaceForget(jjName), stepTimeoutMs, 'review_rollback_ws');
       } catch (cleanupErr) {
         errors.push(`jj.workspaceForget(${jjName}): ${errorMessage(cleanupErr)}`);
       }
-      if (hostPath !== undefined && hostPath.startsWith(wsRoot)) {
-        rmSync(hostPath, { recursive: true, force: true });
+      // 目录的守卫和删除都在 removeGovWorkspaceDir 里：配置里的仓库路径带符号链接时，拿拼出来
+      // 的根比前缀会比不上，以前这时目录悄悄留下来，也不报错。
+      if (hostPath !== undefined) {
+        try {
+          const problem = await removeGovWorkspaceDir({ workspaceHostPath: hostPath, repoHostPath });
+          if (problem !== null) {
+            errors.push(problem);
+          }
+        } catch (cleanupErr) {
+          errors.push(`工作区目录 ${hostPath} 没有删除: ${errorMessage(cleanupErr)}`);
+        }
       }
       db.prepare('UPDATE workspaces SET env_status = ?, cleanup_status = ? WHERE workspace_id = ?').run(
         envSettled ? null : 'uncertain',
@@ -516,28 +678,154 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       // dispatchId）；命中禁任身份即停掉该派工换下一候选。
       let chosen: { dispatchId: string; identity: string } | undefined;
       for (let attempt = 1; attempt <= REVIEWER_CANDIDATE_LIMIT; attempt++) {
-        const started = await withStepTimeout(
-          deps.orca.workerStart({
-            task: String(orcaTaskId),
-            worktree: `path:${hostPath}`,
-            agent: reviewerLaunch.agent,
-          }),
-          stepTimeoutMs,
-          'review_worker_start',
-        );
-        const raw = started.raw as { sessionId?: unknown; dispatchId: string };
+        if (command !== undefined && terminalPort !== null) {
+          // 信任预置排在开终端之前：没有预置信任时 Claude Code 停在安全确认上，起不来。
+          commandTrustHandle ??= await withStepTimeout(trustProvision(hostPath), stepTimeoutMs, 'review_trust');
+          // 每个候选之前都会看请求剩余时间（在 openCommandTerminal 里）：从开终端到挂上派工至少
+          // 要十几秒，不够就不开这个候选的终端，按请求时间不够失败，不把账算在命令头上。
+          const opened = await openCommandTerminal(
+            {
+              orca: terminalPort,
+              ledger: terminalLedger,
+              stepTimeoutMs,
+              readyTimeoutMs: resolveReadyTimeoutMs(deps.commandReadyTimeoutMs),
+              readyDeadlineMs,
+              requestStartedAt,
+            },
+            {
+              worktree: `path:${hostPath}`,
+              command,
+              title: commandTerminalTitle('reviewer', taskId),
+              trustNote: trustProvisionNote(trustProvision),
+              refs: { reviewId, attempt, workspaceId },
+            },
+          );
+          if (!opened.ok) {
+            if (opened.uncertain) {
+              // 终端可能已经开出来却没拿到句柄，或者没能关掉：评审资源不回收，交人工。
+              resourcesKept = true;
+              throw new GovError(
+                'E_CLEANUP_FAILED',
+                `评审者启动结果不确定(阶段 ${opened.stage})，评审的工作区 ${hostPath}、它的容器和可能开出来的终端都没有回收，需要人工处理: ${opened.message}`,
+              );
+            }
+            throw new GovError('E_CLAIM_PREP_FAILED', `评审者启动失败(阶段 ${opened.stage}): ${opened.message}`);
+          }
+          const candidateTerminal = opened.terminal;
+          commandTerminal = candidateTerminal;
+          // 等就绪期间另一路可能已经建好同一提交的评审，任务状态也可能变了。和等 Orca 名单
+          // 之后一样，把入口的两个判断再做一次；不成立就关终端、回收这一路的资源。
+          const racedWhileWaiting = existingReviewSession(taskId, submission.submissionId);
+          if (racedWhileWaiting !== undefined) {
+            const closeError = await discardCommandTerminal(candidateTerminal, 'another_review_exists');
+            if (closeError !== null) {
+              throw terminalKeptError(candidateTerminal, '同一提交已有评审', closeError);
+            }
+            await rollbackWorkspace(envInstanceId);
+            return racedWhileWaiting;
+          }
+          const statusAfterWait = String(db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskId)?.status);
+          if (statusAfterWait !== String(task?.status)) {
+            throw new GovError(
+              'E_REQUEST_INVALID',
+              `任务状态在等评审者就绪期间发生变化(${String(task?.status)} 变成 ${statusAfterWait})，不建评审: ${taskId}`,
+            );
+          }
+        }
+        // 挂派工之前看请求剩余时间，不够就不挂：这时去挂，做完多半在宿主回超时之后，评审者
+        // 起来了而令牌没人拿得到。不挂就关终端、回收评审资源，按失败报出去。
+        let attachStepTimeoutMs = stepTimeoutMs;
+        if (commandTerminal !== undefined) {
+          const budget = attachBudget(readyDeadlineMs, stepTimeoutMs);
+          if (!budget.ok) {
+            const closeError = await discardCommandTerminal(commandTerminal, 'request_budget');
+            if (closeError !== null) {
+              throw terminalKeptError(commandTerminal, '请求剩余时间不够，没有挂派工', closeError);
+            }
+            throw new GovError('E_CLAIM_PREP_FAILED', `${budget.message}。这一轮评审没有建成，评审资源已经回收`);
+          }
+          attachStepTimeoutMs = budget.stepTimeoutMs;
+        }
+        let raw: { sessionId?: unknown; dispatchId: string };
+        try {
+          const started = await withStepTimeout(
+            commandTerminal !== undefined
+              ? deps.orca.workerStart({
+                  task: String(orcaTaskId),
+                  worktree: `path:${hostPath}`,
+                  terminal: commandTerminal.handle,
+                })
+              : deps.orca.workerStart({
+                  task: String(orcaTaskId),
+                  worktree: `path:${hostPath}`,
+                  agent: reviewerLaunch.agent,
+                  ...modelEffortFields(reviewerLaunch),
+                }),
+            // 挂派工做完得越晚，结果越可能被宿主丢掉，所以命令路线这一步不超过请求剩下的时间。
+            attachStepTimeoutMs,
+            'review_worker_start',
+          );
+          raw = started.raw as { sessionId?: unknown; dispatchId: string };
+        } catch (err) {
+          if (err instanceof Error && orcaErrorCodeOf(err) === 'task_not_startable') {
+            // 错误码和原始输出都保留，只把原因补进信息。评审者派工用的是执行者同一个 Orca 任务，
+            // 一个任务同时只能有一个活着的派工；另建任务的做法见 docs/pilot/README.md 的发现 G。
+            err.message =
+              `${err.message}。执行者的派工还没有结算，Orca 不允许在同一个任务上再派评审者`;
+            throw err;
+          }
+          if (isUncertainOutcome(err) && commandTerminal !== undefined) {
+            // 派工可能已经挂上去并在运行，终端不能关，评审资源也不能回收。错误码保持原样，
+            // 信息里写明留下了什么。
+            resourcesKept = true;
+            throw new GovError(
+              err instanceof GovError ? err.code : 'E_ORCA_CALL_FAILED',
+              `${errorMessage(err)}。挂派工的结果不确定，派工可能已经挂上去并在运行：评审的工作区 ${hostPath}、` +
+                `它的容器 ${envInstanceId} 和终端 ${commandTerminal.handle} 都没有回收，需要人工处理`,
+            );
+          }
+          throw err;
+        }
         const identity = typeof raw.sessionId === 'string' && raw.sessionId.length > 0 ? raw.sessionId : raw.dispatchId;
         const rule = reviewerRejectionRule(db, taskId, identity);
         if (rule === null) {
           chosen = { dispatchId: raw.dispatchId, identity };
           break;
         }
-        // 换人前先停掉被拒候选的派工（尽力而为，失败随拒绝事件一并留档）。
-        let workerStopFailed: string | undefined;
+        // 换人前先结束被拒候选。命令路线的派工挂在 gov 开的终端上，Orca 停不掉它，关掉终端它
+        // 才结束（2026-11-29 实测），所以顺序是关终端、停派工、释放派工。后两步尽力而为，失败
+        // 随拒绝事件留档；被拒的候选没有评审行，收尾时不会再有清理项来补做。
+        const rejectedTerminal = commandTerminal;
+        if (rejectedTerminal !== undefined) {
+          const closeError = await discardCommandTerminal(rejectedTerminal, 'reviewer_rejected');
+          if (closeError !== null) {
+            // 终端关不掉，评审资源不能回收，交人工。先把拒绝这件事记下来，再抛错。
+            recordTaskEvent(db, taskId, REVIEW_EVENT_TYPES.reviewerRejected, session, {
+              reviewId,
+              identity,
+              rule,
+              dispatchId: raw.dispatchId,
+              attempt,
+              launchTerminal: rejectedTerminal.handle,
+              terminalCloseFailed: closeError,
+            });
+            throw terminalKeptError(rejectedTerminal, '候选评审者命中身份禁任', closeError);
+          }
+        }
+        const settlementErrors: string[] = [];
         try {
           await withStepTimeout(deps.orca.workerStop(raw.dispatchId), stepTimeoutMs, 'review_worker_stop');
         } catch (stopErr) {
-          workerStopFailed = errorMessage(stopErr);
+          settlementErrors.push(`workerStop(${raw.dispatchId}): ${errorMessage(stopErr)}`);
+        }
+        if (deps.orca.workerRelease === undefined) {
+          settlementErrors.push(`workerRelease(${raw.dispatchId}): 装配进来的 Orca 端口没有释放派工的方法`);
+        } else {
+          try {
+            await withStepTimeout(deps.orca.workerRelease(raw.dispatchId), stepTimeoutMs, 'review_worker_release');
+          } catch (releaseErr) {
+            settlementErrors.push(`workerRelease(${raw.dispatchId}): ${errorMessage(releaseErr)}`);
+          }
         }
         recordTaskEvent(db, taskId, REVIEW_EVENT_TYPES.reviewerRejected, session, {
           reviewId,
@@ -545,7 +833,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
           rule,
           dispatchId: raw.dispatchId,
           attempt,
-          ...(workerStopFailed !== undefined ? { workerStopFailed } : {}),
+          ...(settlementErrors.length > 0 ? { settlementErrors } : {}),
+          ...(rejectedTerminal !== undefined ? { launchTerminal: rejectedTerminal.handle } : {}),
         });
       }
       if (chosen === undefined) {
@@ -616,11 +905,16 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         workspaceId,
         envInstanceId,
         round: seq,
-        // P1.3 审计（与 claim_worker_start 的 agent/通道回执同构）：本次派发实际
-        // 使用的 agent 值（harness 或 agent Command）与通道回执。
+        // 审计（与 claim_worker_start 的 agent/模型/通道回执同构）：本次派发实际
+        // 使用的 agent 值（agent 名或 agent Command）、角色写的模型与推理强度、通道回执。
         agent: reviewerLaunch.agent,
+        ...modelEffortFields(reviewerLaunch),
         ...(reviewerLaunch.receipt !== undefined
           ? { channelId: reviewerLaunch.receipt.channelId, settingsPath: reviewerLaunch.receipt.settingsPath }
+          : {}),
+        // 命令路线：命令原样记下；launchTerminal 是 gov 为评审者开的终端，收尾时按它关终端。
+        ...(command !== undefined && commandTerminal !== undefined
+          ? { command, launchTerminal: commandTerminal.handle }
           : {}),
       });
 
@@ -638,9 +932,17 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         idempotentReplay: false,
       };
     } catch (err) {
-      if (isUncertainOutcome(err)) {
-        // 结果不确定：资源不回收（外部可能仍在建），交人工处置。
+      if (isUncertainOutcome(err) || resourcesKept) {
+        // 结果不确定：资源不回收（外部可能仍在建），交人工处置。命令路线的终端没能关掉时
+        // 同样不回收：评审的工作区还在被那个终端使用。
         throw err;
+      }
+      // 命令路线先关终端，再回收评审资源；关不掉时资源留下，交人工。
+      if (commandTerminal !== undefined) {
+        const closeError = await discardCommandTerminal(commandTerminal, 'review_create_failed');
+        if (closeError !== null) {
+          throw terminalKeptError(commandTerminal, errorMessage(err), closeError);
+        }
       }
       // no_reviewer 已自行回收；其余确定失败在此统一回收后原样上抛。
       if (!(err instanceof GovError && err.code === 'E_NO_REVIEWER')) {
@@ -658,7 +960,37 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     }
   }
 
+  /**
+   * 同一个提交的活跃评审（结论未出、也没有被作废）已经建好时，返回它的既有事实；
+   * 没有这样的评审就返回 undefined。重复轮询走这条幂等分支：不二次暂停开发环境、
+   * 不重复建资源，评审者令牌只在首次创建时发过，这里是 null。
+   */
+  function existingReviewSession(taskId: string, submissionId: string): ReviewSessionResult | undefined {
+    const existing = latestReviewFor(db, submissionId);
+    if (existing === undefined || existing.verdict !== 'aborted' || isReviewDead(db, taskId, existing.reviewId)) {
+      return undefined;
+    }
+    const wsRow =
+      existing.workspaceId === null
+        ? undefined
+        : db.prepare('SELECT env_instance_id FROM workspaces WHERE workspace_id = ?').get(existing.workspaceId);
+    return {
+      taskId,
+      reviewId: existing.reviewId,
+      submissionId,
+      reviewerSession: existing.reviewerSession ?? '',
+      reviewerToken: null,
+      reviewerCapabilityId: null,
+      workspaceId: existing.workspaceId ?? '',
+      envInstanceId: wsRow?.env_instance_id === null || wsRow?.env_instance_id === undefined ? '' : String(wsRow.env_instance_id),
+      dispatchId: existing.dispatchId ?? '',
+      taskStatus: String(db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskId)?.status),
+      idempotentReplay: true,
+    };
+  }
+
   async function onMergeReady(input: { taskId: string; session: string }): Promise<ReviewSessionResult> {
+    const requestStartedAt = Date.now();
     const task = db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(input.taskId);
     if (task === undefined) {
       throw new GovError('E_NOT_FOUND', `任务不存在: ${input.taskId}`);
@@ -667,30 +999,10 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     if (submission === undefined) {
       throw new GovError('E_REQUEST_INVALID', `任务无可审提交(onMergeReady): ${input.taskId}`);
     }
-    const existing = latestReviewFor(db, submission.submissionId);
-    if (
-      existing !== undefined &&
-      existing.verdict === 'aborted' &&
-      !isReviewDead(db, input.taskId, existing.reviewId)
-    ) {
-      // 重复轮询的幂等分支：同一提交的活跃评审已建，返回既有事实（不二次暂停/建资源）。
-      const wsRow =
-        existing.workspaceId === null
-          ? undefined
-          : db.prepare('SELECT env_instance_id FROM workspaces WHERE workspace_id = ?').get(existing.workspaceId);
-      return {
-        taskId: input.taskId,
-        reviewId: existing.reviewId,
-        submissionId: submission.submissionId,
-        reviewerSession: existing.reviewerSession ?? '',
-        reviewerToken: null,
-        reviewerCapabilityId: null,
-        workspaceId: existing.workspaceId ?? '',
-        envInstanceId: wsRow?.env_instance_id === null || wsRow?.env_instance_id === undefined ? '' : String(wsRow.env_instance_id),
-        dispatchId: existing.dispatchId ?? '',
-        taskStatus: String(task.status),
-        idempotentReplay: true,
-      };
+    // 重复轮询的幂等分支：同一提交的活跃评审已建，返回既有事实（不二次暂停/建资源）。
+    const existing = existingReviewSession(input.taskId, submission.submissionId);
+    if (existing !== undefined) {
+      return existing;
     }
     if (String(task.status) !== 'REVIEW_REQUESTED') {
       throw new GovError(
@@ -698,7 +1010,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
         `任务状态 ${String(task.status)} 不可建评审(须 REVIEW_REQUESTED): ${input.taskId}`,
       );
     }
-    return createReviewSession(input.taskId, submission, input.session);
+    return createReviewSession(input.taskId, submission, input.session, requestStartedAt);
   }
 
   async function reviewRequest(input: {
@@ -707,6 +1019,8 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
     tokenClaimId: string | null;
     session: string;
   }): Promise<ReviewSessionResult> {
+    // 命令路线要按请求剩余时间限制等就绪的时长，从进入这里起算。
+    const requestStartedAt = Date.now();
     if (input.tokenClaimId === null || input.tokenClaimId !== input.claimId) {
       throw new GovError(
         'E_REVIEW_REQUEST_INVALID',
@@ -767,7 +1081,7 @@ export function createReviewService(deps: ReviewServiceDeps): ReviewService {
       );
     }
 
-    const sessionResult = await createReviewSession(input.taskId, submission, input.session);
+    const sessionResult = await createReviewSession(input.taskId, submission, input.session, requestStartedAt);
     const transition = applyTaskTransition(db, input.taskId, 'review_request', {
       actor: input.session,
       payload: { reviewId: sessionResult.reviewId, submissionId: submission.submissionId },
@@ -1223,6 +1537,10 @@ export interface ReviewHandlersDeps {
   readonly stepTimeoutMs?: number | undefined;
   /** T6.2 评审并发准入；生产装配注入（见 ReviewServiceDeps.concurrency）。 */
   readonly concurrency?: ConcurrencyLimits | undefined;
+  /** 评审者走命令路线时的信任预置（见 ReviewServiceDeps.trustProvision）。 */
+  readonly trustProvision?: TrustProvision | undefined;
+  /** 命令路线等就绪的时限（见 ReviewServiceDeps.commandReadyTimeoutMs）。 */
+  readonly commandReadyTimeoutMs?: number | undefined;
 }
 
 function buildService(deps: ReviewHandlersDeps, ctx: ActionContext): ReviewService {
@@ -1234,6 +1552,8 @@ function buildService(deps: ReviewHandlersDeps, ctx: ActionContext): ReviewServi
     env: deps.env,
     ...(deps.stepTimeoutMs !== undefined ? { stepTimeoutMs: deps.stepTimeoutMs } : {}),
     ...(deps.concurrency !== undefined ? { concurrency: deps.concurrency } : {}),
+    ...(deps.trustProvision !== undefined ? { trustProvision: deps.trustProvision } : {}),
+    ...(deps.commandReadyTimeoutMs !== undefined ? { commandReadyTimeoutMs: deps.commandReadyTimeoutMs } : {}),
   });
 }
 

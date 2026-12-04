@@ -15,8 +15,9 @@ import { openDatabase } from '../../../src/db/database.ts';
 import { migrate } from '../../../src/db/migrations.ts';
 import type { GovConfig } from '../../../src/config.ts';
 import { GovError } from '../../../src/domain/errors.ts';
-import type { WorkerStartReceipt } from '../../../src/adapters/orca.ts';
+import type { AgentInstalledReceipt, WorkerStartReceipt } from '../../../src/adapters/orca.ts';
 import type { CreateReceipt } from '../../../src/adapters/environment.ts';
+import { FakeAgentCatalog } from '../claims/testing.ts';
 import type {
   EnvLifecyclePort,
   JjVersionPort,
@@ -115,6 +116,8 @@ export class FakeReviewOrca implements OrcaMessagingPort {
     readonly task: string;
     readonly worktree: string;
     readonly agent?: string;
+    readonly model?: string;
+    readonly effort?: string;
   }> = [];
   readonly workerStopCalls: string[] = [];
   readonly sendCalls: Array<{
@@ -124,6 +127,7 @@ export class FakeReviewOrca implements OrcaMessagingPort {
     readonly body: string;
   }> = [];
   failSend: Error | null = null;
+  readonly agentCatalog = new FakeAgentCatalog();
   /** agent → 评审者身份队列（耗尽后新身份 sess-N，永不命中禁任）。 */
   readonly identitiesByAgent = new Map<string, string[]>();
   private nextDispatch = 1;
@@ -137,10 +141,16 @@ export class FakeReviewOrca implements OrcaMessagingPort {
     return { ok: true, raw: { task: { id: `ot-${this.nextDispatch++}`, run_id: 'run-1', status: 'ready' } } };
   }
 
+  async agentInstalled(): Promise<{ ok: true; raw: AgentInstalledReceipt }> {
+    return this.agentCatalog.list();
+  }
+
   async workerStart(input: {
     readonly task: string;
     readonly worktree: string;
     readonly agent?: string;
+    readonly model?: string;
+    readonly effort?: string;
     readonly terminal?: string;
     readonly retryOf?: string;
     readonly repo?: string;
@@ -150,6 +160,8 @@ export class FakeReviewOrca implements OrcaMessagingPort {
       task: input.task,
       worktree: input.worktree,
       ...(input.agent !== undefined ? { agent: input.agent } : {}),
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.effort !== undefined ? { effort: input.effort } : {}),
     });
     const dispatchId = `disp-${this.nextDispatch++}`;
     const queue = input.agent !== undefined ? this.identitiesByAgent.get(input.agent) : undefined;

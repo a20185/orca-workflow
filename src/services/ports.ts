@@ -8,9 +8,13 @@
  * 单测中按阶段中断」的前提，也是错误分类（确定失败 vs 结果不确定）的契约面。
  */
 import type {
+  AgentInstalledReceipt,
   createOrcaAdapter,
   RunReceipt,
   TaskReceipt,
+  TerminalCloseReceipt,
+  TerminalCreateReceipt,
+  TerminalReadReceipt,
   WorkerListReceipt,
   WorkerSettleReceipt,
   WorkerShowReceipt,
@@ -37,9 +41,10 @@ export interface OrcaPort {
     readonly parent?: string | undefined;
   }): Promise<{ ok: true; raw: TaskReceipt }>;
   /**
-   * agent 的两种取值（P1.3）：无阶段通道时为 harness 本名（agentPolicy 选择）；
+   * agent 的两种取值（P1.3）：无阶段通道时为 agent 名（任务书角色写的 agent）；
    * 有阶段通道时为 agent Command（如 `claude --settings <绝对路径>`），settings
    * 只经该命令字符串注入——workerStart 没有 settings 参数，CLI 也没有该旗标。
+   * model/effort 是角色带的模型与推理强度，没给就不带键。
    * run 是调用方已知的 Run 钉扎（P1.1 串扰防护）：提供时适配器显式携带 --run，
    * 不再依赖机器级当前 Run 绑定；缺省沿用适配器构造期的钉扎或旧解析行为。
    */
@@ -47,12 +52,22 @@ export interface OrcaPort {
     readonly task: string;
     readonly worktree: string;
     readonly agent?: string | undefined;
+    readonly model?: string | undefined;
+    readonly effort?: string | undefined;
     readonly terminal?: string | undefined;
     readonly retryOf?: string | undefined;
     readonly repo?: string | undefined;
     readonly name?: string | undefined;
     readonly run?: string | undefined;
   }): Promise<{ ok: true; raw: WorkerStartReceipt }>;
+  /**
+   * 本机 Orca 已安装、能启动的 agent 名单（只读）；启动前核对 agent 用。
+   *
+   * 放在基础端口上，不按下面的惯例做成扩展端口：认领服务只依赖基础端口
+   * （ClaimServiceDeps.orca 的类型就是 OrcaPort），而认领在写认领行之前必须核对
+   * 这份名单。做成扩展端口就得让认领服务和它的全部调用方换端口类型。
+   */
+  agentInstalled(): Promise<{ ok: true; raw: AgentInstalledReceipt }>;
 }
 
 /** jj 端口：claim 建 workspace；失败清理 forget（目录由服务层删除）。 */
@@ -95,7 +110,14 @@ export interface TrustHandle {
 }
 
 /** 向宿主 Claude 配置写入工作区信任条目；已信任则不写盘（幂等）。 */
-export type TrustProvision = (workspaceRealPath: string) => Promise<TrustHandle>;
+export interface TrustProvision {
+  /**
+   * 信任条目写在哪个配置文件里。命令路线的 agent 停在安全确认上时，错误信息要说出这个文件，
+   * 让人核对它和启动命令起的 Claude Code 读的是不是同一个。不往文件写的实现没有这个属性。
+   */
+  readonly configFile?: () => string;
+  (workspaceRealPath: string): Promise<TrustHandle>;
+}
 
 /** worker-start 成功态（T2.1 实测：ready 回执带 terminalHandle、无残留资源）。 */
 export function isWorkerStartReady(receipt: WorkerStartReceipt): boolean {
@@ -253,6 +275,48 @@ const _orcaSettlementAdapterIsPortable: OrcaSettlementPort = undefined as unknow
 >;
 void _jjMergeAdapterIsPortable;
 void _orcaSettlementAdapterIsPortable;
+
+// ---------------------------------------------------------------------------
+// 终端扩展端口：命令路线（任务书角色写了 command）开终端、读画面、关终端。按上面的
+// 惯例以 extends 基础端口的方式新增，不改基础端口：不走命令路线的装配和它们的假端口
+// 只需满足基础端口。走命令路线的启动点在创建任何资源之前用 asTerminalPort 确认端口
+// 上有这三个方法。
+// ---------------------------------------------------------------------------
+
+export interface OrcaTerminalPort extends OrcaPort {
+  /** 在工作区里开一个终端并把命令敲进去；命令原样交给 Orca。 */
+  terminalCreate(input: {
+    readonly worktree: string;
+    readonly title: string;
+    readonly command: string;
+  }): Promise<{ ok: true; raw: TerminalCreateReceipt }>;
+  /** 读终端画面。 */
+  terminalRead(input: {
+    readonly terminal: string;
+    readonly limit?: number | undefined;
+  }): Promise<{ ok: true; raw: TerminalReadReceipt }>;
+  /** 关掉 gov 自己开的终端。 */
+  terminalClose(terminal: string): Promise<{ ok: true; raw: TerminalCloseReceipt }>;
+}
+
+const _orcaTerminalAdapterIsPortable: OrcaTerminalPort = undefined as unknown as ReturnType<
+  typeof createOrcaAdapter
+>;
+void _orcaTerminalAdapterIsPortable;
+
+/**
+ * 端口有没有终端扩展端口的那三个方法，有就按终端端口返回，没有返回 null。服务依赖的
+ * 端口类型是基础端口或别的扩展端口，真实适配器有这三个方法，测试里的假端口不一定有，
+ * 所以在用之前按运行时的事实判断，不靠类型断言直接当它有。
+ */
+export function asTerminalPort(orca: OrcaPort): OrcaTerminalPort | null {
+  const candidate = orca as Partial<OrcaTerminalPort>;
+  return typeof candidate.terminalCreate === 'function' &&
+    typeof candidate.terminalRead === 'function' &&
+    typeof candidate.terminalClose === 'function'
+    ? (orca as OrcaTerminalPort)
+    : null;
+}
 
 // ---------------------------------------------------------------------------
 // T4.1 恢复层扩展端口：只读外部事实查询（verify-external 的查明面）与协调

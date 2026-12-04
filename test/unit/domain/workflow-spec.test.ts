@@ -155,6 +155,317 @@ test('stageChannels 允许为空对象（不引用任何通道）', () => {
   parseWorkflowSpec(researchV2({ stageChannels: {} }), noChannelConfig);
 });
 
+test('v2 三种分型的 agentPolicy 与 v1 同一口径：字符串、不写都能解析，对象写法的结构约束一致', () => {
+  for (const build of [engineeringV2, researchV2, experimentV2]) {
+    const string = parseWorkflowSpec(build({ agentPolicy: { executor: 'omp', reviewer: 'claude' } }), config);
+    assert.deepEqual(string.agentPolicy, { executor: 'omp', reviewer: 'claude' });
+
+    const withoutPolicy = build();
+    delete withoutPolicy['agentPolicy'];
+    const absent = parseWorkflowSpec(withoutPolicy, config);
+    assert.equal(Object.hasOwn(absent, 'agentPolicy'), false, '不写 agentPolicy 时解析结果不带这个键');
+
+    const agentOnly = parseWorkflowSpec(
+      build({ agentPolicy: { executor: { agent: 'omp' }, reviewer: { agent: 'codex' } } }),
+      config,
+    );
+    assert.deepEqual(agentOnly.agentPolicy, { executor: { agent: 'omp' }, reviewer: { agent: 'codex' } });
+
+    expectCode(
+      'E_SPEC_INVALID',
+      () => parseWorkflowSpec(build({ agentPolicy: { executor: { agent: 'omp', effort: 'max' } } }), config),
+    );
+    expectCode(
+      'E_SPEC_INVALID',
+      () => parseWorkflowSpec(build({ agentPolicy: { executor: { agent: 'omp', settings: '/tmp/x.json' } } }), config),
+    );
+  }
+
+  // 只有工程任务可以给角色写模型和强度（见下面「研究和实验任务」那条规则）。
+  const role = { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' };
+  const engineering = parseWorkflowSpec(engineeringV2({ agentPolicy: { executor: role, reviewer: role } }), config);
+  assert.deepEqual(engineering.agentPolicy, { executor: role, reviewer: role });
+});
+
+// ---------------------------------------------------------------------------
+// 登记时拒绝的结构性规则（assertAgentRoleUsable）：任务书登记后不能改，这些冲突
+// 不等到启动时才拒绝。执行者对应 executor 阶段，评审者对应 reviewer 阶段。
+// ---------------------------------------------------------------------------
+
+test('登记时拒绝：角色写了模型或强度，同时它对应的阶段声明了通道', () => {
+  const cases: Array<
+    [stageChannels: Record<string, string>, agentPolicy: Record<string, unknown>, role: string, stage: string, written: string]
+  > = [
+    [{ executor: 'chan-a' }, { executor: { agent: 'omp', model: 'm', effort: 'max' } }, '执行者', 'executor', 'model、effort'],
+    [{ executor: 'chan-a' }, { executor: { agent: 'opencode', model: 'm' } }, '执行者', 'executor', 'model'],
+    [{ reviewer: 'chan-a' }, { executor: 'opencode', reviewer: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' } }, '评审者', 'reviewer', 'model、effort'],
+    [{ reviewer: 'chan-a' }, { reviewer: { agent: 'claude', effort: 'high', model: 'glm' } }, '评审者', 'reviewer', 'model、effort'],
+  ];
+  for (const [stageChannels, agentPolicy, role, stage, written] of cases) {
+    const err = expectCode('E_ROLE_CHANNEL_CONFLICT', () => parseWorkflowSpec(engineeringV2({ stageChannels, agentPolicy }), config));
+    assert.ok(err.message.includes(`阶段 ${stage} 声明了通道 chan-a，${role}角色又写了 ${written}`), err.message);
+    assert.ok(err.message.includes('这里写的模型和强度不起作用'), err.message);
+    assert.ok(err.message.includes('通道和 agent 对象只能选一种'), err.message);
+    assert.ok(err.message.includes(`要用这个模型和强度，删掉 ${stage} 阶段的通道`), err.message);
+    assert.ok(err.message.includes(`要用通道，把 ${stage} 写成 opencode、claude、codex 之一`), err.message);
+  }
+
+  // 角色和阶段一一对应：评审者写了模型，只有 reviewer 阶段有通道才冲突。
+  const reviewerModel = { executor: 'opencode', reviewer: { agent: 'codex', model: 'gpt-6.2-sol' } };
+  parseWorkflowSpec(engineeringV2({ stageChannels: { executor: 'chan-a' }, agentPolicy: reviewerModel }), config);
+  parseWorkflowSpec(engineeringV2({ stageChannels: {}, agentPolicy: reviewerModel }), config);
+  const executorModel = { executor: { agent: 'omp', model: 'm' }, reviewer: 'claude' };
+  parseWorkflowSpec(engineeringV2({ stageChannels: { reviewer: 'chan-a' }, agentPolicy: executorModel }), config);
+  // 和角色不配对的阶段名不参与判断。
+  parseWorkflowSpec(engineeringV2({ stageChannels: { implement: 'chan-a' }, agentPolicy: { executor: { agent: 'omp', model: 'm' } } }), config);
+});
+
+test('登记时拒绝：角色没写，同时它对应的阶段声明了通道', () => {
+  const cases: Array<[stageChannels: Record<string, string>, agentPolicy: Record<string, unknown> | undefined, role: string, stage: string, fallback: string]> = [
+    [{ executor: 'chan-a' }, undefined, '执行者', 'executor', 'omp'],
+    [{ executor: 'chan-a' }, { reviewer: 'claude' }, '执行者', 'executor', 'omp'],
+    [{ executor: 'chan-a' }, {}, '执行者', 'executor', 'omp'],
+    [{ reviewer: 'chan-a' }, undefined, '评审者', 'reviewer', 'claude'],
+    [{ reviewer: 'chan-a' }, { executor: 'opencode' }, '评审者', 'reviewer', 'claude'],
+  ];
+  for (const [stageChannels, agentPolicy, role, stage, fallback] of cases) {
+    const spec = engineeringV2({ stageChannels });
+    if (agentPolicy === undefined) {
+      delete spec['agentPolicy'];
+    } else {
+      spec['agentPolicy'] = agentPolicy;
+    }
+    const err = expectCode('E_ROLE_CHANNEL_CONFLICT', () => parseWorkflowSpec(spec, config));
+    assert.ok(err.message.includes(`阶段 ${stage} 声明了通道 chan-a，任务书没有写${role}。`), err.message);
+    assert.ok(err.message.includes(`默认的 ${fallback} 不起作用`), err.message);
+    assert.ok(err.message.includes(`要用通道，把 ${stage} 写成 opencode、claude、codex 之一`), err.message);
+    assert.ok(err.message.includes(`要用默认的 ${fallback}，删掉 ${stage} 阶段的通道`), err.message);
+  }
+  // 没有通道时，不写角色照常登记，启动时用默认值。
+  const noChannel = engineeringV2({ stageChannels: {} });
+  delete noChannel['agentPolicy'];
+  parseWorkflowSpec(noChannel, config);
+  // 角色和阶段一一对应：没写评审者，只有 reviewer 阶段有通道才冲突。
+  parseWorkflowSpec(engineeringV2({ stageChannels: { executor: 'chan-a' }, agentPolicy: { executor: 'opencode' } }), config);
+});
+
+test('登记时拒绝：角色点名的 agent 不是 opencode、claude、codex，同时它对应的阶段声明了通道（字符串和对象都算）', () => {
+  const cases: Array<[stageChannels: Record<string, string>, agentPolicy: Record<string, unknown>, role: string, stage: string, named: string]> = [
+    [{ executor: 'chan-a' }, { executor: 'omp', reviewer: 'claude' }, '执行者', 'executor', 'omp'],
+    [{ executor: 'chan-a' }, { executor: { agent: 'omp' }, reviewer: 'claude' }, '执行者', 'executor', 'omp'],
+    [{ executor: 'chan-a' }, { executor: 'antigravity' }, '执行者', 'executor', 'antigravity'],
+    [{ reviewer: 'chan-a' }, { executor: 'opencode', reviewer: 'gpt' }, '评审者', 'reviewer', 'gpt'],
+    [{ reviewer: 'chan-a' }, { executor: 'opencode', reviewer: { agent: 'antigravity' } }, '评审者', 'reviewer', 'antigravity'],
+  ];
+  for (const [stageChannels, agentPolicy, role, stage, named] of cases) {
+    const err = expectCode('E_ROLE_CHANNEL_CONFLICT', () => parseWorkflowSpec(engineeringV2({ stageChannels, agentPolicy }), config));
+    assert.ok(err.message.includes(`阶段 ${stage} 声明了通道 chan-a，${role}点名的是 ${named}。`), err.message);
+    assert.ok(err.message.includes(`${named} 不起作用`), err.message);
+    assert.ok(err.message.includes(`要用 ${named}，删掉 ${stage} 阶段的通道`), err.message);
+    assert.ok(err.message.includes(`要用通道，把 ${stage} 写成 opencode、claude、codex 之一`), err.message);
+  }
+
+  // 放行：点名的 agent 是三个之一，字符串和只写了 agent 的对象都行，和改动前的行为一致。
+  for (const executor of ['opencode', 'claude', 'codex', { agent: 'opencode' }, { agent: 'claude' }]) {
+    parseWorkflowSpec(engineeringV2({ stageChannels: { executor: 'chan-a' }, agentPolicy: { executor } }), config);
+  }
+  for (const reviewer of ['opencode', 'claude', 'codex', { agent: 'codex' }]) {
+    parseWorkflowSpec(engineeringV2({ stageChannels: { reviewer: 'chan-a' }, agentPolicy: { reviewer } }), config);
+  }
+  // 放行：这个角色对应的阶段没有通道，点名任何 agent 都行。
+  parseWorkflowSpec(engineeringV2({ stageChannels: { reviewer: 'chan-a' }, agentPolicy: { executor: 'omp', reviewer: 'claude' } }), config);
+  parseWorkflowSpec(engineeringV2({ stageChannels: { executor: 'chan-a' }, agentPolicy: { executor: 'opencode', reviewer: 'antigravity' } }), config);
+  parseWorkflowSpec(engineeringV2({ stageChannels: {}, agentPolicy: { executor: { agent: 'omp', model: 'm', effort: 'max' } } }), config);
+});
+
+test('登记时拒绝：研究和实验任务书给角色写了模型或强度（E_SPEC_INVALID）', () => {
+  for (const build of [researchV2, experimentV2]) {
+    const cases: Array<[agentPolicy: Record<string, unknown>, role: string, written: string]> = [
+      [{ executor: { agent: 'omp', model: 'm', effort: 'max' } }, '执行者', 'model、effort'],
+      [{ executor: { agent: 'omp', model: 'm' } }, '执行者', 'model'],
+      [{ executor: 'opencode', reviewer: { agent: 'codex', model: 'gpt-6.2-sol' } }, '评审者', 'model'],
+      [{ reviewer: { agent: 'claude', model: 'glm-5.4', effort: 'max' } }, '评审者', 'model、effort'],
+    ];
+    for (const [agentPolicy, role, written] of cases) {
+      const err = expectCode('E_SPEC_INVALID', () => parseWorkflowSpec(build({ agentPolicy }), config));
+      assert.ok(err.message.includes(`研究和实验任务还不支持给${role}指定模型和推理强度`), err.message);
+      assert.ok(err.message.includes(`写了 ${written}`), err.message);
+      assert.ok(err.message.includes('去掉它们，只写 agent'), err.message);
+    }
+
+    // 只写 agent 的对象可以：采集和运行两处启动用得上 agent 名。
+    parseWorkflowSpec(build({ agentPolicy: { executor: { agent: 'omp' } } }), config);
+    // 执行者点名的 agent 不在三个之内，又声明了 executor 阶段通道时拒绝。
+    expectCode(
+      'E_ROLE_CHANNEL_CONFLICT',
+      () => parseWorkflowSpec(build({ stageChannels: { executor: 'chan-a' }, agentPolicy: { executor: 'omp' } }), config),
+    );
+    expectCode(
+      'E_ROLE_CHANNEL_CONFLICT',
+      () => parseWorkflowSpec(build({ stageChannels: { executor: 'chan-a' }, agentPolicy: { executor: { agent: 'omp' } } }), config),
+    );
+    parseWorkflowSpec(build({ stageChannels: { executor: 'chan-a' }, agentPolicy: { executor: 'opencode' } }), config);
+  }
+});
+
+test('登记时拒绝：研究和实验任务的 collector、runner 通道也按执行者的对应阶段判断', () => {
+  // 采集启动读的是执行者角色，应用 collector 通道；运行启动读的是执行者角色，应用 runner
+  // 通道。通道会把 agent 换成通道自己的，和 executor 阶段是同一回事，规则不变。
+  for (const [build, workStage] of [
+    [researchV2, 'collector'],
+    [experimentV2, 'runner'],
+  ] as const) {
+    // 点名三个之一：通道照旧生效，登记通过。
+    for (const executor of ['opencode', 'claude', 'codex', { agent: 'opencode' }]) {
+      parseWorkflowSpec(build({ stageChannels: { [workStage]: 'chan-a' }, agentPolicy: { executor } }), config);
+    }
+    // 点名别的 agent：字符串和对象都拒，错误信息指向 collector 或 runner 阶段。
+    for (const executor of ['omp', { agent: 'antigravity' }]) {
+      const named = typeof executor === 'string' ? executor : executor.agent;
+      const err = expectCode(
+        'E_ROLE_CHANNEL_CONFLICT',
+        () => parseWorkflowSpec(build({ stageChannels: { [workStage]: 'chan-a' }, agentPolicy: { executor } }), config),
+      );
+      assert.ok(err.message.includes(`阶段 ${workStage} 声明了通道 chan-a，执行者点名的是 ${named}。`), err.message);
+      assert.ok(err.message.includes(`要用 ${named}，删掉 ${workStage} 阶段的通道`), err.message);
+      assert.ok(err.message.includes('把 executor 写成 opencode、claude、codex 之一'), err.message);
+    }
+    // 没写执行者：默认的 omp 同样会被通道换掉，拒绝。
+    const absent = build({ stageChannels: { [workStage]: 'chan-a' } });
+    delete absent['agentPolicy'];
+    const absentErr = expectCode('E_ROLE_CHANNEL_CONFLICT', () => parseWorkflowSpec(absent, config));
+    assert.ok(absentErr.message.includes(`阶段 ${workStage} 声明了通道 chan-a，任务书没有写执行者。`), absentErr.message);
+    assert.ok(absentErr.message.includes(`要用默认的 omp，删掉 ${workStage} 阶段的通道`), absentErr.message);
+
+    // executor 阶段和工作阶段同时声明了通道：两个阶段一起写进错误信息，免得改一处又被拒一次。
+    const both = expectCode(
+      'E_ROLE_CHANNEL_CONFLICT',
+      () =>
+        parseWorkflowSpec(
+          build({ stageChannels: { executor: 'chan-a', [workStage]: 'chan-b' }, agentPolicy: { executor: 'omp' } }),
+          config,
+        ),
+    );
+    assert.ok(
+      both.message.includes(`阶段 executor、${workStage} 声明了通道(executor 是 chan-a，${workStage} 是 chan-b)，执行者点名的是 omp。`),
+      both.message,
+    );
+    assert.ok(both.message.includes(`要用 omp，删掉 executor、${workStage} 这些阶段的通道`), both.message);
+  }
+
+  // 不读执行者角色的阶段不算：评审者在这两类任务里没有 gov 发起的启动，实验任务的 judge
+  // 也不启动读执行者角色的 worker。
+  parseWorkflowSpec(researchV2({ stageChannels: { reviewer: 'chan-a' }, agentPolicy: { executor: 'omp' } }), config);
+  parseWorkflowSpec(experimentV2({ stageChannels: { judge: 'chan-a' }, agentPolicy: { executor: 'omp' } }), config);
+  const absentJudge = experimentV2({ stageChannels: { judge: 'chan-a' } });
+  delete absentJudge['agentPolicy'];
+  parseWorkflowSpec(absentJudge, config);
+});
+
+/** 旧写法的 v2 engineering 任务书（字符串 agentPolicy），内容固定，用来核对改动前后的 specHash。 */
+function legacyV2Engineering(stageChannels: Record<string, string>, reviewer: string): Record<string, unknown> {
+  return {
+    schemaVersion: 2,
+    taskId: 'gt-0001',
+    problem: '修复并发认领时的死锁',
+    inScope: ['src/queue/', 'src/claim/'],
+    outOfScope: ['docs/'],
+    nonGoals: ['不更换数据库'],
+    ownedPaths: ['src/queue/claim.ts'],
+    repoId: 'demo',
+    target: { kind: 'top-level', bookmark: 'main' },
+    baseCommitId: '1f'.repeat(20),
+    acceptanceCriteria: [
+      { type: 'command', criterionId: 'ac-cmd', config: { command: ['pnpm', 'test'], cwd: 'review-workspace', expectedExit: 0 } },
+      { type: 'artifact', criterionId: 'ac-artifact', config: { path: 'out/report.md', minBytes: 1, maxBytes: 1_048_576 } },
+      { type: 'manual', criterionId: 'ac-manual', config: { description: '人工复核认领日志' } },
+    ],
+    workType: 'engineering',
+    complexity: 'simple',
+    stageChannels,
+    riskLevel: 'low',
+    agentPolicy: { executor: 'opencode', reviewer },
+    budget: { maxReviewRounds: 3, maxWallSeconds: 3600, maxEvidenceBytes: 1_048_576 },
+  };
+}
+
+function omitKeys(spec: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(spec).filter(([key]) => !keys.includes(key)));
+}
+
+// runRoot 必须落在系统临时区里，所以下面的哈希用例会先把 TMPDIR 指到这里。
+const PIN_TMPDIR = '/tmp';
+const PIN_RUN_ROOT = `${PIN_TMPDIR}/gov-role-config-pin/run`;
+const PIN_ARTIFACT_ROOT = '/srv/delivery/gov-role-config-pin';
+
+/** 旧写法的 v2 research/experiment 任务书，路径固定，用来核对改动前后的 specHash。 */
+function legacyV2Run(workType: 'research' | 'experiment', stageChannels: Record<string, string>, reviewer: string): Record<string, unknown> {
+  return {
+    ...omitKeys(legacyV2Engineering(stageChannels, reviewer), [
+      'ownedPaths',
+      'repoId',
+      'target',
+      'baseCommitId',
+      'acceptanceCriteria',
+      'riskLevel',
+      'budget',
+    ]),
+    taskId: `gt-${workType}`,
+    workType,
+    runRoot: PIN_RUN_ROOT,
+    artifactRoot: PIN_ARTIFACT_ROOT,
+    ...(workType === 'research'
+      ? { sourceScope: ['官方文档'], budget: { maxSources: 5, maxSourceBytes: 10_000, maxWallSeconds: 3_600 } }
+      : { baseline: 'main', metrics: ['通过数'], budget: { maxRuns: 1, maxConcurrentRuns: 1, maxRunSeconds: 60, maxWallSeconds: 3_600, maxEvidenceBytes: 1024 } }),
+  };
+}
+
+test('旧写法的 v2 engineering 任务书解析结果与改动前一致：specHash 逐字相同', () => {
+  // 哈希是改动 agentPolicy 之前，由当时的 schema 解析同样的任务书算出来的。
+  // loadDeclaredSpecAny 会用解析结果重算 specHash 并和 tasks 行比对，结果一变旧任务就读不回来。
+  const pins: Array<[stageChannels: Record<string, string>, reviewer: string, specHash: string]> = [
+    [{}, 'claude', '6a5183a414556777c3697052f7c55ea340d37d7adb5ebc69717f0c2da121a20d'],
+    [{ reviewer: 'chan-a' }, 'codex', 'a2ee633ebf2d7d3b83b9c00f2c333cc782eedb7515b86541f62351c1d1777504'],
+    [{ executor: 'chan-a' }, 'claude', '105c9cd824efea20df1a6fd70b5c5ab79d3c3522fc6dfa72694637b46b3c284a'],
+    [{ executor: 'chan-a', reviewer: 'chan-a' }, 'codex', 'd325388de26c7885d9e2a5c72e2796acfeb1530781cedd06f42808677cdc9c78'],
+  ];
+  for (const [stageChannels, reviewer, specHash] of pins) {
+    const spec = parseWorkflowSpec(legacyV2Engineering(stageChannels, reviewer), config);
+    assert.deepEqual(spec.agentPolicy, { executor: 'opencode', reviewer });
+    assert.deepEqual(spec.stageChannels, stageChannels);
+    assert.equal(normalizeTaskSpec(spec).specHash, specHash);
+  }
+});
+
+test('旧写法的 v2 research、experiment 任务书解析结果与改动前一致：specHash 逐字相同', () => {
+  // 系统临时区的位置每台机器、每个用户都不同，样例里的 runRoot 要落在里面，哈希才钉得住，
+  // 所以用例期间把 TMPDIR 指到固定位置，结束后恢复。用例内没有 await，不会串到别的用例。
+  const originalTmpdir = process.env['TMPDIR'];
+  process.env['TMPDIR'] = PIN_TMPDIR;
+  try {
+    const pins: Array<[workType: 'research' | 'experiment', stageChannels: Record<string, string>, reviewer: string, specHash: string]> = [
+      ['research', {}, 'claude', '7675ce6fe782284b01e01d001c95bf290ae4ec42b40090816f3077fd885744f7'],
+      ['research', { executor: 'chan-a' }, 'claude', 'e13e451487d5e1dee98b5767743f5148fd97eedb9d7270f847198e2d0b1b4210'],
+      ['research', { collector: 'chan-a' }, 'claude', '12412748b8a9e696b0c3ce649a2d73d251ab70b3c2862caed56d833d18ad8b4d'],
+      ['experiment', {}, 'codex', '13b8d09c6650ace592184f09b27c5260d1f1b6497c79b2db3d2737f99327abfa'],
+      ['experiment', { executor: 'chan-a' }, 'codex', '506a4ec5d325be51fdc89e9c87cb412e0619650e8362781feef1a635c23a374f'],
+    ];
+    for (const [workType, stageChannels, reviewer, specHash] of pins) {
+      const spec = parseWorkflowSpec(legacyV2Run(workType, stageChannels, reviewer), config);
+      assert.ok(spec.workType === workType);
+      assert.deepEqual(spec.agentPolicy, { executor: 'opencode', reviewer });
+      assert.equal(spec.runRoot, PIN_RUN_ROOT);
+      assert.equal(normalizeTaskSpec(spec).specHash, specHash, `${workType} / ${JSON.stringify(stageChannels)}`);
+    }
+  } finally {
+    if (originalTmpdir === undefined) {
+      delete process.env['TMPDIR'];
+    } else {
+      process.env['TMPDIR'] = originalTmpdir;
+    }
+  }
+});
+
 // ---------------------------------------------------------------------------
 // 未知字段 / 错误类型（任意类型均拒）
 // ---------------------------------------------------------------------------
@@ -461,6 +772,14 @@ test('v2 engineering 投影为 v1 形状（工程管线零改动复用）', () =
   assert.equal(view.baseCommitId, '1f'.repeat(20));
   assert.deepEqual([...view.ownedPaths], ['src/reviews/lock.ts']);
   assert.deepEqual(view.budget, { maxReviewRounds: 3, maxWallSeconds: 3600, maxEvidenceBytes: 1_048_576 });
+  assert.deepEqual(view.agentPolicy, { executor: 'opencode', reviewer: 'claude' });
+});
+
+test('v2 engineering 没写 agentPolicy 时，工程视图也不带这个键', () => {
+  const withoutPolicy = engineeringV2();
+  delete withoutPolicy['agentPolicy'];
+  const view = asEngineeringSpec(parseTaskSpecAny(withoutPolicy, config));
+  assert.equal(Object.hasOwn(view, 'agentPolicy'), false);
 });
 
 test('asEngineeringSpec/asRunOrientedSpec 对不合分型明确拒绝（E_REQUEST_INVALID）', () => {

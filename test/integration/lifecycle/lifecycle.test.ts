@@ -10,7 +10,8 @@
  * ③ 合并后恢复前 devWs 被外部改动 → WORKSPACE_DIVERGED 且合并不回滚。
  * ④ 归档失败（archiveRoot 只读）→ E_ARCHIVE_FAILED、cleanup_pending、资源保留；
  *    修复后重跑 completeTask 幂等续走到 COMPLETED。
- * ⑤ 环境删除失败（destroy 注入抛错）→ 单项 failed 可重试、dispatch 项照常。
+ * ⑤ 环境删除失败（destroy 注入抛错）→ 单项 failed 可重试、dispatch 项照常；开发工作区项
+ *    等容器项完成，不注销、不删目录。
  * ⑥ 重复 runCleanup 幂等（全 done、零新调用）。
  * ⑦ 失败任务（task fail）→ 全量清理回执。
  * ⑧ worker 自然 done（check 一次 + worker_done --outcome succeeded）后收尾清理。
@@ -281,6 +282,9 @@ test('④ 归档失败（archiveRoot 只读）：cleanup_pending、资源保留�
 test('⑤ 环境删除失败注入：单项 failed 可重试、dispatch 项照常', async () => {
   const rail = await buildRail(shared, 's5');
   const approved = await driveToApproved(rail, shared);
+  const reviewWsId = String(
+    shared.db.prepare('SELECT workspace_id FROM reviews WHERE review_id = ?').get(approved.reviewId)?.workspace_id,
+  );
 
   shared.env.failDestroyFor.add(approved.devEnvId);
   await expectGovError(
@@ -292,25 +296,39 @@ test('⑤ 环境删除失败注入：单项 failed 可重试、dispatch 项照�
   assert.equal(blockedReason(shared, rail.taskId), 'cleanup_pending');
 
   const items = cleanupItems(shared.db, rail.taskId);
-  const failedEnv = items.find((item) => item.kind === 'env' && item.refId === approved.devEnvId);
+  const itemOf = (kind: string, refId: string) => items.find((item) => item.kind === kind && item.refId === refId);
+  const failedEnv = itemOf('env', approved.devEnvId);
   assert.ok(failedEnv !== undefined && failedEnv.status === 'failed', '开发环境项应 failed');
   assert.match(failedEnv?.lastError ?? '', /注入/);
   assert.ok(
     items.filter((item) => item.kind === 'dispatch' || item.kind === 'terminal').every((item) => item.status === 'done'),
     'dispatch/terminal 项应照常完成',
   );
-  assert.ok(
-    items.filter((item) => item.kind === 'workspace').every((item) => item.status === 'done'),
-    '单项失败不阻塞其他项（workspace 项应完成）',
-  );
   assert.ok(rail.orca.releaseCalls.some((r) => r.dispatch === approved.dispatchId), 'dispatch 项应已释放');
+  // 评审那边的容器和工作区和失败的容器项没有依赖关系，照常完成：单项失败不阻塞其他项。
+  const reviewEnvItem = itemOf('env', reviewEnvId(reviewWsId));
+  const reviewWsItem = itemOf('workspace', reviewWsId);
+  assert.ok(
+    reviewEnvItem !== undefined && reviewEnvItem.status === 'done' && reviewWsItem !== undefined && reviewWsItem.status === 'done',
+    `单项失败不阻塞其他项（评审侧的容器项和工作区项应完成）: ${JSON.stringify([reviewEnvItem, reviewWsItem])}`,
+  );
+  // 开发工作区的目录还挂在没销毁的容器上：工作区项等容器项完成，不注销、不删，原因写明在等哪一项。
+  const devWsItem = itemOf('workspace', approved.workspaceId);
+  assert.ok(devWsItem !== undefined && devWsItem.status === 'failed', '开发工作区项应 failed');
+  const devWsError = String(devWsItem?.lastError);
+  assert.match(devWsError, /这个工作区的容器项还没有完成，工作区先不注销、目录也不删，等容器那一项完成后再试/);
+  assert.ok(devWsError.includes(`的清理项 ${failedEnv?.id} 是 failed`), `原因要带上容器项的编号和状态: ${devWsError}`);
   assert.equal(await envExists(approved.devEnvId), true, '失败项保留待重试');
+  assert.ok(fs.existsSync(approved.devWsPath), '容器没有销毁，工作区目录没有删');
+  assert.ok((await jjWorkspaceNames(rail)).some((name) => name.startsWith('gt-')), '工作区没有注销');
 
   shared.env.failDestroyFor.delete(approved.devEnvId);
   const retried = await mergeServiceFor(rail).completeTask({ taskId: rail.taskId, session: 'gov-it' });
   assert.equal(retried.taskStatus, 'COMPLETED');
   assert.equal(await envExists(approved.devEnvId), false, '重试后销毁');
   assert.ok(cleanupItems(shared.db, rail.taskId).every((item) => item.status === 'done'));
+  assert.deepEqual(await jjWorkspaceNames(rail), ['default'], '重试后开发工作区已注销');
+  assert.equal(fs.existsSync(approved.devWsPath), false, '重试后工作区目录已删除');
 });
 
 test('⑦ 失败任务（task fail）：全量清理回执 + 资源归零', async () => {

@@ -36,6 +36,7 @@ import type {
   JjMergePort,
   OrcaFactsPort,
   OrcaSettlementPort,
+  OrcaTerminalPort,
   TrustProvision,
 } from '../../../src/services/ports.ts';
 import {
@@ -197,7 +198,7 @@ export class DockerEnvFacts implements EnvFactsPort {
  * DispatchOrcaShim 只有派工/结算面；Run 会话与 worker 清单走真实适配器
  * （真实执行派工都在共享 Run 内，workerList 按 run+task 过滤可唯一发现）。
  */
-export class RecoveryOrca implements OrcaSettlementPort, OrcaFactsPort {
+export class RecoveryOrca implements OrcaSettlementPort, OrcaFactsPort, OrcaTerminalPort {
   private readonly shim: Rail['orca'];
   private readonly real: OrcaAdapter;
 
@@ -209,8 +210,22 @@ export class RecoveryOrca implements OrcaSettlementPort, OrcaFactsPort {
   taskCreate(input: Parameters<Rail['orca']['taskCreate']>[0]) {
     return this.shim.taskCreate(input);
   }
+  /** 安装名单由夹具自己回答（经 DispatchOrcaShim），不调用真实 Orca。 */
+  agentInstalled() {
+    return this.shim.agentInstalled();
+  }
   workerStart(input: Parameters<Rail['orca']['workerStart']>[0]) {
     return this.shim.workerStart(input);
+  }
+  /** 命令路线的三个终端动词转给 DispatchOrcaShim：它做放置翻译。 */
+  terminalCreate(input: Parameters<Rail['orca']['terminalCreate']>[0]) {
+    return this.shim.terminalCreate(input);
+  }
+  terminalRead(input: Parameters<Rail['orca']['terminalRead']>[0]) {
+    return this.shim.terminalRead(input);
+  }
+  terminalClose(terminal: string) {
+    return this.shim.terminalClose(terminal);
   }
   workerStop(dispatch: string) {
     return this.shim.workerStop(dispatch);

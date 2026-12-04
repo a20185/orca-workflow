@@ -11,6 +11,10 @@
  * 迁移已冻结、不归本任务改动）——blockedReason 落 tasks.blocked_reason，
  * worker 启动尝试计数以 events 行（claim_worker_start）为真源。
  *
+ * 命令路线（执行者角色写了启动命令）：第 5 步之前先在工作区里开终端、等 agent 就绪，
+ * 再把派工挂到这个终端上，见 command-launch.ts。开出来的终端句柄先记进步骤账本再往下走；
+ * 挂派工之前任何一步确定失败，都先关终端再回滚认领。不写启动命令的角色不经过这条路。
+ *
  * 本模块与 services/ 全目录禁止 import node:child_process：一切外部动作经
  * 注入端口（ports.ts），单测以假适配器逐段中断。
  */
@@ -40,7 +44,12 @@ import {
   promptSetHash,
   promptSetV2Hash,
 } from '../prompts/prompt-set.ts';
-import { resolveStageAgentLaunch, type ChannelReceipt } from './model-channels.ts';
+import {
+  modelEffortFields,
+  resolveRoleLaunch,
+  type ChannelReceipt,
+  type RoleLaunch,
+} from './model-channels.ts';
 import type { WorkerStartReceipt } from '../adapters/orca.ts';
 import {
   isTrustGateFailure,
@@ -49,8 +58,26 @@ import {
   type EnvPort,
   type JjPort,
   type OrcaPort,
+  type OrcaTerminalPort,
   type TrustProvision,
 } from './ports.ts';
+import {
+  attachBudget,
+  commandReadyDeadlineMs,
+  commandTerminalTitle,
+  describeTruncatedReadyWaits,
+  openCommandTerminal,
+  requireTerminalPort,
+  resolveReadyTimeoutMs,
+  resolveRequestBudgetMs,
+  trustProvisionNote,
+  truncatedReadyWaits,
+  truncatedWaitEventFields,
+  type CommandLaunchStage,
+  type CommandTerminal,
+  type OpenCommandTerminalFailure,
+  type TruncatedWaitEventFields,
+} from './command-launch.ts';
 import {
   createDefaultTrustProvision,
   prepareRunRoot,
@@ -311,10 +338,25 @@ export interface ClaimServiceDeps {
    * 是 v2 schema 必填字段，缺失期限在 schema 层即被拒，不存在永不过期路径）。
    */
   readonly workerTokenTtlCapSeconds?: number | undefined;
+  /**
+   * 命令路线等 agent 就绪的时限，默认 60 秒（command-launch.ts 的 COMMAND_READY_TIMEOUT_MS）。
+   * 实际等多久还受本次请求剩余时间限制，见那里的 openCommandTerminal。
+   */
+  readonly commandReadyTimeoutMs?: number | undefined;
+  /**
+   * 命令路线按请求剩余时间限制等就绪和挂派工的时长时，用的请求处理时间上限。默认是宿主的
+   * 30 秒（command-launch.ts 的 REQUEST_BUDGET_MS）。不经宿主直接调用服务的调用方可以放宽。
+   */
+  readonly commandRequestBudgetMs?: number | undefined;
 }
 
 export interface ClaimService {
-  claim(coordinatorSession: string, input: ClaimInput): Promise<ClaimResult>;
+  claim(
+    coordinatorSession: string,
+    input: ClaimInput,
+    /** 嵌套在别的请求里调用时（换发的 DECLARED 分支）传入外层请求开始的时刻，见实现处的说明。 */
+    timing?: { readonly requestStartedAt: number },
+  ): Promise<ClaimResult>;
   accept(input: AcceptInput): Promise<AcceptResult>;
   /** 历史认领查询（含 RELEASED/UNCERTAIN 终态与活动态）；纯库读，同步返回。 */
   listClaims(taskId: string): ClaimView[];
@@ -342,6 +384,7 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
   const db = deps.db;
   const stepTimeoutMs = deps.stepTimeoutMs ?? 25_000;
   const trustProvision = deps.trustProvision ?? createDefaultTrustProvision();
+  const commandRequestBudgetMs = resolveRequestBudgetMs(deps.commandRequestBudgetMs);
 
   /** 确定失败的认领收尾：清理已建资源 → 记 claim_released 事件 → 删认领行。 */
   async function releaseClaim(
@@ -400,8 +443,17 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     payload: {
       readonly claimId: string;
       readonly attempt: number;
-      /** P1.3 审计：本次派发实际使用的 agent 值（harness 或 agent Command）。 */
+      /** 审计：本次派发实际使用的 agent 值（agent 名或 agent Command）。 */
       readonly agent: string;
+      /** 角色写了模型与推理强度时才带这两个键。 */
+      readonly model?: string;
+      readonly effort?: string;
+      /**
+       * 命令路线才有：任务书写的启动命令原样记下；launchTerminal 是 gov 为这次启动开的
+       * 终端，派工挂不上时还没有。
+       */
+      readonly command?: string;
+      readonly launchTerminal?: string;
       readonly dispatchId: string | null;
       readonly state: string;
       readonly failedStage: string | null;
@@ -409,12 +461,27 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       readonly errorCode?: string;
       readonly channelId?: string;
       readonly settingsPath?: string;
-    },
+    } & Partial<TruncatedWaitEventFields>,
   ): void {
+    // 后半段是开了终端、等到最后没有就绪而等待时间比配置的时限短的那次尝试才带的四个键，见
+    // command-launch.ts 的 truncatedWaitEventFields。重试耗尽的通知靠它列出那几次各等了多久。
     recordTaskEvent(db, taskId, CLAIM_EVENT_TYPES.workerStartAttempt, session, payload);
   }
 
-  async function claim(coordinatorSession: string, input: ClaimInput): Promise<ClaimResult> {
+  /**
+   * 认领的同步前置检查，返回 Orca 任务号和已有的启动尝试数。写认领行之前必须紧挨
+   * 着调用一次：检查和写入之间只要出现一次等待（例如等 Orca），等待期间任务被
+   * 取消、被别的认领占先、或者转人工的阻塞原因生效，检查结果就作废了，而随后
+   * 建起的工作区和 worker 没有任何登记能收住。认领开头先调用一次，是为了让明显
+   * 不可认领的任务不必等 Orca。
+   *
+   * ownClaimId 用在认领行已经写入之后的复查（命令路线等终端里的 agent 就绪之后）：
+   * 这一个认领自己就是活着的，算别的认领占先时要把它排除。
+   */
+  function requireClaimable(
+    input: ClaimInput,
+    ownClaimId?: string,
+  ): { readonly orcaTaskId: string; readonly attemptsBefore: number } {
     const task = db
       .prepare('SELECT task_id, status, orca_task_id, blocked_reason FROM tasks WHERE task_id = ?')
       .get(input.taskId);
@@ -440,18 +507,36 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         `信任门首死待人工处置: ${input.taskId} 需在 UI 信任工作区后携带 retryOf 重派`,
       );
     }
-    const live = db
-      .prepare("SELECT claim_id, status FROM claims WHERE task_id = ? AND status NOT IN ('RELEASED','FENCED')")
-      .get(input.taskId);
+    const live =
+      ownClaimId === undefined
+        ? db.prepare("SELECT claim_id, status FROM claims WHERE task_id = ? AND status NOT IN ('RELEASED','FENCED')").get(input.taskId)
+        : db
+            .prepare(
+              "SELECT claim_id, status FROM claims WHERE task_id = ? AND claim_id <> ? AND status NOT IN ('RELEASED','FENCED')",
+            )
+            .get(input.taskId, ownClaimId);
     if (live !== undefined) {
       throw new GovError(
         'E_CLAIM_EXISTS',
         `任务已有未终结认领: ${String(live.claim_id)}(${String(live.status)})`,
       );
     }
+    return { orcaTaskId: String(task.orca_task_id), attemptsBefore };
+  }
 
-    // T6.2 并发准入：在创建任何资源（认领行/workspace/env/派工）之前检查活动
-    // 任务数；达到上限即等待（E_BUDGET_EXCEEDED），不自动换模型，不改状态。
+  async function claim(
+    coordinatorSession: string,
+    input: ClaimInput,
+    timing?: { readonly requestStartedAt: number },
+  ): Promise<ClaimResult> {
+    // 命令路线要按请求剩余时间限制等就绪和挂派工的时长，从请求进入这里起算。换发的 DECLARED
+    // 分支嵌套调用这里时传外层的时刻：前面结算旧派工用掉的时间也是这次请求的。
+    const requestStartedAt = timing?.requestStartedAt ?? Date.now();
+    requireClaimable(input);
+
+    // T6.2 并发准入的提前检查：达到上限即等待（E_BUDGET_EXCEEDED），不自动换模型，
+    // 不改状态。放在读任务书和查询 Orca 之前，等待中的协调会话每次轮询都不会打到
+    // 适配器。它只是提前拒绝，不能代替下面写入认领行之前的那一次检查。
     if (deps.concurrency !== undefined) {
       assertTaskClaimAdmission(db, input.taskId, deps.concurrency);
     }
@@ -463,16 +548,33 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     // 解析与 v2 材料指纹使用；工程视图投影照旧供 workspace 管线。
     const specAny: TaskSpecAny = loadDeclaredSpecAny(db, input.taskId, deps.config);
     const workType: WorkType = workTypeOf(specAny);
-    // 阶段通道解析在创建认领行与任何资源之前：通道未登记、settings 缺失或形态
-    // 不支持是确定失败，fail-closed 拒绝派发（不消耗 worker 启动尝试次数）。
-    // executor 阶段无通道时 agent 即 agentPolicy 的 harness（v1 行为逐字保持）。
-    const executorChannelId =
-      specAny.schemaVersion === 2 ? specAny.stageChannels['executor'] : undefined;
-    const executorLaunch = resolveStageAgentLaunch(
+
+    // 执行者角色解析（复查结构性规则、阶段通道、核对 agent 已安装）在创建认领行与
+    // 任何资源之前：任一项不满足都是确定失败，拒绝派发（不消耗 worker 启动尝试
+    // 次数）。
+    const executorLaunch: RoleLaunch = await resolveRoleLaunch(
       deps.config,
-      specAny.agentPolicy.executor,
-      executorChannelId,
+      deps.orca,
+      specAny,
+      'executor',
+      stepTimeoutMs,
     );
+
+    // 命令路线要用的终端端口：装配进来的端口没有终端那几个方法时，在建认领行和任何资源
+    // 之前就拒绝。不写启动命令的角色用不到它。
+    const command = executorLaunch.command;
+    const terminalPort: OrcaTerminalPort | null = command !== undefined ? requireTerminalPort(deps.orca, 'executor') : null;
+
+    // 等 Orca 期间状态可能变了，以这里的最新状态为准。
+    const ready = requireClaimable(input);
+
+    // T6.2 并发准入的权威检查：在创建任何资源（认领行/workspace/env/派工）之前检查
+    // 活动任务数。活动任务数按认领行统计，PREPARING 也算；从这里到写入认领行之间
+    // 不得出现任何 await，否则两个同时到达的认领会各自通过检查、再各自写入，上限
+    // 失效。所以安装名单查询排在它之前。
+    if (deps.concurrency !== undefined) {
+      assertTaskClaimAdmission(db, input.taskId, deps.concurrency);
+    }
     type ClaimPlan =
       | { readonly kind: 'engineering'; readonly spec: TaskSpec; readonly repoHostPath: string }
       | { readonly kind: 'run'; readonly spec: RunOrientedSpec; readonly wallDeadlineMs: number };
@@ -557,29 +659,188 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
     if (worktreeSelector === undefined || executorAgent === undefined) {
       throw new GovError('E_CLAIM_PREP_FAILED', '认领准备回执缺失（内部不变量破坏）');
     }
+    const attempt = ready.attemptsBefore + 1;
+
+    /**
+     * 命令路线在认领成功之前要回收终端时调用。关不掉就不能回滚：工作区还在被那个终端
+     * 使用。这时认领置 UNCERTAIN，终端句柄在步骤账本里，等人关掉它再处置。
+     *
+     * 关终端这一步自己抛了错（多半是步骤账本开单写库出错）也算没关掉：这时终端有没有关
+     * 不确定，同样置 UNCERTAIN。抛出来的错误码和认领的状态始终对得上：E_CLAIM_UNCERTAIN
+     * 只在认领已经是 UNCERTAIN 时抛。
+     */
+    async function closeCommandTerminal(terminal: CommandTerminal, reason: string): Promise<void> {
+      let failure: string;
+      try {
+        const closed = await terminal.close(reason);
+        if (closed.ok) {
+          return;
+        }
+        failure = closed.message;
+      } catch (err) {
+        failure = errorMessage(err);
+      }
+      markClaimUncertain(claimId, input.taskId, coordinatorSession, 'terminal_close');
+      throw new GovError('E_CLAIM_UNCERTAIN', `关终端 ${terminal.handle} 失败，它可能还开着，认领的资源保留: ${failure}`);
+    }
+
+    /**
+     * 开终端、等就绪这两步没有走通。结果不确定（包括终端没能关掉）：认领置 UNCERTAIN，
+     * 已建的资源和终端都不动。因为请求时间不够而没有开终端、没有等就绪：终端已经不在了，
+     * 回滚认领，不记启动尝试，这不算命令的失败。别的确定失败：终端已经不在了，这一次记作
+     * 一次 worker 启动尝试，回滚认领；尝试次数用尽时转人工，和 worker 启动失败是同一条规矩。
+     *
+     * 开了终端、等到最后没有就绪而等待时间比配置的时限短的，属于后面这一种：照记一次尝试，
+     * 否则会无限重试。信息只报数（这次等了多久、配置的时限、请求上限、开终端之前用掉了多少），
+     * 事件记下等待的时间和开终端之前用掉的时间，重试耗尽的通知和错误信息里只列出那几次各等了
+     * 多久。都不说原因：生产里每一次等就绪超时都是这一种，其中也有命令真的起不来的那一种。
+     */
+    async function failCommandLaunch(stage: CommandLaunchStage, failure: OpenCommandTerminalFailure): Promise<never> {
+      if (failure.uncertain) {
+        markClaimUncertain(claimId, input.taskId, coordinatorSession, stage);
+        throw new GovError('E_CLAIM_UNCERTAIN', `命令路线启动结果不确定(阶段 ${stage}): ${failure.message}`);
+      }
+      if (failure.budget) {
+        await releaseClaim(claimId, input.taskId, coordinatorSession, stage, prepared);
+        throw new GovError('E_CLAIM_PREP_FAILED', `命令路线没有启动(阶段 ${stage}，已回滚，可重认领): ${failure.message}`);
+      }
+      recordWorkerStartAttempt(input.taskId, coordinatorSession, {
+        claimId,
+        attempt,
+        agent: executorLaunch.agent,
+        ...(command !== undefined ? { command } : {}),
+        dispatchId: null,
+        state: 'error',
+        failedStage: stage,
+        retryOf: input.retryOf ?? null,
+        errorCode: failure.code,
+        ...truncatedWaitEventFields(failure),
+      });
+      const attemptsAfter = countWorkerStartAttempts(db, input.taskId);
+      if (attemptsAfter >= WORKER_START_RETRY_LIMIT) {
+        const truncatedNote = describeTruncatedReadyWaits(truncatedReadyWaits(db, input.taskId));
+        const explanation = truncatedNote === null ? '' : `。${truncatedNote}`;
+        db.prepare('UPDATE tasks SET blocked_reason = ?, updated_at = ? WHERE task_id = ?').run(
+          RETRY_EXHAUSTED_BLOCKED_REASON,
+          new Date().toISOString(),
+          input.taskId,
+        );
+        recordExceptionNotification(db, {
+          taskId: input.taskId,
+          session: coordinatorSession,
+          dedupeKey: `${RETRY_EXHAUSTED_BLOCKED_REASON}:${input.taskId}`,
+          subject: '命令路线启动重试耗尽',
+          detail: `${attemptsAfter} 次尝试均失败(上限 ${WORKER_START_RETRY_LIMIT})${explanation}`,
+        });
+        await releaseClaim(claimId, input.taskId, coordinatorSession, 'retry_exhausted', prepared);
+        throw new GovError(
+          'E_CLAIM_RETRY_EXHAUSTED',
+          `命令路线启动 ${attemptsAfter} 次均失败(上限 ${WORKER_START_RETRY_LIMIT})，转人工: ${input.taskId}${explanation}`,
+        );
+      }
+      await releaseClaim(claimId, input.taskId, coordinatorSession, stage, prepared);
+      throw new GovError('E_CLAIM_PREP_FAILED', `命令路线启动失败(阶段 ${stage}, 已回滚，可重认领): ${failure.message}`);
+    }
+
+    // —— 命令路线（执行者角色写了启动命令）：在工作区里开终端，等 agent 就绪。信任预置
+    // 是上面准备资源的最后一步，已经排在开终端之前。——
+    // 等就绪最迟的时刻和挂派工的时限都从请求进入这里起算，建工作区、容器用掉的时间算在里面。
+    const readyDeadlineMs = commandReadyDeadlineMs(requestStartedAt, commandRequestBudgetMs);
+    let attachStepTimeoutMs = stepTimeoutMs;
+    let commandTerminal: CommandTerminal | undefined;
+    if (command !== undefined && terminalPort !== null) {
+      const opened = await openCommandTerminal(
+        {
+          orca: terminalPort,
+          ledger,
+          stepTimeoutMs,
+          readyTimeoutMs: resolveReadyTimeoutMs(deps.commandReadyTimeoutMs),
+          readyDeadlineMs,
+          requestStartedAt,
+        },
+        {
+          worktree: worktreeSelector,
+          command,
+          title: commandTerminalTitle('executor', input.taskId),
+          trustNote: trustProvisionNote(trustProvision),
+          refs: { taskId: input.taskId, attempt, retryOf: input.retryOf ?? null },
+        },
+      );
+      if (!opened.ok) {
+        return failCommandLaunch(opened.stage, opened);
+      }
+      const readyTerminal = opened.terminal;
+      commandTerminal = readyTerminal;
+      // 等就绪期间状态可能变了：任务被取消、被别的认领占先，或者转人工的阻塞原因生效。
+      // 和等 Orca 名单之后的规矩一样，把入口条件同步地再判一遍；变了就关终端、回滚认领。
+      // 并发准入不再判：活动名额在写入认领行之前已经查过，这一个认领自己就占着一个。
+      try {
+        requireClaimable(input, claimId);
+      } catch (err) {
+        await closeCommandTerminal(readyTerminal, 'state_changed');
+        await releaseClaim(claimId, input.taskId, coordinatorSession, 'agent_ready', prepared);
+        throw err;
+      }
+      // 挂派工之前看请求剩余时间，不够就不挂：这时去挂，做完多半在宿主回超时之后，执行者
+      // 起来了而令牌没人拿得到。不挂就不算启动尝试。
+      const budget = attachBudget(readyDeadlineMs, stepTimeoutMs);
+      if (!budget.ok) {
+        try {
+          await closeCommandTerminal(readyTerminal, 'request_budget');
+        } catch (err) {
+          // 关不掉终端：closeCommandTerminal 已经把认领置 UNCERTAIN，这里只把原因并进信息。
+          throw new GovError('E_CLAIM_UNCERTAIN', `${budget.message}。${errorMessage(err)}`);
+        }
+        await releaseClaim(claimId, input.taskId, coordinatorSession, 'request_budget', prepared);
+        throw new GovError('E_CLAIM_PREP_FAILED', `${budget.message}，认领已回滚，可重认领`);
+      }
+      attachStepTimeoutMs = budget.stepTimeoutMs;
+    }
 
     // —— 第 5 步：worker 启动（同任务尝试计数；信任门首死不盲重试）——
-    const attempt = attemptsBefore + 1;
     const wsOp = ledger.begin('worker-start', {
-      task: String(task.orca_task_id),
+      task: ready.orcaTaskId,
       worktree: worktreeSelector,
-      agent: executorAgent,
-      ...(executorLaunch.receipt !== undefined ? { channel: executorLaunch.receipt } : {}),
+      // 命令路线把派工挂到已经就绪的终端上；这时没有 agent、通道，模型和强度写在命令里。
+      ...(commandTerminal !== undefined
+        ? { terminal: commandTerminal.handle, command }
+        : {
+            agent: executorAgent,
+            ...(executorLaunch.receipt !== undefined ? { channel: executorLaunch.receipt } : {}),
+          }),
       retryOf: input.retryOf ?? null,
       attempt,
     });
+    /** claim_worker_start 事件里命令路线才有的两个键：命令原样，和 gov 为这次启动开的终端。 */
+    const commandEventFields =
+      command !== undefined && commandTerminal !== undefined
+        ? { command, launchTerminal: commandTerminal.handle }
+        : {};
     let receipt: WorkerStartReceipt;
     try {
       const started = await withStepTimeout(
-        deps.orca.workerStart({
-          task: String(task.orca_task_id),
-          worktree: worktreeSelector,
-          agent: executorAgent,
-          ...(input.retryOf !== undefined ? { retryOf: input.retryOf } : {}),
-          // Run 钉扎（P1.1 串扰防护）：配置声明了 orcaRunId 即显式携带。
-          ...(deps.config.orcaRunId !== undefined ? { run: deps.config.orcaRunId } : {}),
-        }),
-        stepTimeoutMs,
+        commandTerminal !== undefined
+          ? deps.orca.workerStart({
+              task: ready.orcaTaskId,
+              worktree: worktreeSelector,
+              // 不传 retryOf。重派时旧派工在 gov 开的终端上，结算它先关了终端，之后 Orca 任务的
+              // 状态是 ready，带上 --retry-of 会被拒（2026-11-29 实测 task_not_startable）。重派
+              // 关系记在 gov 自己的步骤账本、事件和返回值里。
+              terminal: commandTerminal.handle,
+              // Run 钉扎（P1.1 串扰防护）：配置声明了 orcaRunId 即显式携带。
+              ...(deps.config.orcaRunId !== undefined ? { run: deps.config.orcaRunId } : {}),
+            })
+          : deps.orca.workerStart({
+              task: ready.orcaTaskId,
+              worktree: worktreeSelector,
+              agent: executorAgent,
+              ...modelEffortFields(executorLaunch),
+              ...(input.retryOf !== undefined ? { retryOf: input.retryOf } : {}),
+              // Run 钉扎（P1.1 串扰防护）：配置声明了 orcaRunId 即显式携带。
+              ...(deps.config.orcaRunId !== undefined ? { run: deps.config.orcaRunId } : {}),
+            }),
+        // 挂派工做完得越晚，结果越可能被宿主丢掉，所以命令路线这一步不超过请求剩下的时间。
+        attachStepTimeoutMs,
         'worker_start',
       );
       receipt = started.raw;
@@ -590,6 +851,8 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         claimId,
         attempt,
         agent: executorAgent,
+        ...modelEffortFields(executorLaunch),
+        ...commandEventFields,
         dispatchId: null,
         state: 'error',
         failedStage: null,
@@ -598,11 +861,16 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         ...(channelReceiptPayload(executorLaunch.receipt)),
       });
       if (isUncertainOutcome(err)) {
+        // 命令路线这时不关终端：派工可能已经挂上去并在运行，终端句柄在步骤账本里，等人查明后处置。
         ledger.uncertain(wsOp, 'worker_start', message);
         markClaimUncertain(claimId, input.taskId, coordinatorSession, 'worker_start');
         throw new GovError('E_CLAIM_UNCERTAIN', `worker 启动结果不确定: ${message}`);
       }
       ledger.fail(wsOp, 'worker_start', code, message);
+      // 命令路线先关终端，再回滚认领。
+      if (commandTerminal !== undefined) {
+        await closeCommandTerminal(commandTerminal, 'worker_start_failed');
+      }
       await releaseClaim(claimId, input.taskId, coordinatorSession, 'worker_start', prepared);
       throw new GovError('E_CLAIM_PREP_FAILED', `worker 启动失败(阶段 worker_start, 已回滚): ${message}`);
     }
@@ -610,6 +878,8 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
       claimId,
       attempt,
       agent: executorAgent,
+      ...modelEffortFields(executorLaunch),
+      ...commandEventFields,
       dispatchId: receipt.dispatchId,
       state: receipt.state,
       failedStage: receipt.failedStage ?? null,
@@ -632,6 +902,9 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
           subject: 'worker 启动信任门首死',
           detail: stageNote,
         });
+        if (commandTerminal !== undefined) {
+          await closeCommandTerminal(commandTerminal, 'trust_gate');
+        }
         await releaseClaim(claimId, input.taskId, coordinatorSession, 'trust_gate', prepared);
         throw new GovError(
           'E_CLAIM_PREP_FAILED',
@@ -639,6 +912,9 @@ export function createClaimService(deps: ClaimServiceDeps): ClaimService {
         );
       }
       ledger.fail(wsOp, 'worker_start', 'E_CLAIM_PREP_FAILED', `worker 启动失败(${stageNote})`);
+      if (commandTerminal !== undefined) {
+        await closeCommandTerminal(commandTerminal, 'worker_not_ready');
+      }
       const attemptsAfter = countWorkerStartAttempts(db, input.taskId);
       if (attemptsAfter >= WORKER_START_RETRY_LIMIT) {
         db.prepare('UPDATE tasks SET blocked_reason = ?, updated_at = ? WHERE task_id = ?').run(
@@ -949,6 +1225,8 @@ export interface ClaimHandlersDeps {
   readonly concurrency?: ConcurrencyLimits | undefined;
   /** P1.1 worker 令牌期限配置上限（见 ClaimServiceDeps.workerTokenTtlCapSeconds）。 */
   readonly workerTokenTtlCapSeconds?: number | undefined;
+  /** 命令路线等就绪的时限（见 ClaimServiceDeps.commandReadyTimeoutMs）。 */
+  readonly commandReadyTimeoutMs?: number | undefined;
 }
 
 function buildService(deps: ClaimHandlersDeps, ctx: ActionContext): ClaimService {
@@ -964,6 +1242,7 @@ function buildService(deps: ClaimHandlersDeps, ctx: ActionContext): ClaimService
     ...(deps.workerTokenTtlCapSeconds !== undefined
       ? { workerTokenTtlCapSeconds: deps.workerTokenTtlCapSeconds }
       : {}),
+    ...(deps.commandReadyTimeoutMs !== undefined ? { commandReadyTimeoutMs: deps.commandReadyTimeoutMs } : {}),
   });
 }
 

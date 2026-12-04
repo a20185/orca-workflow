@@ -30,6 +30,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import type { GovConfig } from '../config.ts';
 import { formatZodIssues, GovError } from '../domain/errors.ts';
+import { normalizeAgentRole } from '../domain/task-spec.ts';
 import type { WorkerStartReceipt } from '../adapters/orca.ts';
 import {
   asRunOrientedSpec,
@@ -474,9 +475,17 @@ export function createResearchService(deps: ResearchServiceDeps): ResearchServic
     const sourceDir = join(spec.runRoot, 'sources', input.sourceId);
     mkdirSync(sourceDir, { recursive: true });
     const worktree = `path:${sourceDir}`;
-    // 采集阶段通道：stageChannels['collector'] 存在则经 settings 注入（P1.3 面），
-    // 缺省沿用 agentPolicy 的 harness 本名（不发明默认路由）。
-    const launch = resolveStageAgentLaunch(deps.config, spec.agentPolicy.executor, spec.stageChannels['collector']);
+    // 采集阶段通道：stageChannels['collector'] 存在则经 settings 注入（P1.3 面）；
+    // 没有通道时用执行者角色的 agent 名，任务书没写执行者时是默认的 omp。这里只取
+    // agent 名：采集启动不传模型和推理强度，研究和实验任务书写了这两项会在登记时
+    // 被拒绝（task-spec.ts 的 assertAgentRoleUsable），到不了这里。通道生效时 agent
+    // 会被换成通道自己的，所以 collector 阶段也算执行者的对应阶段：执行者点名的 agent 不是
+    // opencode、claude、codex 之一又声明了这个通道，同样在登记时被拒绝。
+    const launch = resolveStageAgentLaunch(
+      deps.config,
+      normalizeAgentRole(spec.agentPolicy, 'executor').agent,
+      spec.stageChannels['collector'],
+    );
     const agent = input.agent ?? launch.agent;
 
     const attempt = countSourceAttempts(db, input.taskId, input.sourceId) + 1;

@@ -12,7 +12,7 @@ import { migrate } from '../../../src/db/migrations.ts';
 import type { GovConfig } from '../../../src/config.ts';
 import { GovError } from '../../../src/domain/errors.ts';
 import { OrcaAdapterError } from '../../../src/adapters/orca.ts';
-import type { WorkerStartReceipt } from '../../../src/adapters/orca.ts';
+import type { AgentInstalledReceipt, WorkerStartReceipt } from '../../../src/adapters/orca.ts';
 import type {
   EnvPort,
   JjPort,
@@ -139,8 +139,45 @@ export interface RecordedWorkerStart {
   readonly task: string;
   readonly worktree: string;
   readonly agent?: string;
+  readonly model?: string;
+  readonly effort?: string;
   readonly retryOf?: string;
   readonly run?: string;
+}
+
+/**
+ * 假的安装名单查询，认领和评审两个假 Orca 端口共用。行为按下面的顺序判定：先等
+ * 门闩，再看是否该抛错，再看是否挂起，最后返回名单。
+ */
+export class FakeAgentCatalog {
+  /** 返回的名单（Orca 已安装 agent 的 id）；测试可改写。 */
+  installedAgents: string[] = ['claude', 'codex', 'opencode', 'omp'];
+  calls = 0;
+  /** 非 null 时每次调用都抛出它（模拟 Orca 不可达、回执损坏），除非设了 errorOnCall。 */
+  error: Error | null = null;
+  /** 设了就只在第 n 次调用（从 1 数）抛出 error，其余调用照常返回。 */
+  errorOnCall: number | null = null;
+  /** true 时永不返回（模拟命令挂起）。 */
+  hang = false;
+  /** 非 null 时先停在这个 Promise 上（模拟查询慢），用来让多个请求同时停在名单查询处。 */
+  gate: Promise<void> | null = null;
+
+  async list(): Promise<{ ok: true; raw: AgentInstalledReceipt }> {
+    this.calls += 1;
+    if (this.gate !== null) {
+      await this.gate;
+    }
+    if (this.error !== null && (this.errorOnCall === null || this.errorOnCall === this.calls)) {
+      throw this.error;
+    }
+    if (this.hang) {
+      return new Promise<{ ok: true; raw: AgentInstalledReceipt }>(() => {});
+    }
+    return {
+      ok: true,
+      raw: { agents: this.installedAgents.map((id) => ({ id, name: id, default: false })) },
+    };
+  }
 }
 
 export class FakeOrca implements OrcaPort {
@@ -148,6 +185,7 @@ export class FakeOrca implements OrcaPort {
   readonly workerStartCalls: RecordedWorkerStart[] = [];
   /** worker-start 剧本：每次调用消耗一项，耗尽后默认 ready。 */
   readonly script: WorkerStartScriptEntry[] = [];
+  readonly agentCatalog = new FakeAgentCatalog();
   taskCreateError: Error | null = null;
   private nextDispatch = 1;
 
@@ -166,10 +204,16 @@ export class FakeOrca implements OrcaPort {
     return { ok: true, raw: { task: { id: `ot-${this.nextDispatch++}`, run_id: 'run-1', status: 'ready' } } };
   }
 
+  async agentInstalled(): Promise<{ ok: true; raw: AgentInstalledReceipt }> {
+    return this.agentCatalog.list();
+  }
+
   async workerStart(input: {
     readonly task: string;
     readonly worktree: string;
     readonly agent?: string;
+    readonly model?: string;
+    readonly effort?: string;
     readonly terminal?: string;
     readonly retryOf?: string;
     readonly run?: string;
@@ -178,6 +222,8 @@ export class FakeOrca implements OrcaPort {
       task: input.task,
       worktree: input.worktree,
       ...(input.agent !== undefined ? { agent: input.agent } : {}),
+      ...(input.model !== undefined ? { model: input.model } : {}),
+      ...(input.effort !== undefined ? { effort: input.effort } : {}),
       ...(input.retryOf !== undefined ? { retryOf: input.retryOf } : {}),
       ...(input.run !== undefined ? { run: input.run } : {}),
     };

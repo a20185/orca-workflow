@@ -93,13 +93,23 @@ function mintPairingCode(): { readonly code: string; readonly wsPort: number } {
     lastSeenAt?: number;
     token: string;
     deviceId: string;
+    ticket?: boolean;
+    offerExpiresAt?: number;
   }>;
   const runtimeDevices = devices.filter((d) => d.scope === 'runtime');
-  const device = runtimeDevices.find((d) => (d.lastSeenAt ?? 0) === 0) ?? runtimeDevices[0];
+  // 一次性票据带一小时的有效期，过期后运行时拒绝它的令牌；它从没被用过，lastSeenAt 是 0。
+  // 下面优先挑 lastSeenAt 为 0 的设备，会先挑中它。2026-11-30 实测：注册表里有一条 11-28 生成、
+  // 早已过期的票据，隔离套件因此 8 条失败；同一个拼法换用长期设备，运行时接受。所以先去掉
+  // 票据和已过期的。证据在 .gov/issues/gt-20261127-role-command/evidence/pairing-code-probe.json。
+  const now = Date.now();
+  const usable = runtimeDevices.filter((d) => d.ticket !== true && (d.offerExpiresAt === undefined || d.offerExpiresAt > now));
+  const device = usable.find((d) => (d.lastSeenAt ?? 0) === 0) ?? usable[0];
   if (device === undefined) {
+    const expired = runtimeDevices.length - usable.length;
     throw new Error(
-      `桌面设备注册表无 runtime-scope 设备（${orcaUserData}/orca-devices.json）。` +
-        '补救：在 Orca 桌面设置里打开一次 runtime 配对面（生成 CLI 配对码）后重跑。',
+      `桌面设备注册表没有可用的 runtime-scope 设备（${orcaUserData}/orca-devices.json）：共 ${runtimeDevices.length} 个，` +
+        `其中 ${expired} 个是一次性票据或已过期。` +
+        '补救：在 Orca 桌面设置里打开 runtime 配对面，用生成的配对码完成一次配对，得到长期设备后重跑。',
     );
   }
   const keypair = JSON.parse(fs.readFileSync(path.join(orcaUserData, 'orca-e2ee-keypair.json'), 'utf8')) as {
@@ -226,7 +236,12 @@ before(async () => {
   const fixtureDispatchId = `ctx_t51fixture-${crypto.randomBytes(6).toString('hex')}`;
 
   // --- 正向链夹具：bash 终端内 typed run-create 绑 coordinator -------------
-  const termOut = await run(orcaBin, ['terminal', 'create', '--command', 'bash', '--json']);
+  // 不带 --worktree 时 Orca 按当前目录猜工作区。本仓库的上级目录里开着多个 Orca
+  // 会话时，同一目录对应多个工作区，Orca 报 selector_ambiguous。调用方自己就在
+  // 某个 Orca 工作区里时，直接指明它；夹具只用这个终端执行 run-create，不依赖它开在哪个目录。
+  const callerWorktree = process.env['ORCA_WORKTREE_ID'];
+  const worktreeArgs = callerWorktree !== undefined && callerWorktree.length > 0 ? ['--worktree', `id:${callerWorktree}`] : [];
+  const termOut = await run(orcaBin, ['terminal', 'create', ...worktreeArgs, '--command', 'bash', '--json']);
   const terminalHandle = String(
     ((parseOkJson(termOut.stdout, 'terminal create')['terminal'] ?? {}) as { handle?: string }).handle ?? '',
   );

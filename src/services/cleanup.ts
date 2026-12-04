@@ -7,7 +7,13 @@
  * 2. runCleanup 逐项执行，固定顺序 dispatch → terminal → env → workspace →
  *    run-root → artifact-root，每项幂等（done 跳过），失败记 failed+lastError
  *    可单独重试、不阻塞其他项；任一项未完成 → 任务保持 cleanup_pending
- *    （tasks.blocked_reason），不影响已确认合并/结算事实，也不重开开发；
+ *    （tasks.blocked_reason），不影响已确认合并/结算事实，也不重开开发。
+ *    挂在 gov 用命令路线开的终端上的派工（任务书角色写了启动命令），Orca 停不掉：对还在
+ *    运行的派工执行停止，Orca 回结果不确定，执行者照常运行；关掉终端派工才结束。所以
+ *    这种派工的 dispatch 项先关终端，再停派工，再释放派工。gov 开的终端另登记成一项
+ *    terminal，期望终态 closed；原有的 terminal 项是派工号、期望终态 settled。执行者还
+ *    在终端里跑着的时候不能销毁容器、删工作区：挂在这种终端上的认领或评审，它的容器项
+ *    和工作区项要等它的终端项完成才动；
  * 3. archiveTask 在任何删除之前落盘：任务书全文 + 结算/评审/合并回执快照 +
  *    evidence 产物（内容哈希校验后落盘；P1.2 起 research/experiment 分流为
  *    v2 任务书 + 快照 + runRoot/artifactRoot 内容复制）。归档失败 →
@@ -27,7 +33,7 @@
  * 端口（ports.ts）。
  */
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type { GovConfig } from '../config.ts';
@@ -39,7 +45,14 @@ import {
   workTypeOf,
 } from '../domain/workflow-spec.ts';
 import { applyClaimTransition } from '../state/claim-machine.ts';
-import type { EnvPort, JjPort, OrcaSettlementPort } from './ports.ts';
+import { asTerminalPort, type EnvPort, type JjPort, type OrcaSettlementPort } from './ports.ts';
+import {
+  claimCommandTerminal,
+  closeGovTerminal as closeTerminalHandle,
+  commandTerminalOfDispatch,
+  reviewCommandTerminal,
+  unusableReleaseReason,
+} from './command-launch.ts';
 import { loadDeclaredSpec, loadDeclaredSpecAny, readTaskWorkType } from './tasks.ts';
 import { readWorkflowStatus } from './workflow-state.ts';
 import { errorMessage, recordTaskEvent, sha256Hex, withStepTimeout } from './submissions.ts';
@@ -56,9 +69,17 @@ export const CLEANUP_EVENT_TYPES = {
   receipt: 'cleanup_receipt',
   archiveFailed: 'task_archive_failed',
   claimSettled: 'claim_settled_for_cleanup',
+  /** 收尾时处理了一个 gov 用命令路线开的终端：关掉了它，或者它已经退出。关不掉走 itemFailed。 */
+  commandTerminalClosed: 'cleanup_command_terminal_closed',
 } as const;
 
 export type CleanupItemKind = 'env' | 'workspace' | 'dispatch' | 'terminal' | 'run-root' | 'artifact-root';
+
+/**
+ * gov 用命令路线开的终端那一项应到达的终态：关掉。它和原有的 terminal 项同一个 kind，
+ * 靠 expected_state 区分：原有的那一项 ref_id 是派工号、终态 settled，做的还是停派工。
+ */
+export const GOV_TERMINAL_EXPECTED_STATE = 'closed';
 
 /** 各资源项应到达的终态（销毁凭据口径，落入 expected_state 列）。 */
 const EXPECTED_STATE_BY_KIND: Readonly<Record<CleanupItemKind, string>> = {
@@ -71,7 +92,10 @@ const EXPECTED_STATE_BY_KIND: Readonly<Record<CleanupItemKind, string>> = {
   'artifact-root': 'retained',
 };
 
-/** 执行顺序：先停派工（进程与终端随之关闭），再销毁容器，最后注销工作区/目录。 */
+/**
+ * 执行顺序：派工项先结束派工（挂在 gov 开的终端上的，先关终端，再停派工，再释放派工），
+ * 然后是终端项，再销毁容器，最后注销工作区/目录。
+ */
 const KIND_RANK: Readonly<Record<CleanupItemKind, number>> = {
   dispatch: 0,
   terminal: 1,
@@ -111,12 +135,18 @@ export function cleanupItemId(taskId: string, kind: CleanupItemKind, refId: stri
   return `gci_${sha256Hex(`${taskId}|${kind}|${refId}`)}`;
 }
 
-function insertItem(
-  db: DatabaseSync,
-  taskId: string,
-  kind: CleanupItemKind,
-  refId: string,
-): boolean {
+/** 要登记的一项资源；expectedState 不给时用这个 kind 的默认终态。 */
+interface CleanupRef {
+  readonly kind: CleanupItemKind;
+  readonly refId: string;
+  readonly expectedState?: string | undefined;
+}
+
+function expectedStateOf(ref: CleanupRef): string {
+  return ref.expectedState ?? EXPECTED_STATE_BY_KIND[ref.kind];
+}
+
+function insertItem(db: DatabaseSync, taskId: string, ref: CleanupRef): boolean {
   const now = new Date().toISOString();
   const result = db
     .prepare(
@@ -124,7 +154,7 @@ function insertItem(
          (id, kind, ref_id, task_id, expected_state, status, created_at, updated_at)
        VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
     )
-    .run(cleanupItemId(taskId, kind, refId), kind, refId, taskId, EXPECTED_STATE_BY_KIND[kind], now, now);
+    .run(cleanupItemId(taskId, ref.kind, ref.refId), ref.kind, ref.refId, taskId, expectedStateOf(ref), now, now);
   return Number(result.changes) > 0;
 }
 
@@ -140,11 +170,15 @@ function workspaceEnvId(db: DatabaseSync, workspaceId: string | null): string | 
   return ws?.env_instance_id === null || ws?.env_instance_id === undefined ? null : String(ws.env_instance_id);
 }
 
-/** 评审侧资源：评审派工 + 评审环境 + 评审工作区（评审终端随派工结算关闭）。 */
+/**
+ * 评审侧资源：评审派工 + 评审环境 + 评审工作区。评审者走命令路线时，gov 为它开的终端也
+ * 算一项：句柄取自 review_created 事件。由 Orca 启动的评审者，终端随派工结算关闭。
+ */
 function reviewResourceRefs(
   db: DatabaseSync,
+  taskId: string,
   reviewId: string,
-): { dispatchId: string | null; envInstanceId: string | null; workspaceId: string | null } {
+): { dispatchId: string | null; govTerminal: string | null; envInstanceId: string | null; workspaceId: string | null } {
   const row = db
     .prepare('SELECT dispatch_id, workspace_id FROM reviews WHERE review_id = ?')
     .get(reviewId);
@@ -154,16 +188,22 @@ function reviewResourceRefs(
   const workspaceId = row.workspace_id === null ? null : String(row.workspace_id);
   return {
     dispatchId: row.dispatch_id === null ? null : String(row.dispatch_id),
+    // 任务号只用来把 review_created 事件限定在这个任务里，不从别的表查它。
+    govTerminal: reviewCommandTerminal(db, taskId, reviewId),
     workspaceId,
     envInstanceId: workspaceEnvId(db, workspaceId),
   };
 }
 
-/** 认领侧资源：执行派工（终端同源）+ 开发环境 + 开发工作区。 */
+/**
+ * 认领侧资源：执行派工（终端同源）+ 开发环境 + 开发工作区。执行者走命令路线时，gov 为
+ * 它开的终端也算一项：句柄取自步骤账本，账本里记着已经关掉的不再登记。认领没有派工号
+ * 时（挂派工那一步结果不确定的认领）这一项照样登记，这种认领的终端在任务收尾时也关得掉。
+ */
 function claimResourceRefs(
   db: DatabaseSync,
   claimId: string,
-): { dispatchId: string | null; terminalDispatch: string | null; envInstanceId: string | null; workspaceId: string | null } {
+): { dispatchId: string | null; terminalDispatch: string | null; govTerminal: string | null; envInstanceId: string | null; workspaceId: string | null } {
   const row = db
     .prepare('SELECT dispatch_id, workspace_id FROM claims WHERE claim_id = ?')
     .get(claimId);
@@ -172,14 +212,21 @@ function claimResourceRefs(
   }
   const workspaceId = row.workspace_id === null ? null : String(row.workspace_id);
   const dispatchId = row.dispatch_id === null ? null : String(row.dispatch_id);
+  const terminal = claimCommandTerminal(db, claimId);
   return {
     dispatchId,
     // terminal 项 refId 取派工 id：workerStop 是关闭 agent 终端的真实动作，
     // 终端句柄本身没有独立结算动词（T2.1 适配层口径）。
     terminalDispatch: dispatchId,
+    govTerminal: terminal !== null && !terminal.closed ? terminal.handle : null,
     workspaceId,
     envInstanceId: workspaceEnvId(db, workspaceId),
   };
+}
+
+/** gov 用命令路线开的终端那一项；没有这样的终端时是空数组。 */
+function govTerminalRef(handle: string | null): CleanupRef[] {
+  return handle === null ? [] : [{ kind: 'terminal', refId: handle, expectedState: GOV_TERMINAL_EXPECTED_STATE }];
 }
 
 function taskCurrentOrLatestClaimId(db: DatabaseSync, taskId: string): string | null {
@@ -272,19 +319,19 @@ export function registerCleanupItems(
 function registerRefs(
   db: DatabaseSync,
   taskId: string,
-  refs: ReadonlyArray<{ readonly kind: CleanupItemKind; readonly refId: string }>,
+  refs: ReadonlyArray<CleanupRef>,
   actor: string,
   scopeLabel: string,
 ): CleanupItemRow[] {
   const newlyRegistered: CleanupItemRow[] = [];
   for (const ref of refs) {
-    if (insertItem(db, taskId, ref.kind, ref.refId)) {
+    if (insertItem(db, taskId, ref)) {
       newlyRegistered.push({
         id: cleanupItemId(taskId, ref.kind, ref.refId),
         kind: ref.kind,
         refId: ref.refId,
         taskId,
-        expectedState: EXPECTED_STATE_BY_KIND[ref.kind],
+        expectedState: expectedStateOf(ref),
         status: 'pending',
         lastError: null,
       });
@@ -311,16 +358,18 @@ export function scheduleCleanup(
     throw new GovError('E_NOT_FOUND', `任务不存在: ${taskId}`);
   }
 
-  const refs: Array<{ kind: CleanupItemKind; refId: string }> = [];
+  const refs: CleanupRef[] = [];
   if (scope.kind === 'review') {
-    const r = reviewResourceRefs(db, scope.reviewId);
+    const r = reviewResourceRefs(db, taskId, scope.reviewId);
     if (r.dispatchId !== null) refs.push({ kind: 'dispatch', refId: r.dispatchId });
+    refs.push(...govTerminalRef(r.govTerminal));
     if (r.envInstanceId !== null) refs.push({ kind: 'env', refId: r.envInstanceId });
     if (r.workspaceId !== null) refs.push({ kind: 'workspace', refId: r.workspaceId });
   } else if (scope.kind === 'claim') {
     const c = claimResourceRefs(db, scope.claimId);
     if (c.dispatchId !== null) refs.push({ kind: 'dispatch', refId: c.dispatchId });
     if (c.terminalDispatch !== null) refs.push({ kind: 'terminal', refId: c.terminalDispatch });
+    refs.push(...govTerminalRef(c.govTerminal));
     if (c.envInstanceId !== null) refs.push({ kind: 'env', refId: c.envInstanceId });
     if (c.workspaceId !== null) refs.push({ kind: 'workspace', refId: c.workspaceId });
   } else {
@@ -329,12 +378,14 @@ export function scheduleCleanup(
       const c = claimResourceRefs(db, claimId);
       if (c.dispatchId !== null) refs.push({ kind: 'dispatch', refId: c.dispatchId });
       if (c.terminalDispatch !== null) refs.push({ kind: 'terminal', refId: c.terminalDispatch });
+      refs.push(...govTerminalRef(c.govTerminal));
       if (c.envInstanceId !== null) refs.push({ kind: 'env', refId: c.envInstanceId });
       if (c.workspaceId !== null) refs.push({ kind: 'workspace', refId: c.workspaceId });
     }
     if (reviewId !== null) {
-      const r = reviewResourceRefs(db, reviewId);
+      const r = reviewResourceRefs(db, taskId, reviewId);
       if (r.dispatchId !== null) refs.push({ kind: 'dispatch', refId: r.dispatchId });
+      refs.push(...govTerminalRef(r.govTerminal));
       if (r.envInstanceId !== null) refs.push({ kind: 'env', refId: r.envInstanceId });
       if (r.workspaceId !== null) refs.push({ kind: 'workspace', refId: r.workspaceId });
     }
@@ -511,7 +562,12 @@ export async function runCleanup(
           done: 0,
           failed: rootOutcomes.length,
           pending: 0,
-          items: rootOutcomes.map((item) => ({ kind: item.kind, refId: item.refId, status: item.status })),
+          items: rootOutcomes.map((item) => ({
+            kind: item.kind,
+            refId: item.refId,
+            expectedState: item.expectedState,
+            status: item.status,
+          })),
         });
         return {
           taskId: input.taskId,
@@ -535,6 +591,7 @@ export async function runCleanup(
       // terminal 与 dispatch 同源（claimResourceRefs），?? 仅收窄 null 类型。
       claimItemIds.add(cleanupItemId(input.taskId, 'terminal', c.terminalDispatch ?? c.dispatchId));
     }
+    if (c.govTerminal !== null) claimItemIds.add(cleanupItemId(input.taskId, 'terminal', c.govTerminal));
     if (c.envInstanceId !== null) claimItemIds.add(cleanupItemId(input.taskId, 'env', c.envInstanceId));
     if (c.workspaceId !== null) claimItemIds.add(cleanupItemId(input.taskId, 'workspace', c.workspaceId));
   }
@@ -549,7 +606,7 @@ export async function runCleanup(
       continue;
     }
     try {
-      await executeItem(deps, item, stepTimeoutMs);
+      await executeItem(deps, item, stepTimeoutMs, input.actor);
       outcomes.push(markItem(db, item, 'done', null));
     } catch (err) {
       const message = errorMessage(err);
@@ -586,17 +643,26 @@ export async function runCleanup(
     done,
     failed,
     pending,
-    items: outcomes.map((item) => ({ kind: item.kind, refId: item.refId, status: item.status })),
+    items: outcomes.map((item) => ({
+      kind: item.kind,
+      refId: item.refId,
+      expectedState: item.expectedState,
+      status: item.status,
+    })),
   });
 
   return { taskId: input.taskId, total: outcomes.length, done, failed, pending, items: outcomes };
 }
 
-/** 单项执行：每项幂等（env.destroy 容器缺席视为成功；jj/orca 均幂等）。 */
+/**
+ * 单项执行：每项幂等（env.destroy 容器缺席视为成功；jj/orca 均幂等）。actor 只在关 gov 开的
+ * 终端时用到：关掉之后要记事件。
+ */
 async function executeItem(
   deps: CleanupServiceDeps,
   item: CleanupItemRow,
   stepTimeoutMs: number,
+  actor: string,
 ): Promise<void> {
   const db = deps.db;
   if (item.kind === 'run-root') {
@@ -625,21 +691,42 @@ async function executeItem(
     return;
   }
   if (item.kind === 'dispatch') {
+    // 挂在 gov 开的终端上的派工先关终端：这种派工还在运行时 worker-stop 停不掉，关掉终端
+    // 它才结束。关不掉时这一项记失败，不去停一个停不掉的派工。
+    const govTerminal = commandTerminalOfDispatch(db, item.taskId, item.refId);
+    if (govTerminal !== null) {
+      await closeGovTerminal(deps, item.taskId, govTerminal.handle, stepTimeoutMs, actor, item.refId);
+    }
     // 已结算才 release；未结算先 stop。stop 本身幂等（已结算 → alreadySettled、
     // 无进程动作，T2.1 实测），故无条件先 stop 再 release，不猜状态枚举。
     await withStepTimeout(deps.orca.workerStop(item.refId), stepTimeoutMs, `cleanup_stop_${item.refId}`);
-    await withStepTimeout(deps.orca.workerRelease(item.refId), stepTimeoutMs, `cleanup_release_${item.refId}`);
+    const released = await withStepTimeout(deps.orca.workerRelease(item.refId), stepTimeoutMs, `cleanup_release_${item.refId}`);
+    if (govTerminal !== null) {
+      // 这种派工的释放回执是 retained、external_terminal，不是 released；别的 retained 不算完成。
+      const problem = unusableReleaseReason(released.raw);
+      if (problem !== null) {
+        throw new GovError('E_CLEANUP_FAILED', `派工 ${item.refId} 没有释放完成: ${problem}`);
+      }
+    }
     return;
   }
   if (item.kind === 'terminal') {
+    if (item.expectedState === GOV_TERMINAL_EXPECTED_STATE) {
+      await closeGovTerminalItem(deps, item, stepTimeoutMs, actor);
+      return;
+    }
     await withStepTimeout(deps.orca.workerStop(item.refId), stepTimeoutMs, `cleanup_terminal_${item.refId}`);
     return;
+  }
+  if (item.kind === 'env' || item.kind === 'workspace') {
+    assertGovTerminalSettled(db, item);
   }
   if (item.kind === 'env') {
     await withStepTimeout(deps.env.destroy(item.refId), stepTimeoutMs, `cleanup_destroy_${item.refId}`);
     db.prepare('UPDATE workspaces SET env_status = NULL WHERE env_instance_id = ?').run(item.refId);
     return;
   }
+  assertEnvItemDone(db, item);
   // workspace：forget 注销（幂等：已注销的 "No workspace named" 视为完成）+ 目录删除。
   const ws = db
     .prepare('SELECT jj_workspace_name, host_path FROM workspaces WHERE workspace_id = ?')
@@ -661,15 +748,190 @@ async function executeItem(
   if (hostPath !== null) {
     const spec = loadDeclaredSpec(db, item.taskId, deps.config);
     const repo = deps.config.repos.find((r) => r.repoId === spec.repoId);
-    const wsRoot = repo === undefined ? undefined : join(repo.hostPath, '.gov-workspaces');
-    // 守卫同 workspaces.ts：路径不在锁定 workspace 根下时宁可残留也不误删异位目录。
-    if (wsRoot !== undefined && (hostPath === wsRoot || hostPath.startsWith(`${wsRoot}/`))) {
-      rmSync(hostPath, { recursive: true, force: true });
+    const problem = await removeGovWorkspaceDir({ workspaceHostPath: hostPath, repoHostPath: repo?.hostPath ?? '' });
+    if (problem !== null) {
+      throw new GovError('E_CLEANUP_FAILED', `工作区目录没有删除: ${problem}`);
     }
   }
   db.prepare('UPDATE workspaces SET cleanup_status = ?, env_status = NULL WHERE workspace_id = ?').run(
     'released',
     item.refId,
+  );
+}
+
+/**
+ * 删除 gov 的工作区目录，守卫和删除放在一起。认领准备失败的回滚、认领释放、建评审失败的
+ * 回收、任务收尾的工作区项、恢复面标记失败后的回收，原先各写一遍「拼出工作区根，再和工作区
+ * 路径比前缀」，比不上就跳过删除，也不报错。配置里的仓库路径是符号链接时，拼出来的根和
+ * realpath 之后的工作区路径对不上，目录就留下来了（2026-11-29 实测：/tmp 和 /private/tmp）。
+ *
+ * 比较之前先把拼出来的根换成真实路径；根还不存在时对仓库路径做，再拼上 .gov-workspaces。
+ * 比较仍然不成立时不删，返回原因，调用方把它记进回滚错误，或者把清理项记成失败。
+ *
+ * 删除时容器卸载、挂载面的收尾可能还在写这个目录，rmSync 会报 ENOTEMPTY（集成实测一次、
+ * 复跑即消失的瞬时形态）。只对这一种错误做有界等待，别的错误照抛；等满之后最后一次删除
+ * 再失败就上抛，不静默吞掉。删掉了返回 null。容器本身还没有销毁时不归这里等：任务收尾的
+ * 工作区项先看容器项有没有完成，见 assertEnvItemDone。
+ */
+export async function removeGovWorkspaceDir(input: {
+  readonly workspaceHostPath: string;
+  readonly repoHostPath: string;
+}): Promise<string | null> {
+  const joinedRoot = join(input.repoHostPath, '.gov-workspaces');
+  let realRoot: string;
+  try {
+    realRoot = realpathSync(joinedRoot);
+  } catch {
+    try {
+      realRoot = join(realpathSync(input.repoHostPath), '.gov-workspaces');
+    } catch {
+      return `找不到仓库目录，没法确认工作区在 gov 的工作区根下，没有删除: ${input.workspaceHostPath}（配置里的仓库路径是 ${input.repoHostPath}）`;
+    }
+  }
+  if (input.workspaceHostPath !== realRoot && !input.workspaceHostPath.startsWith(`${realRoot}/`)) {
+    return `工作区不在 gov 的工作区根下，没有删除: ${input.workspaceHostPath}（根是 ${realRoot}）`;
+  }
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    try {
+      rmSync(input.workspaceHostPath, { recursive: true, force: true });
+      return null;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOTEMPTY') {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  }
+  rmSync(input.workspaceHostPath, { recursive: true, force: true });
+  return null;
+}
+
+/** 装配进来的 Orca 端口没有关终端的方法时抛错：终端是 gov 开的，没有别的东西会关它。 */
+function terminalPortOf(deps: CleanupServiceDeps, handle: string) {
+  const port = asTerminalPort(deps.orca);
+  if (port === null) {
+    throw new GovError('E_CLEANUP_FAILED', `终端 ${handle} 是 gov 开的，但装配进来的 Orca 端口没有关终端的方法，终端没有关`);
+  }
+  return port;
+}
+
+/**
+ * 派工项收尾时关掉它挂在下面的那个 gov 开的终端。关终端就是停这种派工：Orca 把 gov 开的
+ * 终端看成外部的，不替调用方关，派工还在运行时 worker-stop 停不掉。关掉了终端，派工才
+ * 变成失败、进程已退出，之后的 stop、release 才有回执。关不掉时这一项记失败。
+ */
+async function closeGovTerminal(
+  deps: CleanupServiceDeps,
+  taskId: string,
+  handle: string,
+  stepTimeoutMs: number,
+  actor: string,
+  dispatchId: string,
+): Promise<void> {
+  const closedNow = await closeGovTerminalOrThrow(deps, handle, stepTimeoutMs);
+  recordTaskEvent(deps.db, taskId, CLEANUP_EVENT_TYPES.commandTerminalClosed, actor, {
+    terminal: handle,
+    dispatchId,
+    ...(closedNow ? { closedBy: 'dispatch' } : { alreadyExited: true }),
+  });
+}
+
+/**
+ * gov 开的终端自己那一项。派工项已经把终端关掉时，这里读到的是已经退出，不用再动；终端
+ * 上没有派工（挂派工那一步结果不确定的认领）或者派工项没关成时，由这一项来关。它自己
+ * 关掉的时候才记事件。
+ */
+async function closeGovTerminalItem(
+  deps: CleanupServiceDeps,
+  item: CleanupItemRow,
+  stepTimeoutMs: number,
+  actor: string,
+): Promise<void> {
+  const closedNow = await closeGovTerminalOrThrow(deps, item.refId, stepTimeoutMs);
+  if (!closedNow) {
+    return;
+  }
+  recordTaskEvent(deps.db, item.taskId, CLEANUP_EVENT_TYPES.commandTerminalClosed, actor, {
+    terminal: item.refId,
+    closedBy: 'terminal',
+  });
+}
+
+/** 返回这次是不是真的关了；终端已经退出时返回 false。 */
+async function closeGovTerminalOrThrow(deps: CleanupServiceDeps, handle: string, stepTimeoutMs: number): Promise<boolean> {
+  try {
+    return await closeTerminalHandle(terminalPortOf(deps, handle), handle, stepTimeoutMs);
+  } catch (err) {
+    throw new GovError('E_CLEANUP_FAILED', `终端 ${handle} 没有关掉: ${errorMessage(err)}`);
+  }
+}
+
+/**
+ * 这一项容器或工作区所属的认领或评审，执行者是不是挂在 gov 开的终端上；是就给出那个终端。
+ * 账本里记着认领的终端已经关掉时返回 null：那时不再登记终端项，也没有什么要等的。评审
+ * 行上没有工作区号，或者这个认领没有走命令路线时，也是 null。
+ */
+function govTerminalOfResource(db: DatabaseSync, item: CleanupItemRow): { readonly handle: string } | null {
+  const { kind, refId } = item;
+  const workspaceId =
+    kind === 'workspace' ? refId : (db.prepare('SELECT workspace_id FROM workspaces WHERE env_instance_id = ?').get(refId)?.workspace_id ?? null);
+  if (workspaceId === null) {
+    return null;
+  }
+  const claim = db.prepare('SELECT claim_id FROM claims WHERE workspace_id = ?').get(workspaceId);
+  if (claim !== undefined) {
+    const terminal = claimCommandTerminal(db, String(claim.claim_id));
+    return terminal === null || terminal.closed ? null : { handle: terminal.handle };
+  }
+  const review = db.prepare('SELECT review_id FROM reviews WHERE workspace_id = ?').get(workspaceId);
+  const handle = review === undefined ? null : reviewCommandTerminal(db, item.taskId, String(review.review_id));
+  return handle === null ? null : { handle };
+}
+
+/**
+ * 执行者挂在 gov 开的终端上时，它的容器和工作区要等终端那一项完成再动：终端还开着就是
+ * 执行者还可能在里面跑，这时销毁容器、删工作区目录，执行者就在一个已经删掉的目录里干活。
+ * 终端那一项没有登记，或者已经登记但是没有完成，这一项都记失败，下次重试。
+ */
+function assertGovTerminalSettled(db: DatabaseSync, item: CleanupItemRow): void {
+  const govTerminal = govTerminalOfResource(db, item);
+  if (govTerminal === null) {
+    return;
+  }
+  const terminalItem = db
+    .prepare('SELECT status FROM cleanup_items WHERE id = ?')
+    .get(cleanupItemId(item.taskId, 'terminal', govTerminal.handle));
+  if (terminalItem === undefined || String(terminalItem.status) !== 'done') {
+    throw new GovError(
+      'E_CLEANUP_FAILED',
+      `执行者挂在 gov 开的终端 ${govTerminal.handle} 上，终端的清理项${terminalItem === undefined ? '还没有登记' : `是 ${String(terminalItem.status)}`}，` +
+        `这时不${item.kind === 'env' ? '销毁容器' : '删除工作区目录'}: ${item.refId}`,
+    );
+  }
+}
+
+/**
+ * 工作区项等它所属工作区的容器项完成再动。容器还在时这个目录删不掉：容器挂着它，rmSync 报
+ * ENOTEMPTY，removeGovWorkspaceDir 的有界等待等满也还是失败。2026-11-30 的集成测试里，开发
+ * 环境的销毁被注入失败，工作区项等满有界等待之后仍然以 ENOTEMPTY 失败。所以容器项不是 done 时，
+ * 工作区项不注销工作区、不删目录，直接记失败，写明在等哪一项；下次重试时容器项完成了再往下做。
+ * 这个工作区没有登记容器项时不设这道检查。命令路线和 --agent 路线共用这一段，检查对两条路线
+ * 一样生效。
+ */
+function assertEnvItemDone(db: DatabaseSync, item: CleanupItemRow): void {
+  const envInstanceId = workspaceEnvId(db, item.refId);
+  if (envInstanceId === null) {
+    return;
+  }
+  const envItemId = cleanupItemId(item.taskId, 'env', envInstanceId);
+  const envItem = db.prepare('SELECT status FROM cleanup_items WHERE id = ?').get(envItemId);
+  if (envItem === undefined || String(envItem.status) === 'done') {
+    return;
+  }
+  throw new GovError(
+    'E_CLEANUP_FAILED',
+    `这个工作区的容器项还没有完成，工作区先不注销、目录也不删，等容器那一项完成后再试。` +
+      `容器 ${envInstanceId} 的清理项 ${envItemId} 是 ${String(envItem.status)}。工作区: ${item.refId}`,
   );
 }
 

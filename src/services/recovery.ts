@@ -25,11 +25,25 @@
  * - 旧提交作废复用 task_rebase 事件的 supersededSubmissionIds 载体（唯一消费
  *   面 latestActiveSubmission 只读该事件类型），载荷注明 reason 以便审计。
  *
+ * 命令路线（执行者角色写了启动命令）：续跑和换发两处重派先在工作区里开终端、等 agent
+ * 就绪，再把派工挂到终端上，见 command-launch.ts。终端句柄记在认领的步骤账本里
+ * （terminal-create 一步），这几步在恢复面归 claim-terminal 一类，只能标记失败。
+ *
+ * 挂在 gov 开的终端上的派工 Orca 停不掉，关掉终端它才结束（2026-11-29 实测）。所以结算
+ * 派工（settleDispatchWithEvidence，标记失败、换发、作废、收口在飞评审都走它）先关终端，
+ * 再停派工；账本里有终端句柄时，标记失败不再受「任务名下有存活的派工」的限制，终端由 gov
+ * 自己关。重派走命令路线时不向 Orca 传 retryOf：旧派工这样结算之后 Orca 任务的状态是
+ * ready，带 --retry-of 会被拒；gov 自己的步骤账本、事件和返回值照旧记着重派关系。
+ *
+ * 换发的入口放行两种情况（评审第二轮）：当前认领还活着，照旧先结算旧派工、再隔离旧认领；
+ * 当前认领已经 FENCED、任务名下没有活着的认领，这是上一次换发隔离之后建新认领失败留下的，
+ * 这时不结算、不再隔离，直接建新认领。名下还有活着的认领时照旧拒绝。
+ *
  * 本模块与 services/ 全目录同规：禁止 import node:child_process，一切外部
  * 动作经注入端口；容器存在性经 EnvFactsPort（T2.3 适配器无只读动词）。
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -44,6 +58,7 @@ import { beginOperation, canonicalRequestHash } from '../operations.ts';
 import { issueToken } from '../auth.ts';
 import type { WorkerStartReceipt } from '../adapters/orca.ts';
 import {
+  asTerminalPort,
   isUncertainOutcome,
   isTrustGateFailure,
   isWorkerStartReady,
@@ -53,6 +68,7 @@ import {
   type JjMergePort,
   type OrcaFactsPort,
   type OrcaSettlementPort,
+  type OrcaTerminalPort,
   type TrustProvision,
 } from './ports.ts';
 import {
@@ -64,7 +80,28 @@ import { createStepLedger, CLAIM_EVENT_TYPES, WORKER_START_RETRY_LIMIT } from '.
 import { loadDeclaredSpec, loadDeclaredSpecAny } from './tasks.ts';
 import { asEngineeringSpec } from '../domain/workflow-spec.ts';
 import type { TaskSpec } from '../domain/task-spec.ts';
-import { resolveStageAgentLaunch, type StageAgentLaunch } from './model-channels.ts';
+import { modelEffortFields, resolveRoleLaunch, type RoleLaunch } from './model-channels.ts';
+import {
+  attachBudget,
+  claimCommandTerminal,
+  closeClaimCommandTerminal,
+  closeGovTerminal as closeTerminalHandle,
+  COMMAND_LAUNCH_STAGES,
+  commandReadyDeadlineMs,
+  commandTerminalOfDispatch,
+  commandTerminalTitle,
+  confirmedLedgerRefs,
+  describeTruncatedReadyWaits,
+  openCommandTerminal,
+  requireTerminalPort,
+  resolveReadyTimeoutMs,
+  resolveRequestBudgetMs,
+  trustProvisionNote,
+  truncatedReadyWaits,
+  truncatedWaitEventFields,
+  unusableReleaseReason,
+  type CommandTerminal,
+} from './command-launch.ts';
 import { assertSpecGateForAccept } from './review-gates.ts';
 import { RESEARCH_EVENT_TYPES } from './research.ts';
 import { EXPERIMENT_EVENT_TYPES } from './experiments.ts';
@@ -78,7 +115,7 @@ import {
   supersededSubmissionIds,
   withStepTimeout,
 } from './submissions.ts';
-import { runCleanup, scheduleCleanup, type CleanupServiceDeps } from './cleanup.ts';
+import { removeGovWorkspaceDir, runCleanup, scheduleCleanup, type CleanupServiceDeps } from './cleanup.ts';
 import type { ActionContext, ActionHandler } from '../api.ts';
 
 /** 恢复审计事件（自由 type；events.task_id 可空——无任务关联的验证也留档）。 */
@@ -87,6 +124,8 @@ export const RECOVERY_EVENT_TYPES = {
   confirmed: 'recovery_confirmed',
   markedFailed: 'recovery_marked_failed_retryable',
   dispatchSettled: 'recovery_dispatch_settled',
+  /** 结算派工之前关掉了一个 gov 用命令路线开的终端。 */
+  commandTerminalClosed: 'recovery_command_terminal_closed',
 } as const;
 
 /** verify-external 的外部事实三分类。 */
@@ -94,6 +133,89 @@ export type ExternalClassification = 'EXTERNAL_DONE' | 'EXTERNAL_ABSENT' | 'EXTE
 
 /** worker 仍可能在外部干活的 state 集（与 lifecycle 集测口径一致）。 */
 const LIVE_WORKER_STATES = new Set(['ready', 'running', 'pending', 'starting']);
+
+/** 可以替换执行者的任务状态。入口和等待 Orca 之后各判一次。 */
+const REPLACEABLE_TASK_STATUSES: readonly string[] = ['DECLARED', 'ACTIVE', 'CHANGES_REQUESTED', 'REVIEW_REQUESTED'];
+
+/** 可以被替换掉的认领状态。 */
+const REPLACEABLE_CLAIM_STATUSES: readonly string[] = ['DISPATCHED', 'ACTIVE', 'UNCERTAIN'];
+
+/** 还没有终结的认领状态：认领状态机里 FENCED 和 RELEASED 是终态，其余的都还活着。 */
+const LIVE_CLAIM_STATUSES: readonly string[] = ['PREPARING', ...REPLACEABLE_CLAIM_STATUSES];
+
+/** replaceExecutor 入口处的事实：任务状态、当前认领及其状态、旧派工号。 */
+interface ReplaceEntry {
+  readonly status: string;
+  readonly oldClaimId: string;
+  readonly oldClaimStatus: string;
+  readonly oldDispatchId: string | null;
+  /**
+   * 为真表示当前认领已经 FENCED：上一次换发隔离了它，随后建新认领失败，新认领回滚，任务停在
+   * 「没有执行者」上。任务名下没有活着的认领时放行，这次不结算、不再隔离，直接建新认领。
+   */
+  readonly alreadyIsolated: boolean;
+}
+
+/**
+ * 读取并检查 replaceExecutor 的入口条件，不满足就拒绝。只读。入口判一次；等待 Orca
+ * 之后再判一次，并和入口的事实比较：等待期间执行者提交了、或者另一路换发已经做完，
+ * 入口的事实就作废了，按作废的事实往下做会走错分支，或者去结算、FENCE 一个已经
+ * FENCED 的认领。
+ *
+ * 当前认领已经 FENCED 时另有判断。这是原有的缺陷（评审第二轮的重要 2）：换发先隔离旧
+ * 认领、再建新认领，后一半失败时新认领被删掉，任务还在，当前认领指向一个已经 FENCED 的
+ * 认领。这时既不能再换发（这里拒绝），也不能认领（认领要求任务是 DECLARED），任务没有
+ * 执行者，走不下去。所以放行一种情况：当前认领已经 FENCED，并且任务名下没有活着的认领。
+ * 名下还有活着的认领时照旧拒绝，那种情况要先处置那个活着的认领。
+ */
+function requireReplaceable(db: DatabaseSync, taskId: string): ReplaceEntry {
+  const task = db
+    .prepare('SELECT status, orca_task_id, current_claim_id FROM tasks WHERE task_id = ?')
+    .get(taskId);
+  if (task === undefined) {
+    throw new GovError('E_NOT_FOUND', `任务不存在: ${taskId}`);
+  }
+  const status = String(task.status);
+  if (!REPLACEABLE_TASK_STATUSES.includes(status)) {
+    throw new GovError(
+      'E_RECOVERY_STATE_INVALID',
+      `任务状态 ${status} 不可替换执行者(IN_REVIEW 先等结论或走 cancel；终态任务走 supersede 无意义): ${taskId}`,
+    );
+  }
+  const oldClaimId = task.current_claim_id === null ? null : String(task.current_claim_id);
+  if (oldClaimId === null) {
+    throw new GovError('E_RECOVERY_STATE_INVALID', `任务无当前认领，无可替换执行者: ${taskId}`);
+  }
+  const oldClaim = db.prepare('SELECT status, dispatch_id FROM claims WHERE claim_id = ?').get(oldClaimId);
+  if (oldClaim === undefined) {
+    throw new GovError('E_NOT_FOUND', `认领不存在: ${oldClaimId}`);
+  }
+  const oldClaimStatus = String(oldClaim.status);
+  const oldDispatchId = oldClaim.dispatch_id === null ? null : String(oldClaim.dispatch_id);
+  if (oldClaimStatus === 'FENCED') {
+    const live = db
+      .prepare(
+        `SELECT claim_id, status FROM claims WHERE task_id = ? AND status IN (${LIVE_CLAIM_STATUSES.map(() => '?').join(', ')}) ORDER BY rowid`,
+      )
+      .all(taskId, ...LIVE_CLAIM_STATUSES);
+    if (live.length > 0) {
+      throw new GovError(
+        'E_RECOVERY_STATE_INVALID',
+        `任务的当前认领已经隔离，名下还有活着的认领，不可替换: ${live
+          .map((claim) => `${String(claim.claim_id)}(${String(claim.status)})`)
+          .join('、')}(${taskId})`,
+      );
+    }
+    return { status, oldClaimId, oldClaimStatus, oldDispatchId, alreadyIsolated: true };
+  }
+  if (!REPLACEABLE_CLAIM_STATUSES.includes(oldClaimStatus)) {
+    throw new GovError(
+      'E_RECOVERY_STATE_INVALID',
+      `认领状态 ${oldClaimStatus} 不可替换(PREPARING 由 claim 调用方收口；RELEASED 已终结): ${oldClaimId}`,
+    );
+  }
+  return { status, oldClaimId, oldClaimStatus, oldDispatchId, alreadyIsolated: false };
+}
 
 /** 结算类错误里可视为「派工已不在」的 Orca 错误码子串。 */
 const DISPATCH_GONE_HINTS = ['not_found', 'dispatch_inactive'];
@@ -114,6 +236,13 @@ export interface RecoveryDeps {
   readonly runId?: string | undefined;
   readonly trustProvision?: TrustProvision | undefined;
   readonly stepTimeoutMs?: number | undefined;
+  /** 命令路线等 agent 就绪的时限，默认 60 秒；实际多久还受请求剩余时间限制（见 command-launch.ts）。 */
+  readonly commandReadyTimeoutMs?: number | undefined;
+  /**
+   * 命令路线按请求剩余时间限制等就绪和挂派工的时长时，用的请求处理时间上限。默认是宿主的
+   * 30 秒。不经宿主直接调用服务的调用方可以放宽。
+   */
+  readonly commandRequestBudgetMs?: number | undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -124,6 +253,7 @@ export type OperationCategory =
   | 'claim-workspace'
   | 'claim-env'
   | 'claim-trust'
+  | 'claim-terminal'
   | 'claim-worker-start'
   | 'claim-accept-writable'
   | 'merge-confirm'
@@ -198,6 +328,11 @@ function loadOperation(db: DatabaseSync, operationId: string): OperationRow {
   };
 }
 
+/** 命令路线的终端几步（开终端、等就绪、两种关终端）在恢复面归同一类。 */
+function isCommandTerminalStage(baseStage: string): boolean {
+  return (Object.values(COMMAND_LAUNCH_STAGES) as readonly string[]).includes(baseStage);
+}
+
 function claimBaseStage(stage: string): string {
   // resume 续跑键形如 `env:resume:2`，映射回基础阶段。
   const base = stage.split(':resume:')[0] ?? stage;
@@ -217,7 +352,9 @@ function parseLinkage(db: DatabaseSync, op: OperationRow): OperationLinkage {
           ? 'claim-env'
           : base === 'trust'
             ? 'claim-trust'
-            : base === 'worker-start'
+            : isCommandTerminalStage(base)
+              ? 'claim-terminal'
+              : base === 'worker-start'
               ? 'claim-worker-start'
               : base.startsWith('accept-writable')
                 ? 'claim-accept-writable'
@@ -290,6 +427,8 @@ export interface ExternalFacts {
   readonly dispatch: { readonly dispatches: readonly DispatchFact[]; readonly error: string | null } | null;
   readonly bookmark: { readonly bookmark: string; readonly current: string | null; readonly expected: string | null; readonly to: string | null; readonly error: string | null } | null;
   readonly envWritable: { readonly hostDir: string; readonly writable: boolean; readonly error: string | null } | null;
+  /** claim-terminal：步骤账本里记着的、gov 为这个认领开的终端的句柄；没有这样的终端或是 null。 */
+  readonly terminal: { readonly handle: string } | null;
 }
 
 function slugify(text: string): string {
@@ -373,6 +512,36 @@ function loadClaimContext(db: DatabaseSync, claimId: string): ClaimContext {
   };
 }
 
+/**
+ * mid-prepare 续跑从 workspace 段恢复时，工作区行和容器是续跑时建的。认领行要到收尾那一步
+ * 才记下工作区，账本里 workspace 一步也还没有确认回执，所以 loadClaimContext 找不到它们。
+ * 续跑账本的 trust、env 两步确认后带着工作区路径和容器号，按它们把那一行找回来。
+ */
+function resumedWorkspaceRow(
+  db: DatabaseSync,
+  claimId: string,
+): { readonly workspaceId: string; readonly workspaceName: string; readonly hostPath: string; readonly envInstanceId: string | null } | null {
+  const refsOf = (stage: string): Record<string, unknown> | undefined =>
+    confirmedLedgerRefs(db, `claim:${claimId}:${stage}:resume:`)[0];
+  const hostPath = refsOf('trust')?.['hostPath'];
+  const envInstanceId = refsOf('env')?.['envInstanceId'];
+  const row =
+    typeof hostPath === 'string'
+      ? db.prepare('SELECT workspace_id, jj_workspace_name, host_path, env_instance_id FROM workspaces WHERE host_path = ?').get(hostPath)
+      : typeof envInstanceId === 'string'
+        ? db.prepare('SELECT workspace_id, jj_workspace_name, host_path, env_instance_id FROM workspaces WHERE env_instance_id = ?').get(envInstanceId)
+        : undefined;
+  if (row === undefined) {
+    return null;
+  }
+  return {
+    workspaceId: String(row.workspace_id),
+    workspaceName: String(row.jj_workspace_name),
+    hostPath: String(row.host_path),
+    envInstanceId: row.env_instance_id === null ? null : String(row.env_instance_id),
+  };
+}
+
 /** 已删除认领（确定失败回滚后）的历史操作：查明面降级为无认领事实。 */
 function tryLoadClaimContext(db: DatabaseSync, claimId: string): ClaimContext | null {
   try {
@@ -398,6 +567,7 @@ async function gatherExternalFacts(
     dispatch: null,
     bookmark: null,
     envWritable: null,
+    terminal: null,
   };
 
   let claim: ClaimContext | null = null;
@@ -405,6 +575,12 @@ async function gatherExternalFacts(
     claim = tryLoadClaimContext(db, linkage.claimId);
   }
   const taskId = linkage.taskId ?? claim?.taskId ?? null;
+
+  // 命令路线的终端句柄。有句柄 gov 就能自己关终端，claim-terminal 一类的查明据此放宽。
+  if (claim !== null && linkage.category === 'claim-terminal') {
+    const opened = claimCommandTerminal(db, claim.claimId);
+    facts.terminal = opened === null ? null : { handle: opened.handle };
+  }
 
   // workspace 事实（claim 链）：账本名精确命中 + 任务前缀扫描兜底（无回执时）。
   if (claim !== null) {
@@ -731,6 +907,37 @@ function classify(category: OperationCategory, facts: ExternalFacts): { classifi
         ? { classification: 'EXTERNAL_DONE', reason: `信任条目存在: ${t.hostPath}` }
         : { classification: 'EXTERNAL_ABSENT', reason: `信任条目缺失: ${t.hostPath}` };
     }
+    case 'claim-terminal': {
+      // 终端这几步里只有开终端可能没有拿到句柄，所以没有能确认完成的办法，只判能不能标记失败。
+      const opened = facts.terminal;
+      if (opened !== null) {
+        // 账本里有句柄：标记失败时 gov 自己关终端，挂在它上面的派工随之结束，然后再结算。
+        // 不论任务名下有没有存活的派工都放行。
+        return {
+          classification: 'EXTERNAL_ABSENT',
+          reason: `步骤账本里有 gov 为这个认领开的终端 ${opened.handle} 的句柄：标记失败时 gov 先关掉它，再结算派工`,
+        };
+      }
+      // 没有句柄时 gov 查不到终端本身在不在，也不能关它。只能查任务名下有没有仍在存活的派工：
+      // 有就不许标记失败；没有也要由人在 Orca 里确认终端已经关掉。
+      const d = facts.dispatch;
+      if (d === null || d.error !== null) {
+        return { classification: 'EXTERNAL_UNKNOWN', reason: d?.error ?? 'dispatch 事实缺失' };
+      }
+      const live = d.dispatches.filter((dispatch) => LIVE_WORKER_STATES.has(dispatch.state));
+      if (live.length > 0) {
+        return {
+          classification: 'EXTERNAL_UNKNOWN',
+          reason: `任务名下有 ${live.length} 个派工仍存活(state=${live.map((dispatch) => dispatch.state).join('、')})，终端不能关`,
+        };
+      }
+      return {
+        classification: 'EXTERNAL_ABSENT',
+        reason:
+          '任务名下没有仍在存活的派工。终端这一步的结果不确定，gov 查不到终端本身在不在：' +
+          '标记失败之前，先在 Orca 里确认它已经关掉（没有句柄时按操作记录的标题和工作区找）',
+      };
+    }
     case 'claim-worker-start': {
       const d = facts.dispatch;
       if (d === null || d.error !== null) {
@@ -880,6 +1087,28 @@ function findDisposition(db: DatabaseSync, eventType: string, operationId: strin
   return undefined;
 }
 
+/**
+ * 操作还没有被任何一路处置：行仍在可恢复状态，也没有 confirm 或 mark-failed 的处置
+ * 记录。confirm-done 的入口判过一次；入口之后有一段等待（核对执行者的安装名单），
+ * 等待期间另一路可能对同一个操作做了处置，所以等待之后再判一次。只读，不改任何状态。
+ */
+function assertNotDisposed(db: DatabaseSync, op: OperationRow): void {
+  requireResumableStatus(loadOperation(db, op.operationId));
+  const confirmed = findDisposition(db, RECOVERY_EVENT_TYPES.confirmed, op.operationId);
+  if (confirmed !== undefined) {
+    throw new GovError(
+      'E_RECOVERY_STATE_INVALID',
+      `操作已被另一路处置(confirm-done)，不再续跑: ${op.operationId}`,
+    );
+  }
+  if (findDisposition(db, RECOVERY_EVENT_TYPES.markedFailed, op.operationId) !== undefined) {
+    throw new GovError(
+      'E_RECOVERY_STATE_INVALID',
+      `操作已被另一路处置(mark-failed-retryable)，不再续跑: ${op.operationId}`,
+    );
+  }
+}
+
 // ---------------------------------------------------------------------------
 // mid-prepare 认领的续跑（confirm-done：不重建已查明的资源）
 // ---------------------------------------------------------------------------
@@ -1019,7 +1248,8 @@ export interface DispatchSettlementOutcome {
   readonly state: string;
   readonly alreadySettled: boolean | null;
   readonly processAction: string | null;
-  readonly via: 'stop' | 'abandon' | 'gone';
+  /** terminal：先关掉派工挂着的 gov 终端，再停派工（命令路线）。 */
+  readonly via: 'stop' | 'abandon' | 'gone' | 'terminal';
 }
 
 export interface ReplaceExecutorResult {
@@ -1065,6 +1295,7 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
   const db = deps.db;
   const stepTimeoutMs = deps.stepTimeoutMs ?? 25_000;
   const trustProvision = deps.trustProvision ?? createDefaultTrustProvision();
+  const commandRequestBudgetMs = resolveRequestBudgetMs(deps.commandRequestBudgetMs);
 
   function cleanupDeps(): CleanupServiceDeps {
     return {
@@ -1129,6 +1360,8 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
   // -------------------------------------------------------------------------
 
   async function operationResume(input: ResumeInput): Promise<ResumeResult> {
+    // 命令路线要按请求剩余时间限制等就绪的时长，从进入这里起算。
+    const requestStartedAt = Date.now();
     const op = loadOperation(db, input.operationId);
     const linkage = parseLinkage(db, op);
 
@@ -1177,7 +1410,7 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       }
       requireResumableStatus(op);
       const verification = requireVerification(op, input, 'confirm-done', 'EXTERNAL_DONE');
-      const summary = await confirmDownstream(op, linkage, verification);
+      const summary = await confirmDownstream(op, linkage, verification, requestStartedAt);
       settleOperationStatus(db, op.operationId, 'CONFIRMED', 'confirm-done');
       recordDisposition(RECOVERY_EVENT_TYPES.confirmed, op, linkage, input.session, summary);
       return { action: 'confirm-done', operationId: op.operationId, category: linkage.category, idempotentReplay: false, summary };
@@ -1247,6 +1480,7 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     op: OperationRow,
     linkage: OperationLinkage,
     verification: VerificationRecord,
+    requestStartedAt: number,
   ): Promise<Record<string, unknown>> {
     if (linkage.category === 'merge-confirm') {
       return settleConfirmedMerge(linkage, verification);
@@ -1274,7 +1508,12 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       case 'claim-workspace':
       case 'claim-env':
       case 'claim-trust':
-        return resumePreparation(claim, linkage.category, verification);
+        return resumePreparation(op, claim, linkage.category, verification, requestStartedAt);
+      case 'claim-terminal':
+        throw new GovError(
+          'E_RECOVERY_UNVERIFIED',
+          '终端这一步的结果不确定，没有可以确认完成的事实，不能续跑：请在 Orca 里确认终端已经关掉，再标记失败',
+        );
       case 'claim-worker-start':
         return adoptDiscoveredDispatch(claim, verification);
       case 'claim-accept-writable':
@@ -1285,15 +1524,31 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
   }
 
   /**
+   * 重派（续跑、换发）走命令路线失败时关掉 gov 开的终端。没有开过终端、或者已经关掉时
+   * 返回 null，否则是没关掉的原因。结果记在步骤账本的 terminal-close 一步：没关掉时那一单
+   * 是结果不确定，人到 Orca 里关掉终端之后可以对它标记失败。
+   */
+  async function closeCommandTerminal(terminal: CommandTerminal | undefined, reason: string): Promise<string | null> {
+    if (terminal === undefined) {
+      return null;
+    }
+    const closed = await terminal.close(reason);
+    return closed.ok ? null : closed.message;
+  }
+
+  /**
    * mid-prepare 续跑：已查明资源不重建（workspace/env 按查明事实修复库内行），
    * 从下一阶段续跑 trust / worker-start，再补完 claim+accept 等价收尾
    * （setWritable → UNCERTAIN→ACTIVE → 任务 accept）。续跑中新不确定仍置回
    * UNCERTAIN 由人工再查明；确定失败保留已查明资源、认领留 UNCERTAIN 转人工。
    */
   async function resumePreparation(
+    op: OperationRow,
     claim: ClaimContext,
     category: OperationCategory,
     verification: VerificationRecord,
+    /** 请求进入服务层的时刻：命令路线按请求剩余时间限制等就绪和挂派工的时长。 */
+    requestStartedAt: number,
   ): Promise<Record<string, unknown>> {
     const task = db.prepare('SELECT status, orca_task_id FROM tasks WHERE task_id = ?').get(claim.taskId);
     if (task === undefined) {
@@ -1305,16 +1560,40 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         `任务状态 ${String(task.status)} 不可续跑准备(须 DECLARED): ${claim.taskId}`,
       );
     }
-    // P1.3-I（codex-loop iter1 兑现）：联合读取一次——工程投影供 repoId/base 面，
-    // v2 stageChannels 供 executor 阶段通道解析；续跑重派不得丢 executor 通道
-    // （此前裸 agentPolicy.executor，v2 resume 静默回退 harness 本名）。
+    // 续跑重派不得丢执行者的 agent、模型、推理强度和 executor 阶段通道。角色解析
+    // 含核对 agent 已安装，放在修复工作区行、建环境、预置信任之前，不满足即拒。
     const specAny = loadDeclaredSpecAny(db, claim.taskId, deps.config);
     const spec = asEngineeringSpec(specAny);
-    const executorLaunch = resolveStageAgentLaunch(
-      deps.config,
-      specAny.agentPolicy.executor,
-      specAny.schemaVersion === 2 ? specAny.stageChannels['executor'] : undefined,
-    );
+    const executorLaunch = await resolveRoleLaunch(deps.config, deps.orca, specAny, 'executor', stepTimeoutMs);
+    // 命令路线要用的终端端口：装配进来的端口没有终端那几个方法时，在修复工作区行、建环境、
+    // 预置信任之前就拒绝。执行者不写启动命令时用不到它。
+    const command = executorLaunch.command;
+    const terminalPort: OrcaTerminalPort | null = command !== undefined ? requireTerminalPort(deps.orca, 'executor') : null;
+
+    /**
+     * 续跑的入口条件，等 Orca 之后判一次，命令路线等终端里的 agent 就绪之后再判一次。
+     * 只看任务状态不够：另一路对同一个操作做了 mark-failed-retryable 时，认领已 FENCED、
+     * 操作已 FAILED，任务状态不变，继续做会给一个已 FENCED 的认领预置信任、启动 worker，
+     * 最后才在认领状态迁移那一步报错，留下的资源没有清理登记。
+     */
+    function assertResumableNow(): void {
+      const resumedStatus = String(db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(claim.taskId)?.status);
+      if (resumedStatus !== 'DECLARED') {
+        throw new GovError(
+          'E_RECOVERY_STATE_INVALID',
+          `任务状态 ${resumedStatus} 不可续跑准备(须 DECLARED): ${claim.taskId}`,
+        );
+      }
+      assertNotDisposed(db, op);
+      const claimStatusNow = loadClaimContext(db, claim.claimId).claimStatus;
+      if (claimStatusNow !== 'UNCERTAIN') {
+        throw new GovError(
+          'E_RECOVERY_STATE_INVALID',
+          `认领状态 ${claimStatusNow} 不是结果不确定(须 UNCERTAIN)，不再续跑: ${claim.claimId}`,
+        );
+      }
+    }
+    assertResumableNow();
     const repo = deps.config.repos.find((r) => r.repoId === spec.repoId);
     if (repo === undefined) {
       throw new GovError('E_REPO_NOT_CONFIGURED', `repoId 未在配置中: ${spec.repoId}`);
@@ -1395,27 +1674,125 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     if (attemptsBefore >= WORKER_START_RETRY_LIMIT) {
       throw new GovError(
         'E_CLAIM_RETRY_EXHAUSTED',
-        `同任务 worker 启动尝试已达上限 ${WORKER_START_RETRY_LIMIT}，转人工: ${claim.taskId}`,
+        `同任务 worker 启动尝试已达上限 ${WORKER_START_RETRY_LIMIT}，转人工: ${claim.taskId}${truncatedWaitNote(claim.taskId)}`,
       );
     }
     const attempt = attemptsBefore + 1;
+
+    // 命令路线（执行者角色写了启动命令）：在工作区里开终端，等 agent 就绪。信任在上面几步
+    // 已经预置或者查明存在，排在开终端之前。——
+    // 等就绪最迟的时刻和挂派工的时限都从请求进入的时刻起算，中途做过的事占的时间算在里面。
+    const readyDeadlineMs = commandReadyDeadlineMs(requestStartedAt, commandRequestBudgetMs);
+    let attachStepTimeoutMs = stepTimeoutMs;
+    let commandTerminal: CommandTerminal | undefined;
+    if (command !== undefined && terminalPort !== null) {
+      const opened = await openCommandTerminal(
+        {
+          orca: terminalPort,
+          ledger,
+          stepTimeoutMs,
+          readyTimeoutMs: resolveReadyTimeoutMs(deps.commandReadyTimeoutMs),
+          readyDeadlineMs,
+          requestStartedAt,
+        },
+        {
+          worktree: `path:${hostPath}`,
+          command,
+          title: commandTerminalTitle('executor', claim.taskId),
+          trustNote: trustProvisionNote(trustProvision),
+          refs: { taskId: claim.taskId, attempt, resumedFrom: category },
+        },
+      );
+      if (!opened.ok) {
+        // 请求时间不够不是启动命令的问题，不记启动尝试；别的失败照记。
+        if (!opened.budget) {
+          recordTaskEvent(db, claim.taskId, CLAIM_EVENT_TYPES.workerStartAttempt, 'recovery', {
+            claimId: claim.claimId,
+            attempt,
+            agent: executorLaunch.agent,
+            command,
+            dispatchId: null,
+            state: 'error',
+            failedStage: opened.stage,
+            retryOf: null,
+            errorCode: opened.code,
+            ...truncatedWaitEventFields(opened),
+          });
+        }
+        // 认领本来就保持 UNCERTAIN、已查明的资源保留。结果不确定的那一步（开终端，或者没
+        // 能关掉的终端）在步骤账本里也是结果不确定，人处置完终端再对它标记失败。
+        throw new GovError(
+          opened.uncertain ? 'E_CLAIM_UNCERTAIN' : 'E_CLAIM_PREP_FAILED',
+          `续跑的命令路线启动失败(阶段 ${opened.stage}，已查明资源保留，认领保持 UNCERTAIN 转人工): ${opened.message}`,
+        );
+      }
+      const readyTerminal = opened.terminal;
+      commandTerminal = readyTerminal;
+      // 等就绪期间状态可能变了，把入口条件同步地再判一遍；变了就关终端，不往下走。
+      try {
+        assertResumableNow();
+      } catch (err) {
+        const closeError = await closeCommandTerminal(readyTerminal, 'state_changed');
+        throw closeError === null
+          ? err
+          : new GovError(
+              'E_CLAIM_UNCERTAIN',
+              `${errorMessage(err)}；终端 ${readyTerminal.handle} 没能关掉(${closeError})，它可能还开着`,
+            );
+      }
+      // 挂派工之前看请求剩余时间，不够就不挂：这时去挂，做完多半在宿主回超时之后，执行者
+      // 起来了而令牌没人拿得到。不挂就不算启动尝试。
+      const budget = attachBudget(readyDeadlineMs, stepTimeoutMs);
+      if (!budget.ok) {
+        const closeError = await closeCommandTerminal(readyTerminal, 'request_budget');
+        throw closeError === null
+          ? new GovError(
+              'E_CLAIM_PREP_FAILED',
+              `${budget.message}。已查明的资源保留，认领保持 UNCERTAIN，下次续跑时请求时间充裕就能挂上`,
+            )
+          : new GovError(
+              'E_CLAIM_UNCERTAIN',
+              `${budget.message}；终端 ${readyTerminal.handle} 没能关掉(${closeError})，它可能还开着`,
+            );
+      }
+      attachStepTimeoutMs = budget.stepTimeoutMs;
+    }
+    /** claim_worker_start 事件里命令路线才有的两个键：命令原样，和 gov 为这次启动开的终端。 */
+    const commandEventFields =
+      command !== undefined && commandTerminal !== undefined
+        ? { command, launchTerminal: commandTerminal.handle }
+        : {};
+
     const wsOp = ledger.begin('worker-start', {
       task: String(task.orca_task_id),
       worktree: `path:${hostPath}`,
-      agent: executorLaunch.agent,
-      ...(executorLaunch.receipt !== undefined ? { channel: executorLaunch.receipt } : {}),
+      // 命令路线把派工挂到已经就绪的终端上；这时没有 agent、通道，模型和强度写在命令里。
+      ...(commandTerminal !== undefined
+        ? { terminal: commandTerminal.handle, command }
+        : {
+            agent: executorLaunch.agent,
+            ...(executorLaunch.receipt !== undefined ? { channel: executorLaunch.receipt } : {}),
+          }),
       attempt,
       resumedFrom: category,
     });
     let receipt: WorkerStartReceipt;
     try {
       const started = await withStepTimeout(
-        deps.orca.workerStart({
-          task: String(task.orca_task_id),
-          worktree: `path:${hostPath}`,
-          agent: executorLaunch.agent,
-        }),
-        stepTimeoutMs,
+        commandTerminal !== undefined
+          ? deps.orca.workerStart({
+              task: String(task.orca_task_id),
+              worktree: `path:${hostPath}`,
+              terminal: commandTerminal.handle,
+            })
+          : deps.orca.workerStart({
+              task: String(task.orca_task_id),
+              worktree: `path:${hostPath}`,
+              agent: executorLaunch.agent,
+              ...modelEffortFields(executorLaunch),
+            }),
+        // 挂派工做完得越晚，结果越可能被宿主丢掉，所以命令路线这一步不超过请求剩下的时间。
+        attachStepTimeoutMs,
         'resume_worker_start',
       );
       receipt = started.raw;
@@ -1424,6 +1801,8 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         claimId: claim.claimId,
         attempt,
         agent: executorLaunch.agent,
+        ...modelEffortFields(executorLaunch),
+        ...commandEventFields,
         ...(executorLaunch.receipt !== undefined
           ? { channelId: executorLaunch.receipt.channelId, settingsPath: executorLaunch.receipt.settingsPath }
           : {}),
@@ -1433,12 +1812,24 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         retryOf: null,
         errorCode: err instanceof GovError ? err.code : 'E_CLAIM_PREP_FAILED',
       });
-      return resumeStageFailure(ledger, wsOp, 'worker-start', claim, err, 'worker_start');
+      // 命令路线确定失败时先关终端；结果不确定时不关，派工可能已经挂上去并在运行。
+      const closeError = isUncertainOutcome(err) ? null : await closeCommandTerminal(commandTerminal, 'resume_worker_start_failed');
+      return resumeStageFailure(
+        ledger,
+        wsOp,
+        'worker-start',
+        claim,
+        err,
+        'worker_start',
+        closeError === null ? undefined : `终端没能关掉(${closeError})，它可能还开着`,
+      );
     }
     recordTaskEvent(db, claim.taskId, CLAIM_EVENT_TYPES.workerStartAttempt, 'recovery', {
       claimId: claim.claimId,
       attempt,
       agent: executorLaunch.agent,
+      ...modelEffortFields(executorLaunch),
+      ...commandEventFields,
       ...(executorLaunch.receipt !== undefined
         ? { channelId: executorLaunch.receipt.channelId, settingsPath: executorLaunch.receipt.settingsPath }
         : {}),
@@ -1450,6 +1841,8 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     if (!isWorkerStartReady(receipt)) {
       const note = `state=${receipt.state}${receipt.failedStage !== undefined ? ` failedStage=${receipt.failedStage}` : ''}`;
       ledger.fail(wsOp, 'worker-start', 'E_CLAIM_PREP_FAILED', `续跑 worker 启动失败(${note})`);
+      // 命令路线：派工没挂上，终端用不上了，关掉它；关不掉时随错误一起报出去。
+      const closeError = await closeCommandTerminal(commandTerminal, 'resume_worker_not_ready');
       if (isTrustGateFailure(receipt)) {
         db.prepare('UPDATE tasks SET blocked_reason = ?, updated_at = ? WHERE task_id = ?').run(
           'trust_gate',
@@ -1458,7 +1851,10 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         );
       }
       // 认领留 UNCERTAIN：已查明的资源不销毁（人工证实过），处置走 mark-failed 或再次查明。
-      throw new GovError('E_CLAIM_PREP_FAILED', `续跑 worker 启动失败(${note})，认领保持 UNCERTAIN 转人工`);
+      throw new GovError(
+        'E_CLAIM_PREP_FAILED',
+        `续跑 worker 启动失败(${note})，认领保持 UNCERTAIN 转人工${closeError === null ? '' : `；终端没能关掉(${closeError})，它可能还开着`}`,
+      );
     }
     ledger.confirm(wsOp, 'worker-start', {
       dispatchId: receipt.dispatchId,
@@ -1474,7 +1870,10 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     });
   }
 
-  /** 续跑阶段失败：不确定回 UNCERTAIN（人工再查明）；确定失败保留资源转人工。 */
+  /**
+   * 续跑阶段失败：不确定回 UNCERTAIN（人工再查明）；确定失败保留资源转人工。note 是要
+   * 随错误一起报出去的补充，例如命令路线的终端没能关掉。
+   */
   function resumeStageFailure(
     ledger: ResumeLedger,
     operationId: string,
@@ -1482,6 +1881,7 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     claim: ClaimContext,
     err: unknown,
     stepName: string,
+    note?: string | undefined,
   ): never {
     const message = errorMessage(err);
     if (isUncertainOutcome(err)) {
@@ -1491,7 +1891,7 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     ledger.fail(operationId, stage, err instanceof GovError ? err.code : 'E_CLAIM_PREP_FAILED', message);
     throw new GovError(
       'E_CLAIM_PREP_FAILED',
-      `续跑失败(阶段 ${stepName}，已查明资源保留，认领保持 UNCERTAIN 转人工): ${message}`,
+      `续跑失败(阶段 ${stepName}，已查明资源保留，认领保持 UNCERTAIN 转人工): ${message}${note === undefined ? '' : `；${note}`}`,
     );
   }
 
@@ -1804,14 +2204,28 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     }
 
     // 旧 writer 结算纪律：DISPATCHED 后中断的认领可能持有派工（accept-writable 场景）。
+    // 派工挂在 gov 开的终端上时，结算先关终端（这就是停它）、再停派工，之后才是这里的释放。
     let settlement: DispatchSettlementOutcome | null = null;
+    const releaseProblems: string[] = [];
     if (claim.dispatchId !== null) {
       settlement = await settleDispatchWithEvidence(linkage.taskId, claim.dispatchId, session);
-      // 结算后即释放派工台账（cleanup 的 dispatch 项动作同款；失败不阻断 FENCE）。
+      // 结算后即释放派工台账（cleanup 的 dispatch 项动作同款；失败不阻断 FENCE）。挂在 gov 开的
+      // 终端上的派工要看回执，判断和 cleanup 的派工项是同一个：回执不是 released、already_released，
+      // 也不是 retained 加 external_terminal 或 ownership_transferred 时不算释放完成。释放失败和
+      // 回执不对都记下来，留给任务收尾时的派工项再拦。
       try {
-        await withStepTimeout(deps.orca.workerRelease(claim.dispatchId), stepTimeoutMs, 'recovery_worker_release');
-      } catch {
+        const released = await withStepTimeout(deps.orca.workerRelease(claim.dispatchId), stepTimeoutMs, 'recovery_worker_release');
+        if (settlement.via === 'terminal') {
+          const problem = unusableReleaseReason(released.raw);
+          if (problem !== null) {
+            releaseProblems.push(`派工 ${claim.dispatchId} 没有释放完成: ${problem}。留给任务收尾时的派工项再拦`);
+          }
+        }
+      } catch (err) {
         // 释放失败由清理台账兜底：认领侧资源在任务收尾清理时再执行 dispatch 项。
+        if (settlement.via === 'terminal') {
+          releaseProblems.push(`派工 ${claim.dispatchId} 释放失败: ${errorMessage(err)}。留给任务收尾时的派工项再拦`);
+        }
       }
     }
 
@@ -1827,8 +2241,9 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       verificationId: verification.verificationId,
     });
 
-    // 已存在的准备资源直接回收（查明为 ABSENT 的那一段本就无外部资源）。
-    const cleanupErrors = await cleanupPreparedResources(claim);
+    // 已存在的准备资源直接回收（查明为 ABSENT 的那一段本就无外部资源）。释放派工的问题
+    // 一并报出来，不阻断：认领照样 FENCED。
+    const cleanupErrors = [...(await cleanupPreparedResources(claim)), ...releaseProblems];
     return {
       claimId: claim.claimId,
       disposition: 'FENCED',
@@ -1839,62 +2254,74 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     };
   }
 
-  /** 准备期资源的直接回收：env 销毁 + jj 注销 + 目录删除（路径在锁定根内才删）。 */
+  /**
+   * 准备期资源的直接回收：env 销毁 + jj 注销 + 目录删除，出错的原因放进返回值。
+   *
+   * 目录的守卫和删除都在 removeGovWorkspaceDir 里：以前各处拿配置里的仓库路径拼出根再比
+   * 前缀，配置里的路径带符号链接时比不上，目录就悄悄留下来，这一项也不报错。
+   *
+   * 命令路线为这个认领开过终端时：认领行上有派工的，终端已经在结算派工之前关掉；没有派工
+   * 的（挂在终端那一步结果不确定），账本里记着终端没关时就按账本关掉，关不掉的原因放进
+   * 返回值，那一单在账本里是结果不确定。
+   */
   async function cleanupPreparedResources(claim: ClaimContext): Promise<string[]> {
     const errors: string[] = [];
     const ctx = loadClaimContext(db, claim.claimId);
+    const resumedRow = ctx.workspaceId === null ? resumedWorkspaceRow(db, claim.claimId) : null;
+    const envInstanceId = ctx.envInstanceId ?? resumedRow?.envInstanceId ?? null;
+    const workspaceName = ctx.workspaceName ?? resumedRow?.workspaceName ?? null;
+    const workspaceHostPath = ctx.workspaceHostPath ?? resumedRow?.hostPath ?? null;
+    const workspaceId = ctx.workspaceId ?? resumedRow?.workspaceId ?? null;
     let envSettled = false;
-    if (ctx.envInstanceId !== null) {
+    if (envInstanceId !== null) {
       try {
-        await withStepTimeout(deps.env.destroy(ctx.envInstanceId), stepTimeoutMs, 'recovery_destroy_env');
+        await withStepTimeout(deps.env.destroy(envInstanceId), stepTimeoutMs, 'recovery_destroy_env');
         envSettled = true;
       } catch (err) {
-        errors.push(`env.destroy(${ctx.envInstanceId}): ${errorMessage(err)}`);
+        errors.push(`env.destroy(${envInstanceId}): ${errorMessage(err)}`);
       }
     }
-    if (ctx.workspaceName !== null) {
+    if (workspaceName !== null) {
       try {
-        await withStepTimeout(deps.jj.workspaceForget(ctx.workspaceName), stepTimeoutMs, 'recovery_forget_ws');
+        await withStepTimeout(deps.jj.workspaceForget(workspaceName), stepTimeoutMs, 'recovery_forget_ws');
       } catch (err) {
         if (!/No workspace named/i.test(errorMessage(err))) {
-          errors.push(`jj.workspaceForget(${ctx.workspaceName}): ${errorMessage(err)}`);
+          errors.push(`jj.workspaceForget(${workspaceName}): ${errorMessage(err)}`);
         }
       }
     }
-    const spec = loadDeclaredSpec(db, claim.taskId, deps.config);
-    const repo = deps.config.repos.find((r) => r.repoId === spec.repoId);
-    const wsRoot = repo === undefined ? undefined : join(repo.hostPath, '.gov-workspaces');
-    if (wsRoot !== undefined && ctx.workspaceHostPath !== null) {
-      const hostPath = ctx.workspaceHostPath;
-      if (hostPath === wsRoot || hostPath.startsWith(`${wsRoot}/`)) {
-        // 清理序内 env 销毁/jj 注销的收尾（容器卸载、挂载面 flush）可能滞后于
-        // destroy 回执；rmSync 枚举与 rmdir 之间目录被再次写入即 ENOTEMPTY（C7
-        // 集成实测一次、复跑即消失的瞬时形态）。只对这一瞬时错误做有界等待，
-        // 其他错误照抛；等待超限后最后一次 rmSync 失败仍上抛，不静默吞掉。
-        let removed = false;
-        for (let attempt = 0; attempt < 12; attempt++) {
-          try {
-            rmSync(hostPath, { recursive: true, force: true });
-            removed = true;
-            break;
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code !== 'ENOTEMPTY') {
-              throw err;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 500));
-          }
+    if (workspaceHostPath !== null) {
+      const spec = loadDeclaredSpec(db, claim.taskId, deps.config);
+      const repo = deps.config.repos.find((r) => r.repoId === spec.repoId);
+      try {
+        const problem = await removeGovWorkspaceDir({ workspaceHostPath, repoHostPath: repo?.hostPath ?? '' });
+        if (problem !== null) {
+          errors.push(problem);
         }
-        if (!removed) {
-          rmSync(hostPath, { recursive: true, force: true });
-        }
+      } catch (err) {
+        errors.push(`工作区目录 ${workspaceHostPath} 没有删除: ${errorMessage(err)}`);
       }
     }
-    if (ctx.workspaceId !== null) {
+    if (workspaceId !== null) {
       db.prepare('UPDATE workspaces SET env_status = ?, cleanup_status = ? WHERE workspace_id = ?').run(
-        envSettled ? null : ctx.envInstanceId === null ? null : 'uncertain',
+        envSettled ? null : envInstanceId === null ? null : 'uncertain',
         'released',
-        ctx.workspaceId,
+        workspaceId,
       );
+    }
+    const terminal = claimCommandTerminal(db, claim.claimId);
+    if (terminal !== null && !terminal.closed && ctx.dispatchId === null) {
+      const port = asTerminalPort(deps.orca);
+      const closeError =
+        port === null
+          ? '装配进来的 Orca 端口没有关终端的方法'
+          : await closeClaimCommandTerminal(
+              { db, ledger: createStepLedger(db, claim.claimId), orca: port, stepTimeoutMs },
+              claim.claimId,
+            );
+      if (closeError !== null) {
+        errors.push(`terminalClose(${terminal.handle}): ${closeError}`);
+      }
     }
     return errors;
   }
@@ -1903,7 +2330,16 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
   // 派工结算（替换/作废共用）：先判活，再取结算回执；无回执不重派
   // -------------------------------------------------------------------------
 
-  /** worker 仍存活即拒绝替换/收尾——旧 writer 未结算前不得动认领。 */
+  /**
+   * 重试耗尽的错误信息后面的一句。这个任务的启动尝试里有开了终端、等到最后没有就绪而等待
+   * 时间比配置的时限短的，就列出有几次、各等了多久。只列时间，不断言原因。
+   */
+  function truncatedWaitNote(taskId: string): string {
+    const note = describeTruncatedReadyWaits(truncatedReadyWaits(db, taskId));
+    return note === null ? '' : `。${note}`;
+  }
+
+  /** worker 仍存活即拒绝——旧 writer 未结算前不得动认领。挂在 gov 开的终端上的派工不走这里，见 settleOldWriter。 */
   async function assertWriterNotAlive(taskId: string, dispatchId: string): Promise<void> {
     try {
       const shown = await withStepTimeout(deps.orca.workerShow(dispatchId), stepTimeoutMs, 'recovery_writer_show');
@@ -1921,10 +2357,88 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     }
   }
 
+  /**
+   * 结算旧派工，替换执行者和作废任务用：先判活，再取结算回执（无回执不重派）。挂在 gov 开的
+   * 终端上的派工例外：执行者在终端里跑着是常态，关掉终端就是停它，所以不判活，直接去结算。
+   */
+  async function settleOldWriter(taskId: string, dispatchId: string, session: string): Promise<DispatchSettlementOutcome> {
+    if (commandTerminalOfDispatch(db, taskId, dispatchId) === null) {
+      await assertWriterNotAlive(taskId, dispatchId);
+    }
+    return settleDispatchWithEvidence(taskId, dispatchId, session);
+  }
+
+  /**
+   * 取一个派工的结算回执；没有回执就抛错，调用方不往下走。标记失败、换发、作废、收口在飞
+   * 评审都走这里。
+   *
+   * 挂在 gov 开的终端上的派工（命令路线）先关终端。Orca 把 gov 开的终端看成外部的：这种派工
+   * 还在运行时 worker-stop 停不掉，Orca 回结果不确定并以错误返回，执行者照常运行；关掉终端
+   * 它才结束，状态变成失败、进程已退出（2026-11-29 实测，Orca 1.4.280）。所以顺序是关终端、
+   * 确认它确实不活了、再停派工。
+   *
+   * 关不掉终端就抛错。调用方都把结算放在改状态之前，所以这时什么都没改，可以重试。这里关
+   * 终端不记步骤账本：账本的键一个认领一个阶段只开得出一张单，关失败一次之后就没法再记，
+   * 重试会被账本拒掉。记成任务事件。
+   */
   async function settleDispatchWithEvidence(
     taskId: string,
     dispatchId: string,
     session: string,
+  ): Promise<DispatchSettlementOutcome> {
+    const govTerminal = commandTerminalOfDispatch(db, taskId, dispatchId);
+    if (govTerminal === null) {
+      return stopWithEvidence(taskId, dispatchId, session, 'stop');
+    }
+    const port = asTerminalPort(deps.orca);
+    if (port === null) {
+      throw new GovError(
+        'E_RECOVERY_STATE_INVALID',
+        `派工 ${dispatchId} 挂在 gov 开的终端 ${govTerminal.handle} 上，要先关掉终端才能结算，可是装配进来的 Orca 端口没有关终端的方法。派工没有结算`,
+      );
+    }
+    let closedNow: boolean;
+    try {
+      closedNow = await closeTerminalHandle(port, govTerminal.handle, stepTimeoutMs);
+    } catch (err) {
+      throw new GovError(
+        'E_RECOVERY_STATE_INVALID',
+        `派工 ${dispatchId} 挂在 gov 开的终端 ${govTerminal.handle} 上，要先关掉终端才能结算，终端没有关掉: ${errorMessage(err)}。派工没有结算`,
+      );
+    }
+    recordTaskEvent(db, taskId, RECOVERY_EVENT_TYPES.commandTerminalClosed, session, {
+      terminal: govTerminal.handle,
+      dispatchId,
+      ...(govTerminal.owner.kind === 'claim' ? { claimId: govTerminal.owner.claimId } : { reviewId: govTerminal.owner.reviewId }),
+      // 和收尾的那条事件一样，分清这次是 gov 关掉的，还是读到的时候终端已经退出。
+      ...(closedNow ? { closedBy: 'settle' } : { alreadyExited: true }),
+    });
+    try {
+      const shown = await withStepTimeout(deps.orca.workerShow(dispatchId), stepTimeoutMs, 'recovery_writer_show');
+      if (LIVE_WORKER_STATES.has(shown.raw.worker.state)) {
+        throw new GovError(
+          'E_RECOVERY_WRITER_ALIVE',
+          `终端 ${govTerminal.handle} 已经关掉，Orca 仍显示派工存活(worker.state=${shown.raw.worker.state})，先结算再继续: ${dispatchId}`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof GovError && err.code === 'E_RECOVERY_WRITER_ALIVE') {
+        throw err;
+      }
+      // workerShow 本身失败：判活无结论，交下面的结算以回执为准。
+    }
+    return stopWithEvidence(taskId, dispatchId, session, 'terminal');
+  }
+
+  /**
+   * 停派工并取回执。停的结果不确定时要有正面的退出证据才改成放弃；派工已经不在了按 gone 算。
+   * stoppedVia 是停成功时回执里的 via：直接停是 stop，前面先关过终端是 terminal。
+   */
+  async function stopWithEvidence(
+    taskId: string,
+    dispatchId: string,
+    session: string,
+    stoppedVia: 'stop' | 'terminal',
   ): Promise<DispatchSettlementOutcome> {
     try {
       const stopped = await withStepTimeout(deps.orca.workerStop(dispatchId), stepTimeoutMs, 'recovery_worker_stop');
@@ -1933,7 +2447,7 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         state: stopped.raw.state,
         alreadySettled: stopped.raw.alreadySettled ?? null,
         processAction: stopped.raw.processAction ?? null,
-        via: 'stop',
+        via: stoppedVia,
       };
       recordTaskEvent(db, taskId, RECOVERY_EVENT_TYPES.dispatchSettled, session, { ...receipt });
       return receipt;
@@ -2082,56 +2596,59 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
    * 之前解析并传入（codex-loop iter2 fail-fast，见调用侧注释）。 */
   interface ReplacementDispatchPre {
     readonly spec: TaskSpec;
-    readonly executorLaunch: StageAgentLaunch;
+    readonly executorLaunch: RoleLaunch;
     readonly repoHostPath: string;
+    /** 执行者写了启动命令时有值：命令路线要用的终端端口。 */
+    readonly terminalPort: OrcaTerminalPort | null;
+    /** 请求进入 replaceExecutor 的时刻：命令路线按请求剩余时间限制等就绪和挂派工的时长。 */
+    readonly requestStartedAt: number;
   }
 
   async function replaceExecutor(input: { readonly taskId: string; readonly session: string }): Promise<ReplaceExecutorResult> {
-    const task = db
-      .prepare('SELECT status, orca_task_id, current_claim_id FROM tasks WHERE task_id = ?')
-      .get(input.taskId);
-    if (task === undefined) {
-      throw new GovError('E_NOT_FOUND', `任务不存在: ${input.taskId}`);
-    }
-    const status = String(task.status);
-    if (!['DECLARED', 'ACTIVE', 'CHANGES_REQUESTED', 'REVIEW_REQUESTED'].includes(status)) {
-      throw new GovError(
-        'E_RECOVERY_STATE_INVALID',
-        `任务状态 ${status} 不可替换执行者(IN_REVIEW 先等结论或走 cancel；终态任务走 supersede 无意义): ${input.taskId}`,
-      );
-    }
-    const oldClaimId = task.current_claim_id === null ? null : String(task.current_claim_id);
-    if (oldClaimId === null) {
-      throw new GovError('E_RECOVERY_STATE_INVALID', `任务无当前认领，无可替换执行者: ${input.taskId}`);
-    }
-    const oldClaim = db.prepare('SELECT status, dispatch_id FROM claims WHERE claim_id = ?').get(oldClaimId);
-    if (oldClaim === undefined) {
-      throw new GovError('E_NOT_FOUND', `认领不存在: ${oldClaimId}`);
-    }
-    const oldStatus = String(oldClaim.status);
-    if (!['DISPATCHED', 'ACTIVE', 'UNCERTAIN'].includes(oldStatus)) {
-      throw new GovError(
-        'E_RECOVERY_STATE_INVALID',
-        `认领状态 ${oldStatus} 不可替换(PREPARING 由 claim 调用方收口；FENCED/RELEASED 已终结): ${oldClaimId}`,
-      );
-    }
-    const oldDispatchId = oldClaim.dispatch_id === null ? null : String(oldClaim.dispatch_id);
+    // 命令路线要按请求剩余时间限制等就绪的时长，从进入这里起算。
+    const requestStartedAt = Date.now();
+    const entry = requireReplaceable(db, input.taskId);
 
-    // codex-loop iter2 HIGH fail-fast：重派的确定性前置（executor 通道解析；就地
-    // 换发另有工程投影与 repoId 校验）必须在任何状态变更（取消在飞评审/FENCE
-    // 旧认领/撤销令牌）之前完成——iter1 把通道解析留在 dispatchReplacementClaim
-    // 内、FENCE 之后执行：settings 缺失时新认领未建而旧认领已 FENCED，修复
-    // settings 后重试被上面的认领状态门拒（E_RECOVERY_STATE_INVALID），流程死锁。
+    // codex-loop iter2 HIGH fail-fast：重派的确定性前置（executor 角色解析，含通道
+    // 与 agent 安装核对；就地换发另有工程投影与 repoId 校验）必须在任何状态变更
+    // （取消在飞评审/FENCE 旧认领/撤销令牌）之前完成——iter1 把通道解析留在
+    // dispatchReplacementClaim 内、FENCE 之后执行：settings 缺失时新认领未建而旧
+    // 认领已 FENCED，修复 settings 后重试被上面的认领状态门拒
+    // （E_RECOVERY_STATE_INVALID），流程死锁。
     // 口径照 claims.claim 先例（claims.ts 阶段通道解析）：通道解析先于认领行与
     // 任何资源、不消耗 worker 启动尝试。DECLARED 分支由 claims.claim 按任务分型
-    // 自行建资源，此处只做通道 fail-fast；工程投影/repo 是 dispatchReplacementClaim
-    // 自己的前置，随通道一并前移。
+    // 自行建资源，此处只做角色 fail-fast；工程投影/repo 是 dispatchReplacementClaim
+    // 自己的前置，随通道一并前移。入口放行「当前认领已隔离、名下没有活着的认领」之后（评审
+    // 第二轮），这种失败可以再调用一次换发接着换发；fail-fast 仍然放在隔离之前，为的是不
+    // 白白关掉一个还在干活的执行者。
     const replacementSpecAny = loadDeclaredSpecAny(db, input.taskId, deps.config);
-    const replacementLaunch = resolveStageAgentLaunch(
+    const replacementLaunch = await resolveRoleLaunch(
       deps.config,
-      replacementSpecAny.agentPolicy.executor,
-      replacementSpecAny.schemaVersion === 2 ? replacementSpecAny.stageChannels['executor'] : undefined,
+      deps.orca,
+      replacementSpecAny,
+      'executor',
+      stepTimeoutMs,
     );
+    // 等待 Orca 期间状态可能变了：执行者提交了、任务被取消、另一路换发已经做完。下一步
+    // 就是结算旧派工、FENCE 旧认领，所以把入口条件重读一遍，任务状态、当前认领、认领
+    // 状态三样都和进入时一致才继续。后面的分支用这里读到的状态。
+    const current = requireReplaceable(db, input.taskId);
+    if (
+      current.status !== entry.status ||
+      current.oldClaimId !== entry.oldClaimId ||
+      current.oldClaimStatus !== entry.oldClaimStatus
+    ) {
+      throw new GovError(
+        'E_RECOVERY_STATE_INVALID',
+        `等待安装名单期间状态变了，不换发: 任务状态 ${entry.status} 变成 ${current.status}，当前认领 ${entry.oldClaimId} 变成 ${current.oldClaimId}，认领状态 ${entry.oldClaimStatus} 变成 ${current.oldClaimStatus}(${input.taskId})`,
+      );
+    }
+    // 命令路线要用的终端端口：装配进来的端口没有终端那几个方法时，在结算旧派工、FENCE 旧
+    // 认领之前就拒绝，和角色解析的 fail-fast 放在一起。
+    const command = replacementLaunch.command;
+    const terminalPort: OrcaTerminalPort | null = command !== undefined ? requireTerminalPort(deps.orca, 'executor') : null;
+
+    const { status, oldClaimId, oldDispatchId, alreadyIsolated } = current;
     let replacementPre: ReplacementDispatchPre | null = null;
     if (status !== 'DECLARED') {
       const spec = asEngineeringSpec(replacementSpecAny);
@@ -2139,14 +2656,15 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       if (repo === undefined) {
         throw new GovError('E_REPO_NOT_CONFIGURED', `repoId 未在配置中: ${spec.repoId}`);
       }
-      replacementPre = { spec, executorLaunch: replacementLaunch, repoHostPath: repo.hostPath };
+      replacementPre = { spec, executorLaunch: replacementLaunch, repoHostPath: repo.hostPath, terminalPort, requestStartedAt };
     }
 
-    // 门：旧 writer 存活即拒绝；随后取结算回执（无回执不重派）。
+    // 门：旧 writer 存活即拒绝；随后取结算回执（无回执不重派）。挂在 gov 开的终端上的派工
+    // 不判活，关终端就是停它，见 settleOldWriter。旧认领已经隔离过的，它的派工在上一次换发里
+    // 结算过了，不再结算。
     let settlement: DispatchSettlementOutcome | null = null;
-    if (oldDispatchId !== null) {
-      await assertWriterNotAlive(input.taskId, oldDispatchId);
-      settlement = await settleDispatchWithEvidence(input.taskId, oldDispatchId, input.session);
+    if (oldDispatchId !== null && !alreadyIsolated) {
+      settlement = await settleOldWriter(input.taskId, oldDispatchId, input.session);
     }
 
     // §13.14：REVIEW_REQUESTED 先取消并结算未开始评审、作废旧提交、回 ACTIVE。
@@ -2161,7 +2679,11 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       });
     }
 
-    applyClaimTransition(db, oldClaimId, 'FENCED');
+    // 旧认领已经隔离过时不再迁移认领状态：FENCED 是终态，没有出边。下面两件事是幂等的，
+    // 每次都做：撤销旧认领的令牌，登记旧认领的清理项。
+    if (!alreadyIsolated) {
+      applyClaimTransition(db, oldClaimId, 'FENCED');
+    }
     const revoked = db
       .prepare('UPDATE capabilities SET revoked_at = ? WHERE claim_id = ? AND revoked_at IS NULL')
       .run(new Date().toISOString(), oldClaimId);
@@ -2170,11 +2692,21 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       stage: 'executor_replaced',
       fenced: true,
       revokedCapabilities: Number(revoked.changes),
+      // 上一次换发隔离了旧认领、建新认领失败，这一次是接着换发。
+      ...(alreadyIsolated ? { continuedAfterFailure: true } : {}),
     });
-    // 旧认领资源登记清理（任务未到收尾面时由台账挂起，收尾时执行）。
+    // 旧认领资源登记清理（任务未到收尾面时由台账挂起，收尾时执行；登记过就不再登记）。
     const scheduled = scheduleCleanup(cleanupDeps(), input.taskId, { kind: 'claim', claimId: oldClaimId }, input.session);
 
-    // 重派必须走 retry-of：DECLARED 走既有 claim 服务；已开工任务就地换发新认领。
+    // 重派必须走 retry-of：DECLARED 走既有 claim 服务；已开工任务就地换发新认领。这里说的
+    // 是 gov 自己记的重派关系；走命令路线时不向 Orca 传 retryOf，见 dispatchReplacementClaim。
+    // DECLARED 分支里 claims.claim 会再查一次安装名单：它为了让并发准入检查到写入
+    // 认领行之间不等待，把名单查询放在准入检查之前，没法复用上面的结果。第二次查询
+    // 失败时（Orca 恰好不可达、查询超时、agent 刚被卸载），旧认领已经 FENCE、令牌
+    // 已撤销，错误原样抛出：任务停在 DECLARED，current_claim_id 仍指向已 FENCED 的旧
+    // 认领，没有新认领。恢复办法有两个：协调会话直接再调用 claim（带原来的 retryOf，
+    // FENCED 的认领不算存活认领，claim 不受影响），或者再调用一次 replace-executor，
+    // 入口会按「当前认领已隔离、名下没有活着的认领」放行。
     if (status === 'DECLARED') {
       const { createClaimService } = await import('./claims.ts');
       const claimService = createClaimService({
@@ -2186,10 +2718,20 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         trustProvision,
         ...(deps.stepTimeoutMs !== undefined ? { stepTimeoutMs: deps.stepTimeoutMs } : {}),
       });
-      const claimed = await claimService.claim(input.session, {
-        taskId: input.taskId,
-        ...(oldDispatchId !== null ? { retryOf: oldDispatchId } : {}),
-      });
+      let claimed: Awaited<ReturnType<typeof claimService.claim>>;
+      try {
+        // 计时从进入 replaceExecutor 的时刻起算：上面结算旧派工用掉的时间也算在这次请求里。
+        claimed = await claimService.claim(
+          input.session,
+          {
+            taskId: input.taskId,
+            ...(oldDispatchId !== null ? { retryOf: oldDispatchId } : {}),
+          },
+          { requestStartedAt },
+        );
+      } catch (err) {
+        throw replaceFailureWithRecovery(err, input.taskId, '直接调用 claim（带原来的 retryOf）');
+      }
       return {
         taskId: input.taskId,
         taskStatus: 'DECLARED',
@@ -2212,7 +2754,20 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       // status !== 'DECLARED' 判定与这里的 else 分支同一状态事实）。
       throw new GovError('E_RECOVERY_STATE_INVALID', `换发前置未解析(状态 ${status}): ${input.taskId}`);
     }
-    const replacement = await dispatchReplacementClaim(input.taskId, input.session, oldDispatchId, replacementPre);
+    // 换发把任务状态迁走之后（REVIEW_REQUESTED 先回 ACTIVE）的状态：命令路线等执行者就绪之后要和它一致。
+    const replaceTargetStatus = String(db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(input.taskId)?.status);
+    let replacement: Awaited<ReturnType<typeof dispatchReplacementClaim>>;
+    try {
+      replacement = await dispatchReplacementClaim(
+        input.taskId,
+        input.session,
+        oldDispatchId,
+        replacementPre,
+        replaceTargetStatus,
+      );
+    } catch (err) {
+      throw replaceFailureWithRecovery(err, input.taskId, '再调用一次换发');
+    }
     return {
       taskId: input.taskId,
       taskStatus: String(db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(input.taskId)?.status),
@@ -2231,6 +2786,32 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
   }
 
   /**
+   * 换发在隔离旧认领之后建新认领失败时，给错误信息补上恢复办法。这时旧认领已经 FENCED，任务
+   * 没有执行者。新认领确定失败、已经回滚的，有办法接着做；不想做了就取消任务。接着做的办法
+   * 两个分支不一样，由调用处传进来（retryHint）：已开工的任务就地建新认领，入口放行了「当前
+   * 认领已隔离、名下没有活着的认领」，再调用一次换发就行；任务还在 DECLARED 时走的是嵌套调用
+   * 认领那一个分支，直接调用认领就行，它同样可以再调用一次换发。两个分支的调用处都要经过这里。
+   *
+   * 三种情况不加这句：新认领置了 UNCERTAIN 的，任务名下还有活着的认领，要先在恢复面处置它；
+   * 启动尝试到了上限的，再启动也会被拒；任务自己已经不在可替换的状态，比如等就绪期间被取消
+   * 了。
+   */
+  function replaceFailureWithRecovery(err: unknown, taskId: string, retryHint: string): unknown {
+    if (!(err instanceof GovError) || err.code === 'E_CLAIM_UNCERTAIN') {
+      return err;
+    }
+    const status = String(db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskId)?.status);
+    if (!REPLACEABLE_TASK_STATUSES.includes(status)) {
+      return err;
+    }
+    const hint =
+      err.code === 'E_CLAIM_RETRY_EXHAUSTED'
+        ? '旧认领已经隔离，任务现在没有执行者；启动尝试已经到了上限，再调用换发也会被拒：取消任务，或者人工处理'
+        : `旧认领已经隔离，任务现在没有执行者。恢复办法有两个：${retryHint}，或者取消任务`;
+    return new GovError(err.code, `${err.message}。${hint}`);
+  }
+
+  /**
    * 已开工任务的换发认领：T3.1 claim() 的 DECLARED 门不放行 ACTIVE/
    * CHANGES_REQUESTED，故在此以同一口径重建（prepareWorkspace + workerStart
    * retry-of + setWritable → 认领 ACTIVE），任务状态不动。
@@ -2245,6 +2826,8 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     session: string,
     retryOf: string | null,
     pre: ReplacementDispatchPre,
+    /** 调用时的任务状态：命令路线等执行者就绪之后要和它一致。 */
+    expectedTaskStatus: string,
   ): Promise<{
     readonly claimId: string;
     readonly dispatchId: string;
@@ -2260,10 +2843,11 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     if (attemptsBefore >= WORKER_START_RETRY_LIMIT) {
       throw new GovError(
         'E_CLAIM_RETRY_EXHAUSTED',
-        `同任务 worker 启动尝试已达上限 ${WORKER_START_RETRY_LIMIT}，转人工: ${taskId}`,
+        `同任务 worker 启动尝试已达上限 ${WORKER_START_RETRY_LIMIT}，转人工: ${taskId}${truncatedWaitNote(taskId)}`,
       );
     }
-    const { spec, executorLaunch, repoHostPath } = pre;
+    const { spec, executorLaunch, repoHostPath, terminalPort, requestStartedAt } = pre;
+    const command = executorLaunch.command;
 
     const claimId = CLAIM_ID_PREFIX + randomBytes(12).toString('base64url');
     const now = new Date().toISOString();
@@ -2298,24 +2882,158 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     }
 
     const attempt = attemptsBefore + 1;
+    // 上面准备资源失败时已经抛出，走到这里工作区一定建好了；命令路线的几个内部函数要用它。
+    const replacementWorkspace = prepared;
+
+    /** 换发的新认领确定失败时回收它的工作区和容器、删掉认领行，回滚中出的错记进 released 事件。 */
+    async function discardReplacementClaim(stage: string): Promise<void> {
+      const rollbackErrors: string[] = [];
+      await replacementWorkspace.cleanup(rollbackErrors);
+      recordTaskEvent(db, taskId, CLAIM_EVENT_TYPES.released, session, { claimId, stage, rollbackErrors });
+      db.prepare('DELETE FROM claims WHERE claim_id = ?').run(claimId);
+    }
+
+    /**
+     * 命令路线的终端没能关掉：终端可能还开着，这个认领不能回滚。把它置 UNCERTAIN，工作区
+     * 和容器保留；没关掉的那一单在步骤账本里是结果不确定，人关掉终端后对它标记失败。
+     */
+    function terminalNotClosed(terminal: CommandTerminal, closeError: string, cause: string): GovError {
+      applyClaimTransition(db, claimId, 'UNCERTAIN');
+      recordTaskEvent(db, taskId, CLAIM_EVENT_TYPES.uncertain, session, { claimId, stage: 'terminal_close' });
+      return new GovError(
+        'E_CLAIM_UNCERTAIN',
+        `换发失败(${cause})，命令路线的终端 ${terminal.handle} 又没能关掉(${closeError})，它可能还开着。` +
+          `新认领 ${claimId} 置 UNCERTAIN 转人工，它的工作区和容器保留`,
+      );
+    }
+
+    // 等就绪最迟的时刻和挂派工的时限都从进入 replaceExecutor 的时刻起算，结算旧派工、建新
+    // 认领的资源用掉的时间算在里面。
+    const readyDeadlineMs = commandReadyDeadlineMs(requestStartedAt, commandRequestBudgetMs);
+    let attachStepTimeoutMs = stepTimeoutMs;
+    // 命令路线（执行者角色写了启动命令）：在新认领的工作区里开终端，等 agent 就绪。信任
+    // 是准备资源那一步的最后一步，排在开终端之前。——
+    let commandTerminal: CommandTerminal | undefined;
+    if (command !== undefined && terminalPort !== null) {
+      const opened = await openCommandTerminal(
+        {
+          orca: terminalPort,
+          ledger,
+          stepTimeoutMs,
+          readyTimeoutMs: resolveReadyTimeoutMs(deps.commandReadyTimeoutMs),
+          readyDeadlineMs,
+          requestStartedAt,
+        },
+        {
+          worktree: `path:${prepared.hostPath}`,
+          command,
+          title: commandTerminalTitle('executor', taskId),
+          trustNote: trustProvisionNote(trustProvision),
+          refs: { taskId, attempt, retryOf },
+        },
+      );
+      if (!opened.ok) {
+        // 请求时间不够、没有开终端或没有等到最晚时刻的，不是启动命令的问题，不记启动尝试；别的
+        // 失败照记；等到最后没有就绪而等待时间比配置的时限短的那种，带着等待的时间和开终端之前用掉的时间。
+        if (!opened.budget) {
+          recordTaskEvent(db, taskId, CLAIM_EVENT_TYPES.workerStartAttempt, session, {
+            claimId,
+            attempt,
+            agent: executorLaunch.agent,
+            command,
+            dispatchId: null,
+            state: 'error',
+            failedStage: opened.stage,
+            retryOf,
+            errorCode: opened.code,
+            ...truncatedWaitEventFields(opened),
+          });
+        }
+        if (opened.uncertain) {
+          // 终端可能开出来了却没有拿到句柄，或者没能关掉：新认领不能回滚，资源保留。
+          applyClaimTransition(db, claimId, 'UNCERTAIN');
+          recordTaskEvent(db, taskId, CLAIM_EVENT_TYPES.uncertain, session, { claimId, stage: opened.stage });
+          throw new GovError(
+            'E_CLAIM_UNCERTAIN',
+            `换发的命令路线启动结果不确定(阶段 ${opened.stage})，新认领置 UNCERTAIN 转人工，它的工作区和容器保留: ${opened.message}`,
+          );
+        }
+        await discardReplacementClaim(opened.stage);
+        throw new GovError(
+          'E_CLAIM_PREP_FAILED',
+          `换发的命令路线启动失败(阶段 ${opened.stage}，已回滚): ${opened.message}`,
+        );
+      }
+      const readyTerminal = opened.terminal;
+      commandTerminal = readyTerminal;
+      // 等就绪期间任务可能被取消或被替代，新认领行也可能被别的路动过。任务状态和调用时
+      // 不一致，或者新认领已不是 PREPARING，就关终端、回滚新认领，不往下走。
+      const statusAfterWait = String(db.prepare('SELECT status FROM tasks WHERE task_id = ?').get(taskId)?.status);
+      const claimStatusAfterWait = String(db.prepare('SELECT status FROM claims WHERE claim_id = ?').get(claimId)?.status);
+      if (statusAfterWait !== expectedTaskStatus || claimStatusAfterWait !== 'PREPARING') {
+        const stateChanged = `任务状态 ${expectedTaskStatus} 变成 ${statusAfterWait}，新认领状态 ${claimStatusAfterWait}`;
+        const closeResult = await readyTerminal.close('state_changed');
+        if (!closeResult.ok) {
+          // 关不掉终端就不能回滚新认领：工作区还在被那个终端使用。
+          throw terminalNotClosed(readyTerminal, closeResult.message, `等待执行者就绪期间状态变了(${stateChanged})`);
+        }
+        await discardReplacementClaim('replace_agent_ready');
+        throw new GovError('E_RECOVERY_STATE_INVALID', `等待执行者就绪期间状态变了，不换发: ${stateChanged}(${taskId})`);
+      }
+      // 挂派工之前看请求剩余时间，不够就不挂：这时去挂，做完多半在宿主回超时之后，执行者
+      // 起来了而令牌没人拿得到。不挂就不算启动尝试；新认领回滚，任务还是可以再换发。
+      const budget = attachBudget(readyDeadlineMs, stepTimeoutMs);
+      if (!budget.ok) {
+        const closeError = await closeCommandTerminal(readyTerminal, 'request_budget');
+        if (closeError !== null) {
+          throw terminalNotClosed(readyTerminal, closeError, '请求剩余时间不够，没有挂派工');
+        }
+        await discardReplacementClaim('request_budget');
+        // 恢复办法由 replaceFailureWithRecovery 补在后面。
+        throw new GovError('E_CLAIM_PREP_FAILED', `${budget.message}。换发没有做，新认领已回滚`);
+      }
+      attachStepTimeoutMs = budget.stepTimeoutMs;
+    }
+    /** claim_worker_start 事件里命令路线才有的两个键：命令原样，和 gov 为这次启动开的终端。 */
+    const commandEventFields =
+      command !== undefined && commandTerminal !== undefined
+        ? { command, launchTerminal: commandTerminal.handle }
+        : {};
+
     const wsOp = ledger.begin('worker-start', {
       task: String(task.orca_task_id),
       worktree: `path:${prepared.hostPath}`,
-      agent: executorLaunch.agent,
-      ...(executorLaunch.receipt !== undefined ? { channel: executorLaunch.receipt } : {}),
+      // 命令路线把派工挂到已经就绪的终端上；这时没有 agent、通道，模型和强度写在命令里。
+      ...(commandTerminal !== undefined
+        ? { terminal: commandTerminal.handle, command }
+        : {
+            agent: executorLaunch.agent,
+            ...(executorLaunch.receipt !== undefined ? { channel: executorLaunch.receipt } : {}),
+          }),
       retryOf,
       attempt,
     });
     let receipt: WorkerStartReceipt;
     try {
       const started = await withStepTimeout(
-        deps.orca.workerStart({
-          task: String(task.orca_task_id),
-          worktree: `path:${prepared.hostPath}`,
-          agent: executorLaunch.agent,
-          ...(retryOf !== null ? { retryOf } : {}),
-        }),
-        stepTimeoutMs,
+        commandTerminal !== undefined
+          ? deps.orca.workerStart({
+              task: String(task.orca_task_id),
+              worktree: `path:${prepared.hostPath}`,
+              // 不传 retryOf。旧派工在 gov 开的终端上，结算它时先关了终端，之后 Orca 任务的状态
+              // 是 ready，带上 --retry-of 会被拒（2026-11-29 实测 task_not_startable）。重派关系
+              // 记在 gov 自己的步骤账本、事件和返回值里。
+              terminal: commandTerminal.handle,
+            })
+          : deps.orca.workerStart({
+              task: String(task.orca_task_id),
+              worktree: `path:${prepared.hostPath}`,
+              agent: executorLaunch.agent,
+              ...modelEffortFields(executorLaunch),
+              ...(retryOf !== null ? { retryOf } : {}),
+            }),
+        // 挂派工做完得越晚，结果越可能被宿主丢掉，所以命令路线这一步不超过请求剩下的时间。
+        attachStepTimeoutMs,
         'replace_worker_start',
       );
       receipt = started.raw;
@@ -2326,6 +3044,8 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         claimId,
         attempt,
         agent: executorLaunch.agent,
+        ...modelEffortFields(executorLaunch),
+        ...commandEventFields,
         ...(executorLaunch.receipt !== undefined
           ? { channelId: executorLaunch.receipt.channelId, settingsPath: executorLaunch.receipt.settingsPath }
           : {}),
@@ -2342,6 +3062,11 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
         throw new GovError('E_CLAIM_UNCERTAIN', `换发 worker 启动结果不确定: ${message}`);
       }
       ledger.fail(wsOp, 'worker_start', code, message);
+      // 命令路线先关终端，再回滚新认领。
+      const closeError = await closeCommandTerminal(commandTerminal, 'replace_worker_start_failed');
+      if (commandTerminal !== undefined && closeError !== null) {
+        throw terminalNotClosed(commandTerminal, closeError, `换发 worker 启动失败: ${message}`);
+      }
       const rollbackErrors: string[] = [];
       await prepared.cleanup(rollbackErrors);
       recordTaskEvent(db, taskId, CLAIM_EVENT_TYPES.released, session, { claimId, stage: 'replace_worker_start', rollbackErrors });
@@ -2352,6 +3077,8 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       claimId,
       attempt,
       agent: executorLaunch.agent,
+      ...modelEffortFields(executorLaunch),
+      ...commandEventFields,
       ...(executorLaunch.receipt !== undefined
         ? { channelId: executorLaunch.receipt.channelId, settingsPath: executorLaunch.receipt.settingsPath }
         : {}),
@@ -2363,6 +3090,11 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
     if (!isWorkerStartReady(receipt)) {
       const note = `state=${receipt.state}${receipt.failedStage !== undefined ? ` failedStage=${receipt.failedStage}` : ''}`;
       ledger.fail(wsOp, 'worker_start', 'E_CLAIM_PREP_FAILED', `换发 worker 启动失败(${note})`);
+      // 命令路线先关终端，再回滚新认领。
+      const closeError = await closeCommandTerminal(commandTerminal, 'replace_worker_not_ready');
+      if (commandTerminal !== undefined && closeError !== null) {
+        throw terminalNotClosed(commandTerminal, closeError, `换发 worker 启动失败: ${note}`);
+      }
       const rollbackErrors: string[] = [];
       await prepared.cleanup(rollbackErrors);
       recordTaskEvent(db, taskId, CLAIM_EVENT_TYPES.released, session, { claimId, stage: 'replace_worker_start', rollbackErrors });
@@ -2490,8 +3222,7 @@ export function createRecoveryService(deps: RecoveryDeps): RecoveryService {
       if (claimStatus !== null && ['DISPATCHED', 'ACTIVE', 'UNCERTAIN'].includes(claimStatus)) {
         const dispatchId = claim?.dispatch_id === null || claim?.dispatch_id === undefined ? null : String(claim.dispatch_id);
         if (dispatchId !== null) {
-          await assertWriterNotAlive(input.taskId, dispatchId);
-          await settleDispatchWithEvidence(input.taskId, dispatchId, input.session);
+          await settleOldWriter(input.taskId, dispatchId, input.session);
         }
         if (claimStatus === 'PREPARING') {
           applyClaimTransition(db, claimId, 'UNCERTAIN');
@@ -2567,6 +3298,8 @@ export interface RecoveryHandlersDeps {
   readonly runId?: string | undefined;
   readonly trustProvision?: TrustProvision | undefined;
   readonly stepTimeoutMs?: number | undefined;
+  /** 命令路线等就绪的时限（见 RecoveryDeps.commandReadyTimeoutMs）。 */
+  readonly commandReadyTimeoutMs?: number | undefined;
 }
 
 function buildService(deps: RecoveryHandlersDeps, ctx: ActionContext) {
@@ -2580,6 +3313,7 @@ function buildService(deps: RecoveryHandlersDeps, ctx: ActionContext) {
     ...(deps.runId !== undefined ? { runId: deps.runId } : {}),
     ...(deps.trustProvision !== undefined ? { trustProvision: deps.trustProvision } : {}),
     ...(deps.stepTimeoutMs !== undefined ? { stepTimeoutMs: deps.stepTimeoutMs } : {}),
+    ...(deps.commandReadyTimeoutMs !== undefined ? { commandReadyTimeoutMs: deps.commandReadyTimeoutMs } : {}),
   });
 }
 

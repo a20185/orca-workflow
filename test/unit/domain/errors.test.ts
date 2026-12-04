@@ -64,6 +64,10 @@ test('GOV_ERROR_CODES 恰为契约约定的全部错误码（T1.1 九码 + T1.3 
     // P1.1 TaskSpec v2：riskLevel 与 stageChannels 校验专属码。
     'E_RISK_LEVEL_INVALID',
     'E_CHANNEL_NOT_CONFIGURED',
+    // 任务书角色配置：启动前核对 agent 不在 Orca 已安装名单里；角色与它对应阶段的
+    // 通道冲突在登记时拒绝。
+    'E_AGENT_NOT_INSTALLED',
+    'E_ROLE_CHANNEL_CONFLICT',
   ]);
 });
 

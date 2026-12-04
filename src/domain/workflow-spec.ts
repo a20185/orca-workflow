@@ -8,8 +8,9 @@
  *   riskLevel/complexity；只有显式声明 schemaVersion:2 时才要求这些字段。
  * - riskLevel 只属 v2 engineering（覆盖 complexity、决定工程评审路径——评审门
  *   本任务不落，见 P2.3）；research/experiment 分支不带该字段，也不按它决定
- *   业务终态。agentPolicy 在 v2 仍是 harness 选择（literal/enum 语义与 v1 一致），
- *   模型通道只经 stageChannels 引用配置通道、由 P1.3 以绝对路径 settings 注入。
+ *   业务终态。agentPolicy 与 v1 共用同一个 schema（task-spec.ts）：每个角色写
+ *   agent 名，或写成带模型与推理强度的对象，也可以不写；模型通道仍只经
+ *   stageChannels 引用配置通道。
  * - research/experiment 不要求 baseCommitId/bookmark/repoId（不创建代码工作区），
  *   以 runRoot（临时执行目录，销毁清理）与 artifactRoot（交付目录，只登记保留）
  *   承载资源语义。
@@ -22,12 +23,18 @@ import type { GovConfig } from '../config.ts';
 import { acceptanceCriterionSchema } from './acceptance.ts';
 import { formatZodIssues, GovError } from './errors.ts';
 import {
+  agentPolicySchema,
+  AGENT_ROLE_KINDS,
+  assertAgentRoleUsable,
   baseCommitId,
   gtTaskId,
   isRepoRelativePath,
   nonEmptyText,
   parseTaskSpec,
+  ROLE_STAGE,
   taskTargetSchema,
+  type AgentRoleKind,
+  type RoleStageChannel,
   type TaskSpec,
 } from './task-spec.ts';
 
@@ -42,12 +49,6 @@ export type RiskLevel = (typeof RISK_LEVELS)[number];
 
 /** 通道引用与阶段名的统一形状：slug，杜绝夹带路径、URL 或凭据形态的值。 */
 const CHANNEL_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-
-/** agentPolicy 与 v1 同构（harness 选择，不是模型通道）。 */
-const agentPolicySchema = z.strictObject({
-  executor: z.literal('opencode'),
-  reviewer: z.enum(['claude', 'codex']),
-});
 
 /** stage → channelId。键值形状在 parse 阶段统一校验（错误码集中为 E_CHANNEL_NOT_CONFIGURED）。 */
 const stageChannelsSchema = z.record(z.string().min(1), z.string());
@@ -223,7 +224,7 @@ export const engineeringSpecSchema = z.strictObject({
   target: taskTargetSchema,
   baseCommitId,
   acceptanceCriteria: z.array(acceptanceCriterionSchema).min(1),
-  agentPolicy: agentPolicySchema,
+  agentPolicy: agentPolicySchema.optional(),
   budget: engineeringBudgetSchema,
   ...parentRefsSchema,
 });
@@ -242,7 +243,7 @@ export const researchSpecSchema = z.strictObject({
   sourceScope: z.array(nonEmptyText).min(1),
   runRoot: hostRootSchema,
   artifactRoot: hostRootSchema,
-  agentPolicy: agentPolicySchema,
+  agentPolicy: agentPolicySchema.optional(),
   budget: researchBudgetSchema,
   ...parentRefsSchema,
 });
@@ -262,7 +263,7 @@ export const experimentSpecSchema = z.strictObject({
   metrics: z.array(nonEmptyText).min(1),
   runRoot: hostRootSchema,
   artifactRoot: hostRootSchema,
-  agentPolicy: agentPolicySchema,
+  agentPolicy: agentPolicySchema.optional(),
   budget: experimentBudgetSchema,
   ...parentRefsSchema,
 });
@@ -284,8 +285,9 @@ export type RunOrientedSpec = ResearchSpec | ExperimentSpec;
 /**
  * 解析并校验 v2 任务书。结构问题抛 E_SPEC_INVALID；跨字段/引用问题用专属码：
  * riskLevel 缺失或未知 E_RISK_LEVEL_INVALID；stageChannels 形状（疑似路径/凭据）
- * 或引用未配置通道 E_CHANNEL_NOT_CONFIGURED；路径越界 E_PATH_OUT_OF_SCOPE；
- * repoId/target/criteria 沿用 v1 同名码。
+ * 或引用未配置通道 E_CHANNEL_NOT_CONFIGURED；角色与它对应阶段的通道冲突
+ * E_ROLE_CHANNEL_CONFLICT（规则见 task-spec.ts 的 assertAgentRoleUsable）；
+ * 路径越界 E_PATH_OUT_OF_SCOPE；repoId/target/criteria 沿用 v1 同名码。
  */
 export function parseWorkflowSpec(input: unknown, config: GovConfig): WorkflowSpec {
   const parsed = workflowSpecSchema.safeParse(input);
@@ -352,6 +354,11 @@ export function parseWorkflowSpec(input: unknown, config: GovConfig): WorkflowSp
     validateResourceRoots(spec.runRoot, spec.artifactRoot);
   }
 
+  // 角色的结构性规则在登记时拒绝：任务书登记后不能改，不能等到启动时才发现。
+  for (const kind of AGENT_ROLE_KINDS) {
+    assertAgentRoleUsableInSpec(spec, kind);
+  }
+
   return spec;
 }
 
@@ -378,6 +385,58 @@ export function workTypeOf(spec: TaskSpecAny): WorkType {
 }
 
 /**
+ * 读某个角色的 agent、又应用自己阶段通道的启动点所在的阶段。通道生效时 agent 会被换成
+ * 通道自己的，所以这些阶段都算这个角色的对应阶段：
+ * - 执行者：认领、续跑、换发读 executor 阶段。研究任务的采集启动读的也是执行者
+ *   角色，应用的是 collector 通道；实验任务的运行启动读的也是执行者角色，应用的是
+ *   runner 通道。
+ * - 评审者：只有建评审会话这一处，读 reviewer 阶段，并且只在工程任务里发生。
+ * 实验任务的 judge 阶段不启动读执行者角色的 worker，不算。
+ */
+const ROLE_STAGES: Readonly<Record<WorkType, Readonly<Record<AgentRoleKind, readonly string[]>>>> = {
+  engineering: { executor: ['executor'], reviewer: ['reviewer'] },
+  research: { executor: ['executor', 'collector'], reviewer: [] },
+  experiment: { executor: ['executor', 'runner'], reviewer: [] },
+};
+
+/** 这个角色对应阶段里声明了通道的那些，按阶段顺序；v1 没有通道字段。 */
+export function roleStageChannels(spec: TaskSpecAny, kind: AgentRoleKind): RoleStageChannel[] {
+  if (spec.schemaVersion !== 2) {
+    return [];
+  }
+  const channels: RoleStageChannel[] = [];
+  for (const stage of ROLE_STAGES[spec.workType][kind]) {
+    const channelId = spec.stageChannels[stage];
+    if (channelId !== undefined) {
+      channels.push({ stage, channelId });
+    }
+  }
+  return channels;
+}
+
+/**
+ * 认领、续跑、换发和建评审会话这四处启动点解析通道时读的阶段，即 executor 或
+ * reviewer。采集和运行两处启动各自读 collector、runner，不经这里。
+ */
+export function roleChannelId(spec: TaskSpecAny, kind: AgentRoleKind): string | undefined {
+  if (spec.schemaVersion !== 2 || (kind === 'reviewer' && spec.workType !== 'engineering')) {
+    return undefined;
+  }
+  return spec.stageChannels[ROLE_STAGE[kind]];
+}
+
+/**
+ * 对任务书里的一个角色查结构性规则（assertAgentRoleUsable）。解析阶段对两个角色
+ * 各查一次；启动点对要启动的那个角色再查一次，作为第二道防线。
+ */
+export function assertAgentRoleUsableInSpec(spec: TaskSpecAny, kind: AgentRoleKind): void {
+  assertAgentRoleUsable(kind, spec.agentPolicy?.[kind], {
+    engineering: workTypeOf(spec) === 'engineering',
+    channels: roleStageChannels(spec, kind),
+  });
+}
+
+/**
  * 工程视图：v1 原样返回；v2 engineering 投影为 v1 形状（字段同构，供 submit/
  * review/merge/rebase/recovery 等工程管线零改动复用）；research/experiment 拒绝
  * （这些管线的前提是代码工作区与工程基线）。
@@ -401,7 +460,7 @@ export function asEngineeringSpec(spec: TaskSpecAny): TaskSpec {
       acceptanceCriteria: spec.acceptanceCriteria,
       ...(spec.parentTaskId !== undefined ? { parentTaskId: spec.parentTaskId } : {}),
       ...(spec.supersedesTaskId !== undefined ? { supersedesTaskId: spec.supersedesTaskId } : {}),
-      agentPolicy: spec.agentPolicy,
+      ...(spec.agentPolicy !== undefined ? { agentPolicy: spec.agentPolicy } : {}),
       budget: spec.budget,
     };
   }
